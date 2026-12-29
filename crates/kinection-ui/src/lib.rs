@@ -5,9 +5,9 @@ pub mod http;
 pub mod jobs;
 pub mod state;
 
-use http::{AppContext, serve_accept_loop};
+use http::{serve_accept_loop, AppContext};
 use jobs::{JobManager, SseBroker};
-use state::{CachedBoardSnapshot, refresh_board_from_disk, spawn_board_watcher};
+use state::{refresh_board_from_disk, spawn_board_watcher, CachedBoardSnapshot};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -205,7 +205,7 @@ pub fn open_in_browser(url: &str) {
 
 #[cfg(test)]
 mod tests {
-    use crate::jobs::{SingleAction, format_cli_command};
+    use crate::jobs::{format_cli_command, SingleAction};
     use crate::state::parse_diagnostics_from_cli_output;
     use kinection_model::Severity;
     use std::path::Path;

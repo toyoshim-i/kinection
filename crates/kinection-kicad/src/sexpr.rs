@@ -170,15 +170,14 @@ pub fn parse_sexprs(input: &str) -> Result<Vec<Sexpr>, KicadError> {
     let mut stack: Vec<(Vec<Sexpr>, usize, usize)> = Vec::new();
     let mut roots: Vec<Sexpr> = Vec::new();
 
-    let push_node = |node: Sexpr,
-                     stack: &mut Vec<(Vec<Sexpr>, usize, usize)>,
-                     roots: &mut Vec<Sexpr>| {
-        if let Some((top, _, _)) = stack.last_mut() {
-            top.push(node);
-        } else {
-            roots.push(node);
-        }
-    };
+    let push_node =
+        |node: Sexpr, stack: &mut Vec<(Vec<Sexpr>, usize, usize)>, roots: &mut Vec<Sexpr>| {
+            if let Some((top, _, _)) = stack.last_mut() {
+                top.push(node);
+            } else {
+                roots.push(node);
+            }
+        };
 
     while idx < len {
         let b = bytes[idx];
@@ -324,11 +323,8 @@ fn needs_quoting(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    s.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(c, '(' | ')' | '"' | '\\' | ';')
-            || c.is_control()
-    })
+    s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\\' | ';') || c.is_control())
 }
 
 fn write_atom(out: &mut String, value: &str, quoted: bool) {
@@ -398,7 +394,9 @@ fn is_inline_list(items: &[Sexpr]) -> bool {
         ))
         && items.iter().all(|child| match child {
             Sexpr::Atom { .. } => true,
-            Sexpr::List(sub) => sub.len() <= 4 && sub.iter().all(|x| matches!(x, Sexpr::Atom { .. })),
+            Sexpr::List(sub) => {
+                sub.len() <= 4 && sub.iter().all(|x| matches!(x, Sexpr::Atom { .. }))
+            }
         })
     {
         return true;
@@ -493,7 +491,11 @@ mod tests {
                 Sexpr::str("Description"),
                 Sexpr::str("A\\B \"C\"\nD\rE"),
             ]),
-            Sexpr::list(vec![Sexpr::sym("pad"), Sexpr::str(""), Sexpr::sym("np_thru_hole")]),
+            Sexpr::list(vec![
+                Sexpr::sym("pad"),
+                Sexpr::str(""),
+                Sexpr::sym("np_thru_hole"),
+            ]),
             Sexpr::list(vec![
                 Sexpr::sym("at"),
                 Sexpr::num(10.25),

@@ -208,14 +208,7 @@ fn test_issue_10_cli_ergonomics_end_to_end() {
     );
 
     // 2b. place-set wildcard + coordinate-free --region (preserves AUD_R1/R2 coords, leaves AUD_R3 unplaced)
-    let out = run_cli(&[
-        "place-set",
-        "--board",
-        b,
-        "AUD_*",
-        "--region",
-        "4,4,25,20",
-    ]);
+    let out = run_cli(&["place-set", "--board", b, "AUD_*", "--region", "4,4,25,20"]);
     assert!(
         out.status.success(),
         "wildcard --region failed: {}",
@@ -230,7 +223,10 @@ fn test_issue_10_cli_ergonomics_end_to_end() {
         );
     }
     assert!(board.find_component("AUD_R3").unwrap().placement.is_none());
-    assert_eq!(board.find_component("AUD_R1").unwrap().placement.unwrap().u, 20.0);
+    assert_eq!(
+        board.find_component("AUD_R1").unwrap().placement.unwrap().u,
+        20.0
+    );
     assert!(matches!(
         board.find_component("DIG_R4").unwrap().constraint,
         PlacementConstraint::Free
@@ -308,29 +304,23 @@ fn test_issue_10_cli_ergonomics_end_to_end() {
         String::from_utf8_lossy(&out_lock.stderr)
     );
     let board_locked = BoardState::load_from_path(&board_path).unwrap();
-    assert!(
-        board_locked
-            .tracks
-            .iter()
-            .filter(|t| t.net == "SIG_A")
-            .all(|t| t.locked)
-    );
-    assert!(
-        board_locked
-            .tracks
-            .iter()
-            .filter(|t| t.net == "SIG_B")
-            .all(|t| !t.locked)
-    );
+    assert!(board_locked
+        .tracks
+        .iter()
+        .filter(|t| t.net == "SIG_A")
+        .all(|t| t.locked));
+    assert!(board_locked
+        .tracks
+        .iter()
+        .filter(|t| t.net == "SIG_B")
+        .all(|t| !t.locked));
 
     let out_unlock = run_cli(&["route-unlock", "--board", b, "--nets", "SIG_A"]);
     assert!(out_unlock.status.success());
     let board_unlocked = BoardState::load_from_path(&board_path).unwrap();
-    assert!(
-        board_unlocked
-            .tracks
-            .iter()
-            .filter(|t| t.net == "SIG_A")
-            .all(|t| !t.locked)
-    );
+    assert!(board_unlocked
+        .tracks
+        .iter()
+        .filter(|t| t.net == "SIG_A")
+        .all(|t| !t.locked));
 }

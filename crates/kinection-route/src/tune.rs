@@ -1,9 +1,9 @@
+use crate::geom_util::{build_net_clearance_map, is_track_segment_clean, CachedOutline};
 use crate::RouteError;
-use crate::geom_util::{CachedOutline, build_net_clearance_map, is_track_segment_clean};
 use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
 use kinection_model::{
-    BoardState, Diagnostic, Point2D, TrackSegment, WorldPad, codes, deterministic_uuid,
-    is_octilinear, round4,
+    codes, deterministic_uuid, is_octilinear, round4, BoardState, Diagnostic, Point2D,
+    TrackSegment, WorldPad,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -367,8 +367,8 @@ fn build_clean_meander_for_segment(
 
     // Minimum centerline separation between opposing meander legs: at least `min_gap_factor`
     // track widths of copper-to-copper gap (3W default) to limit self-coupling.
-    let min_leg_sep = (seg.width_mm * (1.0 + min_gap_factor.max(0.0)))
-        .max(seg.width_mm + net_clr + 0.04);
+    let min_leg_sep =
+        (seg.width_mm * (1.0 + min_gap_factor.max(0.0))).max(seg.width_mm + net_clr + 0.04);
     let tooth_half_pitch = pitch_cfg_mm.max(min_leg_sep);
 
     // Probe both lateral sides (+1.0 and -1.0) and also try smaller amplitudes to pick the cleanest fit
@@ -416,8 +416,12 @@ fn build_clean_meander_for_segment(
         // 45-degree chamfered teeth only: unchamfered 90-degree hairpins are never generated.
         let c_nom = (0.15_f64).min(min_leg_sep * 0.35).max(seg.width_mm * 0.5);
         for &c in &[c_nom] {
-            let w_tooth = tooth_half_pitch.max(min_leg_sep + 2.0 * c).max(4.0 * c + 0.05);
-            let g_sep = (min_leg_sep - 2.0 * c).max(0.08).max(tooth_half_pitch - 2.0 * c);
+            let w_tooth = tooth_half_pitch
+                .max(min_leg_sep + 2.0 * c)
+                .max(4.0 * c + 0.05);
+            let g_sep = (min_leg_sep - 2.0 * c)
+                .max(0.08)
+                .max(tooth_half_pitch - 2.0 * c);
             let k_max = ((usable_span + g_sep) / (w_tooth + g_sep)).floor() as usize;
             if k_max == 0 {
                 continue;
@@ -516,7 +520,10 @@ fn build_clean_meander_for_segment(
                     if err <= 0.01 {
                         return Some(candidate_pts);
                     }
-                    if best_pts.as_ref().is_none_or(|(best_added, _)| added > *best_added) {
+                    if best_pts
+                        .as_ref()
+                        .is_none_or(|(best_added, _)| added > *best_added)
+                    {
                         best_pts = Some((added, candidate_pts));
                     }
                 }

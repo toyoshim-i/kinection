@@ -1,16 +1,15 @@
 use super::{
-    CommandResult, append_diagnostics, load_board, maybe_render_preview, parse_csv_list,
-    parse_csv_or_all, parse_point, parse_rect_or_wh, place_err_result, save_board,
+    append_diagnostics, load_board, maybe_render_preview, parse_csv_list, parse_csv_or_all,
+    parse_point, parse_rect_or_wh, place_err_result, save_board, CommandResult,
 };
 use kinection_finish::HighlightBox;
 use kinection_model::{
-    ComponentSide, Placement, PlacementConstraint, Point2D, compare_states, list_snapshots,
-    load_snapshot, save_snapshot,
+    compare_states, list_snapshots, load_snapshot, save_snapshot, ComponentSide, Placement,
+    PlacementConstraint, Point2D,
 };
 use kinection_place::{
-    AutoPlaceConfig, align_components, auto_place, define_block, dissolve_block,
-    estimate_routing_capacity, move_block, move_component, nudge_component, set_lock,
-    set_placements_batch,
+    align_components, auto_place, define_block, dissolve_block, estimate_routing_capacity,
+    move_block, move_component, nudge_component, set_lock, set_placements_batch, AutoPlaceConfig,
 };
 use std::path::Path;
 
@@ -272,12 +271,10 @@ pub fn cmd_place_block(
 
     let pats = parse_csv_list(define_patterns);
     if !pats.is_empty() {
-        let anc = try_cmd!(
-            anchor
-                .map(parse_point)
-                .transpose()
-                .map_err(CommandResult::err)
-        );
+        let anc = try_cmd!(anchor
+            .map(parse_point)
+            .transpose()
+            .map_err(CommandResult::err));
         if let Err(e) = define_block(&mut board, block_id, &pats, anc, capture_copper) {
             return CommandResult::err(e.to_string());
         }
@@ -447,20 +444,14 @@ pub fn cmd_snapshot(
     } else if let Some(spec) = compare_spec {
         let (base_name, base_state, target_name, target_state) =
             if let Some((a, b)) = spec.split_once("..") {
-                let sa = try_cmd!(
-                    load_snapshot(board_path, a.trim())
-                        .map_err(|e| CommandResult::err(e.to_string()))
-                );
-                let sb = try_cmd!(
-                    load_snapshot(board_path, b.trim())
-                        .map_err(|e| CommandResult::err(e.to_string()))
-                );
+                let sa = try_cmd!(load_snapshot(board_path, a.trim())
+                    .map_err(|e| CommandResult::err(e.to_string())));
+                let sb = try_cmd!(load_snapshot(board_path, b.trim())
+                    .map_err(|e| CommandResult::err(e.to_string())));
                 (a.trim().to_string(), sa, b.trim().to_string(), sb)
             } else {
-                let sa = try_cmd!(
-                    load_snapshot(board_path, spec.trim())
-                        .map_err(|e| CommandResult::err(e.to_string()))
-                );
+                let sa = try_cmd!(load_snapshot(board_path, spec.trim())
+                    .map_err(|e| CommandResult::err(e.to_string())));
                 let cur = try_cmd!(load_board(board_path));
                 (spec.trim().to_string(), sa, "current".to_string(), cur)
             };

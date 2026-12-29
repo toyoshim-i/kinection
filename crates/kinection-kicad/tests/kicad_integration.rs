@@ -1,7 +1,7 @@
 use kinection_kicad::{
-    FootprintSearchConfig, KicadError, Sexpr, export_gerbers_and_fab, export_kicad_pcb,
-    export_kicad_pro_and_dru, format_sexpr, parse_sexpr, resolve_footprint, run_kicad_drc,
-    sync_board_from_ir, sync_board_from_netlist, write_kicad_pcb,
+    export_gerbers_and_fab, export_kicad_pcb, export_kicad_pro_and_dru, format_sexpr, parse_sexpr,
+    resolve_footprint, run_kicad_drc, sync_board_from_ir, sync_board_from_netlist, write_kicad_pcb,
+    FootprintSearchConfig, KicadError, Sexpr,
 };
 use kinection_model::codes;
 use kinection_model::geom::{Contour, Point2D, Rect2D};
@@ -57,9 +57,11 @@ fn test_incremental_sync_preserves_state_and_fails_atomically() {
     fs::create_dir_all(&custom_pretty).unwrap();
 
     // Copy R_0402 into Custom.pretty as Custom:R0402 so we can test kinema.toml `[kicad]` search_paths
-    let sys_r0402 =
-        resolve_footprint("Resistor_SMD:R_0402_1005Metric", &FootprintSearchConfig::default())
-            .unwrap();
+    let sys_r0402 = resolve_footprint(
+        "Resistor_SMD:R_0402_1005Metric",
+        &FootprintSearchConfig::default(),
+    )
+    .unwrap();
     fs::write(
         custom_pretty.join("R0402.kicad_mod"),
         sys_r0402.raw_kicad_mod.as_deref().unwrap(),
@@ -220,7 +222,11 @@ via_drill = "0.35mm"
         ..Default::default()
     };
 
-    let mut board = BoardState::new("default", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "default",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     let rep1 = sync_board_from_ir(&mut board, &ir_v1.to_string(), Some(kinema_toml), &search)
         .expect("initial sync");
 
@@ -439,7 +445,10 @@ via_drill = "0.35mm"
         board.blocks.get("mcu_blk").unwrap().members,
         vec!["MCU.R1".to_string()]
     );
-    assert!(board.tracks.is_empty(), "unlocked tracks on deleted nets SIG_A and OLD_NET must be pruned");
+    assert!(
+        board.tracks.is_empty(),
+        "unlocked tracks on deleted nets SIG_A and OLD_NET must be pruned"
+    );
     assert_eq!(
         board.nearby_groups[0].max_distance_mm,
         Some(2.25),
@@ -644,10 +653,14 @@ fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
 
     let pcb_a = export_kicad_pcb(&board).expect("export_kicad_pcb 1");
     let pcb_b = export_kicad_pcb(&board).expect("export_kicad_pcb 2");
-    assert_eq!(pcb_a, pcb_b, "PCB export must be byte-for-byte deterministic");
+    assert_eq!(
+        pcb_a, pcb_b,
+        "PCB export must be byte-for-byte deterministic"
+    );
 
     let (pro_json, dru_text) = export_kicad_pro_and_dru(&board).expect("export pro & dru");
-    let pro_val: serde_json::Value = serde_json::from_str(&pro_json).expect("valid .kicad_pro JSON");
+    let pro_val: serde_json::Value =
+        serde_json::from_str(&pro_json).expect("valid .kicad_pro JSON");
     assert_eq!(pro_val["meta"]["version"], 3);
     assert!(dru_text.contains("(version 1)"));
     assert!(dru_text.contains("max_length_sig_max"));
@@ -671,13 +684,15 @@ fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
     let fab_dir = tmp.path().join("fab");
     let fab_files = export_gerbers_and_fab(&pcb_path, &fab_dir).expect("export gerbers & fab");
     assert!(
-        fab_files.iter().any(|p| p.extension().is_some_and(|e| e == "drl")),
+        fab_files
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "drl")),
         "missing .drl drill file in {fab_files:?}"
     );
     assert!(
-        fab_files
-            .iter()
-            .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-pos.csv"))),
+        fab_files.iter().any(|p| p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with("-pos.csv"))),
         "missing -pos.csv file in {fab_files:?}"
     );
     assert!(fab_files.len() >= 5);
@@ -800,12 +815,10 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
     let drc_unrouted = run_kicad_drc(&board, &unrouted_pcb, false).unwrap();
     assert!(!drc_unrouted.passed);
     assert_eq!(drc_unrouted.unconnected_count, 2);
-    assert!(
-        drc_unrouted
-            .diagnostics
-            .iter()
-            .all(|d| d.code == codes::KICAD_DRC_VIOLATION)
-    );
+    assert!(drc_unrouted
+        .diagnostics
+        .iter()
+        .all(|d| d.code == codes::KICAD_DRC_VIOLATION));
     let diag_net_a = drc_unrouted
         .diagnostics
         .iter()
@@ -814,7 +827,9 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
     assert!(diag_net_a.instances.contains(&"TOP.R1".to_string()));
     assert!(diag_net_a.instances.contains(&"TOP.R2".to_string()));
     // R1.1 is at (9.4, 10.0) and R2.1 is at (19.4, 10.0) -> midpoint is (14.4, 10.0)
-    let loc = diag_net_a.location.expect("unconnected diagnostic location");
+    let loc = diag_net_a
+        .location
+        .expect("unconnected diagnostic location");
     assert!((loc.u - 14.4).abs() < 0.05, "unexpected u: {}", loc.u);
     assert!((loc.v - 10.0).abs() < 0.05, "unexpected v: {}", loc.v);
 
@@ -969,7 +984,11 @@ fn test_sync_from_kicad_netlist_end_to_end() {
         )
     )"#;
 
-    let mut board = BoardState::new("default", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "default",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     let rep = sync_board_from_netlist(
         &mut board,
         net_sexpr,

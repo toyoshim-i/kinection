@@ -3,8 +3,8 @@ use kinection_model::geom::{
     segment_to_segment_distance, segments_properly_cross,
 };
 use kinection_model::{
-    BoardOutline, BoardState, KeepoutZone, PadShape, Point2D, Rect2D, TrackSegment, Via, WorldPad,
-    is_octilinear, round4,
+    is_octilinear, round4, BoardOutline, BoardState, KeepoutZone, PadShape, Point2D, Rect2D,
+    TrackSegment, Via, WorldPad,
 };
 use std::collections::HashMap;
 
@@ -393,12 +393,14 @@ pub(crate) fn is_track_segment_clean(
             .and_then(|n| net_clr_map.get(n).copied())
             .unwrap_or(board.rules.min_clearance_mm);
         let req = half_w + net_clr.max(other_clr);
-        if pad.copper_layers.iter().any(|l| l == layer) && dist_segment_to_pad(a, b, pad) < req - 1e-5
+        if pad.copper_layers.iter().any(|l| l == layer)
+            && dist_segment_to_pad(a, b, pad) < req - 1e-5
         {
             return false;
         }
         if let Some(drill) = pad.drill_mm {
-            if point_to_segment_distance(pad.center, a, b) < half_w + drill * 0.5 + req - half_w - 1e-5
+            if point_to_segment_distance(pad.center, a, b)
+                < half_w + drill * 0.5 + req - half_w - 1e-5
             {
                 return false;
             }

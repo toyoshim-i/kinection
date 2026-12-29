@@ -81,7 +81,9 @@ pub fn cleanup_copper(board: &mut BoardState) -> CleanupReport {
 
     if !orphan_ids.is_empty() {
         let before_vias = board.vias.len();
-        board.vias.retain(|v| v.locked || !orphan_ids.contains(&v.id));
+        board
+            .vias
+            .retain(|v| v.locked || !orphan_ids.contains(&v.id));
         report.orphan_vias_removed = before_vias - board.vias.len();
     }
 

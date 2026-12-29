@@ -1,12 +1,12 @@
-use crate::RouteError;
 use crate::geom_util::{
-    CachedOutline, build_net_clearance_map, circle_hits_keepout, dist_point_to_pad,
-    dist_segment_to_pad, is_track_segment_clean, keepout_forbids_via, octilinearize_polyline,
+    build_net_clearance_map, circle_hits_keepout, dist_point_to_pad, dist_segment_to_pad,
+    is_track_segment_clean, keepout_forbids_via, octilinearize_polyline, CachedOutline,
 };
+use crate::RouteError;
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{
-    BoardState, Diagnostic, NetRole, PadKind, Point2D, Provenance, TrackSegment, Via, WorldPad,
-    codes, deterministic_uuid, round4,
+    codes, deterministic_uuid, round4, BoardState, Diagnostic, NetRole, PadKind, Point2D,
+    Provenance, TrackSegment, Via, WorldPad,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -69,12 +69,12 @@ pub fn generate_fanout(
     let target_set: BTreeSet<String> = target_nets.iter().cloned().collect();
 
     // Replace existing unlocked Fanout copper on target nets.
-    board
-        .tracks
-        .retain(|t| !(target_set.contains(&t.net) && !t.locked && t.provenance == Provenance::Fanout));
-    board
-        .vias
-        .retain(|v| !(target_set.contains(&v.net) && !v.locked && v.provenance == Provenance::Fanout));
+    board.tracks.retain(|t| {
+        !(target_set.contains(&t.net) && !t.locked && t.provenance == Provenance::Fanout)
+    });
+    board.vias.retain(|v| {
+        !(target_set.contains(&v.net) && !v.locked && v.provenance == Provenance::Fanout)
+    });
 
     if target_nets.is_empty() {
         return Ok(FanoutReport {
@@ -121,7 +121,8 @@ pub fn generate_fanout(
             continue;
         }
         let total_comp_pads = comp_pads.len();
-        let body_center = compute_component_body_center(&comp_pads, comp.placement.unwrap().position());
+        let body_center =
+            compute_component_body_center(&comp_pads, comp.placement.unwrap().position());
 
         for net_name in &target_nets {
             let Some(net_def) = board.find_net(net_name).cloned() else {
@@ -193,8 +194,7 @@ pub fn generate_fanout(
                 'pad_search: for (pi, anchor_pad) in smd_pads.iter().enumerate() {
                     let stub_layer = anchor_pad.copper_layers[0].clone();
                     let start = anchor_pad.center.round4();
-                    let to_center =
-                        Point2D::new(body_center.u - start.u, body_center.v - start.v);
+                    let to_center = Point2D::new(body_center.u - start.u, body_center.v - start.v);
                     let pref_vec = if to_center.u.hypot(to_center.v) > 1e-4 {
                         if use_inward {
                             to_center
@@ -565,7 +565,8 @@ fn is_fanout_candidate_valid(
                 return false;
             }
             if let Some(d) = pad.drill_mm {
-                if via_pt.dist(pad.center) < drill_r + d * 0.5 + board.rules.min_hole_to_hole_mm - 1e-5
+                if via_pt.dist(pad.center)
+                    < drill_r + d * 0.5 + board.rules.min_hole_to_hole_mm - 1e-5
                 {
                     return false;
                 }
@@ -587,7 +588,8 @@ fn is_fanout_candidate_valid(
                 }
             }
             if pad.copper_layers.iter().any(|l| l == stub_layer)
-                && dist_segment_to_pad(start, via_pt, pad) < stub_w * 0.5 + net_clr.max(other_clr) - 1e-5
+                && dist_segment_to_pad(start, via_pt, pad)
+                    < stub_w * 0.5 + net_clr.max(other_clr) - 1e-5
             {
                 return false;
             }

@@ -93,7 +93,10 @@ fn test_guide_discoverability_for_placement_partial_routing_and_autorouter() {
             String::from_utf8_lossy(&out.stderr)
         );
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.len() > 100, "expected rich guide content for '{query}'");
+        assert!(
+            text.len() > 100,
+            "expected rich guide content for '{query}'"
+        );
     }
 
     let explain = Command::new(bin)
@@ -504,12 +507,10 @@ fn test_mcp_end_to_end_kinema_issue_23_workflow_and_kicad_drc() {
     );
     assert!(!r["isError"].as_bool().unwrap_or(false), "{r:?}");
     assert_eq!(r["structuredContent"]["status"], "partial");
-    assert!(
-        !r["structuredContent"]["unrouted"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!r["structuredContent"]["unrouted"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert!(r["structuredContent"]["bottleneck"].is_object());
     assert_eq!(r["content"][1]["type"], "image");
 
@@ -605,10 +606,8 @@ fn test_mcp_end_to_end_kinema_issue_23_workflow_and_kicad_drc() {
     assert_eq!(r["structuredContent"]["passed"], true);
     assert_eq!(r["structuredContent"]["violation_count"], 0);
     assert_eq!(r["structuredContent"]["unconnected_count"], 0);
-    assert!(
-        !r["structuredContent"]["fab_files"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!r["structuredContent"]["fab_files"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

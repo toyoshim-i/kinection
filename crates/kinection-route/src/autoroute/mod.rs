@@ -4,7 +4,7 @@ mod diffpair;
 mod escape;
 mod grid;
 
-use self::astar::{AstarScratch, SubPath, bump_continuous_conflict_history, route_single_job};
+use self::astar::{bump_continuous_conflict_history, route_single_job, AstarScratch, SubPath};
 use self::diagnostics::{
     build_timeout_bottleneck, cluster_reachability_groups, describe_unreachable_net,
     greedy_conflict_free_subset, identify_nearby_blockers, identify_pad_blockers,
@@ -12,18 +12,18 @@ use self::diagnostics::{
 };
 use self::diffpair::route_coupled_diffpairs;
 use self::escape::{
-    TerminalCluster, build_terminal_clusters, materialize_solution_copper,
-    widen_committed_power_trunks,
+    build_terminal_clusters, materialize_solution_copper, widen_committed_power_trunks,
+    TerminalCluster,
 };
 use self::grid::{
-    BucketKey, GridSpec, OWN_LANE_BIAS, ObstacleBucket, apply_pad_mouth_lanes,
-    build_obstacle_bucket, build_pad_mouth_lanes, precompute_job_costs, probe_halo_at,
+    apply_pad_mouth_lanes, build_obstacle_bucket, build_pad_mouth_lanes, precompute_job_costs,
+    probe_halo_at, BucketKey, GridSpec, ObstacleBucket, OWN_LANE_BIAS,
 };
+use crate::geom_util::{build_net_clearance_map, copper_sets_conflict, CachedOutline};
 use crate::RouteError;
-use crate::geom_util::{CachedOutline, build_net_clearance_map, copper_sets_conflict};
 use kinection_model::{
-    BoardState, Diagnostic, NetRole, Point2D, Provenance, Rect2D, TrackSegment, Via, WorldPad,
-    codes,
+    codes, BoardState, Diagnostic, NetRole, Point2D, Provenance, Rect2D, TrackSegment, Via,
+    WorldPad,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -206,7 +206,6 @@ impl CongestionMap {
     }
 }
 
-
 pub fn auto_route(
     board: &mut BoardState,
     cfg: &AutoRouteConfig,
@@ -331,7 +330,11 @@ fn seeded_sequential_then_negotiate(
     };
     for (i, net) in selected.iter().enumerate() {
         if cfg.progress {
-            eprintln!("route-auto: sequential seed {}/{}: {net}", i + 1, selected.len());
+            eprintln!(
+                "route-auto: sequential seed {}/{}: {net}",
+                i + 1,
+                selected.len()
+            );
         }
         let r = execute_negotiation_pass(board, std::slice::from_ref(net), &seq_cfg, false)?;
         merged.iterations_used = merged.iterations_used.max(r.iterations_used);
@@ -408,13 +411,18 @@ fn seeded_sequential_then_negotiate(
         let still: BTreeSet<&String> = seq_unrouted.iter().collect();
         merged.infeasible.retain(|n| !still.contains(n));
         merged.timeout.retain(|n| !still.contains(n));
-        merged.partial.retain(|p| !still.contains(&p.net) || joint_rep.partial.is_empty());
+        merged
+            .partial
+            .retain(|p| !still.contains(&p.net) || joint_rep.partial.is_empty());
         merged
             .diagnostics
             .retain(|d| !d.nets.iter().any(|n| still.contains(n)));
-        merged
-            .infeasible
-            .extend(joint_rep.infeasible.into_iter().filter(|n| still.contains(n)));
+        merged.infeasible.extend(
+            joint_rep
+                .infeasible
+                .into_iter()
+                .filter(|n| still.contains(n)),
+        );
         merged
             .timeout
             .extend(joint_rep.timeout.into_iter().filter(|n| still.contains(n)));
@@ -556,7 +564,11 @@ fn filter_report_to_selected(
         .collect();
     let status = if unrouted.is_empty() {
         RouteStatus::Complete
-    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() && partial.is_empty() {
+    } else if !infeasible.is_empty()
+        && routed.is_empty()
+        && timeout.is_empty()
+        && partial.is_empty()
+    {
         RouteStatus::Infeasible
     } else {
         RouteStatus::Partial
@@ -695,14 +707,8 @@ fn execute_negotiation_pass(
                 &conn.pad_clusters,
             );
 
-            let (mut base_cost, mut via_allowed, base_via_cost, h_min) = precompute_job_costs(
-                &grid,
-                bucket,
-                net_id,
-                &net_pads,
-                corr,
-                cfg.default_via_cost,
-            );
+            let (mut base_cost, mut via_allowed, base_via_cost, h_min) =
+                precompute_job_costs(&grid, bucket, net_id, &net_pads, corr, cfg.default_via_cost);
             apply_pad_mouth_lanes(
                 &grid,
                 &mouth_lanes,
@@ -783,7 +789,14 @@ fn execute_negotiation_pass(
             {
                 best_partial = Some((
                     largest,
-                    (cand_w, clusters, base_cost, via_allowed, base_via_cost, h_min),
+                    (
+                        cand_w,
+                        clusters,
+                        base_cost,
+                        via_allowed,
+                        base_via_cost,
+                        h_min,
+                    ),
                 ));
             }
         }
@@ -903,22 +916,18 @@ fn execute_negotiation_pass(
                     continue;
                 };
                 // A job's own halo covers its center cells (+1); > 1 means a peer job's halo encroaches!
-                if sol
-                    .center_track_cells
+                if sol.center_track_cells.iter().any(|&idx| {
+                    probe_halo_at(
+                        &grid,
+                        &congestion.halo_track,
+                        idx,
+                        jobs[ji].extra_probe_max_d,
+                        jobs[ji].extra_probe_rad_sq_cells,
+                    ) > 1
+                }) || sol
+                    .center_via_cells
                     .iter()
-                    .any(|&idx| {
-                        probe_halo_at(
-                            &grid,
-                            &congestion.halo_track,
-                            idx,
-                            jobs[ji].extra_probe_max_d,
-                            jobs[ji].extra_probe_rad_sq_cells,
-                        ) > 1
-                    })
-                    || sol
-                        .center_via_cells
-                        .iter()
-                        .any(|&idx| congestion.halo_via[idx] > 1)
+                    .any(|&idx| congestion.halo_via[idx] > 1)
                 {
                     need_reroute[ji] = true;
                 }
@@ -1083,7 +1092,14 @@ fn execute_negotiation_pass(
     }
 
     // Post-widen trunk segments for any wide power/netclass jobs that used narrower routing width
-    widen_committed_power_trunks(board, &outline, &all_pads, &net_clr_map, &jobs, &committed_indices);
+    widen_committed_power_trunks(
+        board,
+        &outline,
+        &all_pads,
+        &net_clr_map,
+        &jobs,
+        &committed_indices,
+    );
 
     let mut routed = already_routed;
     let mut infeasible = Vec::new();
@@ -1291,7 +1307,11 @@ fn execute_negotiation_pass(
 
     let status = if unrouted.is_empty() {
         RouteStatus::Complete
-    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() && partial.is_empty() {
+    } else if !infeasible.is_empty()
+        && routed.is_empty()
+        && timeout.is_empty()
+        && partial.is_empty()
+    {
         RouteStatus::Infeasible
     } else {
         RouteStatus::Partial
@@ -1310,4 +1330,3 @@ fn execute_negotiation_pass(
         partial,
     })
 }
-

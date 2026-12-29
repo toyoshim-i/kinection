@@ -673,9 +673,7 @@ pub struct ComponentInstance {
 
 impl ComponentInstance {
     pub fn hierarchy_prefix(&self) -> &str {
-        self.path
-            .rsplit_once('.')
-            .map_or("", |(prefix, _)| prefix)
+        self.path.rsplit_once('.').map_or("", |(prefix, _)| prefix)
     }
 
     pub fn net_for_pad(&self, pad_number: &str) -> Option<&str> {
@@ -1203,8 +1201,7 @@ impl BoardState {
         let mut out = Vec::with_capacity(fp.pads.len());
         for pad in &fp.pads {
             let center = pl.local_to_board(pad.local_x, pad.local_y);
-            let mapped_layers: Vec<String> =
-                pad.layers.iter().map(|l| pl.map_layer(l)).collect();
+            let mapped_layers: Vec<String> = pad.layers.iter().map(|l| pl.map_layer(l)).collect();
             let copper_layers = self.stackup.expand_pad_layers(&mapped_layers);
             // Exclude non-copper, non-drilled apertures (e.g. `F.Paste` split stencil pads on QFN EP).
             if copper_layers.is_empty() && pad.drill_mm.is_none() {
@@ -1499,10 +1496,9 @@ impl BoardState {
         for (si, seg) in segs.iter().enumerate() {
             let mut endpoints_anchored = [false, false];
             for (ei, &ep) in [seg.start, seg.end].iter().enumerate() {
-                if net_pads
-                    .iter()
-                    .any(|p| p.touches_point_on_layer(ep, &seg.layer, seg.width_mm * 0.5 + touch_tol))
-                {
+                if net_pads.iter().any(|p| {
+                    p.touches_point_on_layer(ep, &seg.layer, seg.width_mm * 0.5 + touch_tol)
+                }) {
                     endpoints_anchored[ei] = true;
                     continue;
                 }

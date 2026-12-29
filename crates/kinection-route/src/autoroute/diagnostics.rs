@@ -1,6 +1,6 @@
 use super::escape::TerminalCluster;
 use super::grid::GridSpec;
-use super::{BottleneckInfo, DX, DY, RouteJob, RoutedSolution};
+use super::{BottleneckInfo, RouteJob, RoutedSolution, DX, DY};
 use crate::geom_util::copper_sets_conflict;
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{BoardState, Point2D, Rect2D, WorldPad};
@@ -34,7 +34,6 @@ pub(super) fn greedy_conflict_free_subset(
     }
     committed
 }
-
 
 pub(super) fn identify_nearby_blockers(
     board: &BoardState,
@@ -318,7 +317,10 @@ pub(super) fn pad_blockers_within(
     for other in all_pads {
         if other.net.as_deref() == Some(net_name)
             || (other.component_path == pad.component_path && other.pad_number == pad.pad_number)
-            || !other.copper_layers.iter().any(|l| pad.copper_layers.contains(l))
+            || !other
+                .copper_layers
+                .iter()
+                .any(|l| pad.copper_layers.contains(l))
         {
             continue;
         }
@@ -366,9 +368,16 @@ pub(super) fn pad_blockers_within(
 
 /// Describes why no terminal clusters of `net_name` can be connected, naming each pad with
 /// its immediate blockers (falling back to the coarse nearby-item scan).
-pub(super) fn describe_unreachable_net(board: &BoardState, all_pads: &[WorldPad], net_name: &str) -> Vec<String> {
+pub(super) fn describe_unreachable_net(
+    board: &BoardState,
+    all_pads: &[WorldPad],
+    net_name: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for pad in all_pads.iter().filter(|p| p.net.as_deref() == Some(net_name)) {
+    for pad in all_pads
+        .iter()
+        .filter(|p| p.net.as_deref() == Some(net_name))
+    {
         let bl = identify_pad_blockers(board, all_pads, pad, net_name);
         if !bl.is_empty() {
             out.push(format!(
@@ -388,7 +397,11 @@ pub(super) fn describe_unreachable_net(board: &BoardState, all_pads: &[WorldPad]
     out
 }
 
-pub(super) fn nearest_components_to_rect(board: &BoardState, rect: Rect2D, count: usize) -> Vec<String> {
+pub(super) fn nearest_components_to_rect(
+    board: &BoardState,
+    rect: Rect2D,
+    count: usize,
+) -> Vec<String> {
     let center = rect.center();
     let mut dists: Vec<(f64, String)> = board
         .components
@@ -406,4 +419,3 @@ pub(super) fn nearest_components_to_rect(board: &BoardState, rect: Rect2D, count
     dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     dists.into_iter().take(count).map(|(_, p)| p).collect()
 }
-

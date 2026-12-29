@@ -8,13 +8,13 @@ pub mod snapshot;
 pub use board::*;
 pub use diag::{Diagnostic, Severity};
 pub use geom::{
-    BoardFrame, Contour, ContourPrimitive, CornerStyle, Point2D, Rect2D, is_octilinear, mst_edges,
-    normalize_angle_deg, round4,
+    is_octilinear, mst_edges, normalize_angle_deg, round4, BoardFrame, Contour, ContourPrimitive,
+    CornerStyle, Point2D, Rect2D,
 };
 pub use rng::DeterministicRng;
 pub use snapshot::{
-    BoardMetrics, ComponentDelta, SnapshotComparison, compare_states, list_snapshots,
-    load_snapshot, save_snapshot, summarize_metrics,
+    compare_states, list_snapshots, load_snapshot, save_snapshot, summarize_metrics, BoardMetrics,
+    ComponentDelta, SnapshotComparison,
 };
 
 #[cfg(test)]
@@ -53,8 +53,17 @@ mod tests {
 
     #[test]
     fn test_net_selection_bus_ranges_and_wildcards() {
-        let mut board = BoardState::new("test", LayerStackup::two_layer(1.6), DesignRules::default());
-        for name in ["GND", "CHR[0]", "CHR[1]", "CHR[2]", "CHR[10]", "MCU.QSPI_SD0", "MCU.QSPI_SCLK"] {
+        let mut board =
+            BoardState::new("test", LayerStackup::two_layer(1.6), DesignRules::default());
+        for name in [
+            "GND",
+            "CHR[0]",
+            "CHR[1]",
+            "CHR[2]",
+            "CHR[10]",
+            "MCU.QSPI_SD0",
+            "MCU.QSPI_SCLK",
+        ] {
             board.nets.push(NetDef {
                 name: name.into(),
                 width_mm: None,
@@ -82,7 +91,8 @@ mod tests {
 
     #[test]
     fn test_net_connectivity_and_via_length() {
-        let mut board = BoardState::new("test", LayerStackup::two_layer(1.2), DesignRules::default());
+        let mut board =
+            BoardState::new("test", LayerStackup::two_layer(1.2), DesignRules::default());
         board.footprints.insert(
             "Test:R0402".into(),
             FootprintDef {

@@ -158,12 +158,7 @@ pub fn compare_states(
     let base_pos: BTreeMap<&str, Option<(f64, f64, f64)>> = base
         .components
         .iter()
-        .map(|c| {
-            (
-                c.path.as_str(),
-                c.placement.map(|p| (p.u, p.v, p.rot_deg)),
-            )
-        })
+        .map(|c| (c.path.as_str(), c.placement.map(|p| (p.u, p.v, p.rot_deg))))
         .collect();
 
     let mut moved_components = Vec::new();
@@ -199,9 +194,8 @@ pub fn compare_states(
         .cloned()
         .collect();
 
-    let track_length_delta_mm = round4(
-        target_metrics.total_track_length_mm - base_metrics.total_track_length_mm,
-    );
+    let track_length_delta_mm =
+        round4(target_metrics.total_track_length_mm - base_metrics.total_track_length_mm);
     let via_count_delta = target_metrics.total_vias as isize - base_metrics.total_vias as isize;
 
     SnapshotComparison {

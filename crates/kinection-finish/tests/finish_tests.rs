@@ -166,7 +166,11 @@ fn place_r0402(
 
 #[test]
 fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
-    let mut board = BoardState::new("pour_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "pour_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 24.0, 18.0);
     add_test_r0402_footprint(&mut board);
 
@@ -191,8 +195,12 @@ fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
         Some("GND"),
         Some("SIG"),
     );
-    board.nets.push(make_net("GND", vec![("C1", "1"), ("C2", "1")]));
-    board.nets.push(make_net("SIG", vec![("C1", "2"), ("C2", "2")]));
+    board
+        .nets
+        .push(make_net("GND", vec![("C1", "1"), ("C2", "1")]));
+    board
+        .nets
+        .push(make_net("SIG", vec![("C1", "2"), ("C2", "2")]));
 
     // Dense F.Cu track slicing completely from South edge (v=0) to North edge (v=18) at u=15.0.
     board.tracks.push(TrackSegment {
@@ -227,7 +235,8 @@ fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
         stitch_pitch_mm: Some(4.0),
         ..PourConfig::default()
     };
-    let single_rep = apply_copper_pour(&mut board, &single_cfg).expect("single-layer pour succeeds");
+    let single_rep =
+        apply_copper_pour(&mut board, &single_cfg).expect("single-layer pour succeeds");
 
     assert_eq!(board.find_net("GND").unwrap().role, NetRole::Pour);
     assert_eq!(single_rep.zones_updated, 1);
@@ -309,11 +318,8 @@ fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
     for (i, sv) in stitch_vias.iter().enumerate() {
         let via_r = sv.diameter_mm * 0.5;
         assert!(!point_in_polygon(sv.at, &via_ko_poly));
-        let d_track = point_to_segment_distance(
-            sv.at,
-            Point2D::new(15.0, 0.0),
-            Point2D::new(15.0, 18.0),
-        );
+        let d_track =
+            point_to_segment_distance(sv.at, Point2D::new(15.0, 0.0), Point2D::new(15.0, 18.0));
         assert!(d_track >= via_r + 0.15 + 0.35 * 0.5 - 1e-3);
         for pad in &all_pads {
             let pad_half = pad.size_w.max(pad.size_h) * 0.5;
@@ -343,7 +349,11 @@ fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
 
 #[test]
 fn test_pour_concave_and_rounded_outline_inset_and_error_codes() {
-    let mut board = BoardState::new("concave", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "concave",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     // Concave notched cartridge-like L/T contour
     let notched = vec![
         Point2D::new(0.0, 4.0),
@@ -389,18 +399,30 @@ fn test_pour_concave_and_rounded_outline_inset_and_error_codes() {
         ..PourConfig::default()
     };
     apply_copper_pour(&mut board, &cfg).expect("concave inset succeeds");
-    assert!(polygon_contained_in(&board.zones[0].polygon, &notched, 0.50));
+    assert!(polygon_contained_in(
+        &board.zones[0].polygon,
+        &notched,
+        0.50
+    ));
 
     // Rounded rectangle outline with corner radius smaller than inset also insets cleanly
     board.outline.outer = Contour::rounded_rect(0.0, 0.0, 20.0, 15.0, 0.20);
     let outer_rr = board.outline.outer.discretize(0.05);
     apply_copper_pour(&mut board, &cfg).expect("small-fillet rounded_rect inset succeeds");
-    assert!(polygon_contained_in(&board.zones[0].polygon, &outer_rr, 0.50));
+    assert!(polygon_contained_in(
+        &board.zones[0].polygon,
+        &outer_rr,
+        0.50
+    ));
 }
 
 #[test]
 fn test_cleanup_copper_prunes_dangling_stubs_and_orphan_vias_preserving_locked() {
-    let mut board = BoardState::new("cleanup", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "cleanup",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
     add_test_r0402_footprint(&mut board);
     place_r0402(
@@ -423,7 +445,9 @@ fn test_cleanup_copper_prunes_dangling_stubs_and_orphan_vias_preserving_locked()
         Some("SIG"),
         None,
     );
-    board.nets.push(make_net("SIG", vec![("R1", "1"), ("R2", "1")]));
+    board
+        .nets
+        .push(make_net("SIG", vec![("R1", "1"), ("R2", "1")]));
 
     // Valid routed segment connecting R1.1 (5.5, 10.0) to R2.1 (15.5, 10.0).
     board.tracks.push(TrackSegment {
@@ -528,7 +552,10 @@ fn test_cleanup_copper_prunes_dangling_stubs_and_orphan_vias_preserving_locked()
     assert_eq!(rep.orphan_vias_removed, 1);
 
     let remaining_track_ids: Vec<&str> = board.tracks.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(remaining_track_ids, vec!["main_route", "locked_manual_stub"]);
+    assert_eq!(
+        remaining_track_ids,
+        vec!["main_route", "locked_manual_stub"]
+    );
 
     let remaining_via_ids: Vec<&str> = board.vias.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(remaining_via_ids, vec!["locked_via"]);
@@ -537,7 +564,11 @@ fn test_cleanup_copper_prunes_dangling_stubs_and_orphan_vias_preserving_locked()
 
 #[test]
 fn test_auto_place_silkscreen_avoids_pads_vias_edges_and_label_overlaps() {
-    let mut board = BoardState::new("silk_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "silk_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 20.0, 15.0);
     add_test_r0402_footprint(&mut board);
 
@@ -652,10 +683,16 @@ fn test_auto_place_silkscreen_avoids_pads_vias_edges_and_label_overlaps() {
 
 #[test]
 fn test_render_board_full_and_zoom_svg_and_png_decoding() {
-    let mut board =
-        BoardState::new("render_demo", LayerStackup::four_layer(1.6), DesignRules::jlcpcb_4layer());
+    let mut board = BoardState::new(
+        "render_demo",
+        LayerStackup::four_layer(1.6),
+        DesignRules::jlcpcb_4layer(),
+    );
     board.outline.outer = Contour::rounded_rect(0.0, 0.0, 32.0, 22.0, 1.5);
-    board.outline.cutouts.push(Contour::rect(14.0, 16.0, 18.0, 19.0));
+    board
+        .outline
+        .cutouts
+        .push(Contour::rect(14.0, 16.0, 18.0, 19.0));
 
     board.keepouts.push(KeepoutZone {
         name: "antenna_ko".into(),
@@ -721,7 +758,9 @@ fn test_render_board_full_and_zoom_svg_and_png_decoding() {
     });
 
     board.nets.push(make_net("GND", vec![("J1", "1")]));
-    board.nets.push(make_net("SIG_A", vec![("R1", "1"), ("R2", "1")]));
+    board
+        .nets
+        .push(make_net("SIG_A", vec![("R1", "1"), ("R2", "1")]));
     board.nets.push(make_net(
         "UNROUTED_B",
         vec![("R1", "2"), ("R2", "2"), ("J1", "2")],
@@ -868,8 +907,11 @@ fn test_render_board_full_and_zoom_svg_and_png_decoding() {
 
 #[test]
 fn test_pour_fanout_via_connects_pinched_smd_pad_and_cutout_splits_island() {
-    let mut board =
-        BoardState::new("fanout_pour", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "fanout_pour",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 20.0, 20.0);
     // Cutout + forbid_copperpour keepout splitting F.Cu vertically if combined, or here test SMD pad fenced in on F.Cu.
     add_test_r0402_footprint(&mut board);
@@ -972,8 +1014,11 @@ fn test_pour_fanout_via_connects_pinched_smd_pad_and_cutout_splits_island() {
 
 #[test]
 fn test_render_board_plus_v_up_orientation_and_layer_net_filters() {
-    let mut board =
-        BoardState::new("orient_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "orient_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 20.0, 20.0);
     add_test_r0402_footprint(&mut board);
 
@@ -999,8 +1044,12 @@ fn test_render_board_plus_v_up_orientation_and_layer_net_filters() {
         Some("NET_B"),
         Some("NET_B"),
     );
-    board.nets.push(make_net("NET_F", vec![("R_NORTH", "1"), ("R_NORTH", "2")]));
-    board.nets.push(make_net("NET_B", vec![("R_SOUTH", "1"), ("R_SOUTH", "2")]));
+    board
+        .nets
+        .push(make_net("NET_F", vec![("R_NORTH", "1"), ("R_NORTH", "2")]));
+    board
+        .nets
+        .push(make_net("NET_B", vec![("R_SOUTH", "1"), ("R_SOUTH", "2")]));
 
     let opts = RenderOptions {
         width_px: 400,
@@ -1042,7 +1091,10 @@ fn test_render_board_plus_v_up_orientation_and_layer_net_filters() {
             }
         }
     }
-    assert!(red_top > 20 && red_bottom == 0, "+v North F.Cu pad must appear in top half of PNG");
+    assert!(
+        red_top > 20 && red_bottom == 0,
+        "+v North F.Cu pad must appear in top half of PNG"
+    );
     assert!(
         blue_bottom > 20 && blue_top == 0,
         "Low-v South B.Cu pad must appear in bottom half of PNG"
@@ -1065,18 +1117,33 @@ fn test_render_board_plus_v_up_orientation_and_layer_net_filters() {
     let any_red = b_buf[..b_info.buffer_size()]
         .chunks_exact(4)
         .any(|px| px[0] > 180 && px[1] < 110 && px[2] < 110);
-    assert!(!any_red, "Filtering layers=['B.Cu'] must suppress F.Cu pads/tracks");
+    assert!(
+        !any_red,
+        "Filtering layers=['B.Cu'] must suppress F.Cu pads/tracks"
+    );
 }
-
 
 #[test]
 fn test_stitch_vias_never_land_where_only_one_layer_fills() {
     // Issue #9: GND on F.Cu+B.Cu, then a higher-priority AGND island on F.Cu and a B.Cu-only
     // copper-pour keepout. Every remaining stitch via must be fillable on both layers.
-    let mut board = BoardState::new("stitch_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "stitch_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
     add_test_r0402_footprint(&mut board);
-    place_r0402(&mut board, "C1", 5.0, 5.0, 0.0, ComponentSide::Front, Some("GND"), Some("AGND"));
+    place_r0402(
+        &mut board,
+        "C1",
+        5.0,
+        5.0,
+        0.0,
+        ComponentSide::Front,
+        Some("GND"),
+        Some("AGND"),
+    );
     board.nets.push(make_net("GND", vec![("C1", "1")]));
     board.nets.push(make_net("AGND", vec![("C1", "2")]));
 

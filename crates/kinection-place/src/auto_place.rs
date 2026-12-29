@@ -1,11 +1,9 @@
 use crate::error::PlaceError;
-use crate::validate::{
-    PlacementValidation, resolve_nearby_pad_numbers, validate_placement,
-};
+use crate::validate::{resolve_nearby_pad_numbers, validate_placement, PlacementValidation};
 use kinection_model::geom::{point_in_polygon, polygon_contained_in, polygons_overlap};
 use kinection_model::{
-    BoardState, ComponentSide, DeterministicRng, NetRole, Placement, PlacementConstraint, Point2D,
-    Rect2D, normalize_angle_deg, round4,
+    normalize_angle_deg, round4, BoardState, ComponentSide, DeterministicRng, NetRole, Placement,
+    PlacementConstraint, Point2D, Rect2D,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,14 +204,22 @@ impl SolverCtx {
         pose
     }
 
-    fn single_comp_boundary_penalty(&self, idx: usize, pose: CompPose, geom: &CompGeomCache) -> f64 {
+    fn single_comp_boundary_penalty(
+        &self,
+        idx: usize,
+        pose: CompPose,
+        geom: &CompGeomCache,
+    ) -> f64 {
         if !pose.placed {
             return 0.0;
         }
         let mut penalty = 0.0;
 
         if self.has_outline && !matches!(self.comps[idx].constraint, PlacementConstraint::Locked) {
-            if matches!(self.comps[idx].constraint, PlacementConstraint::SlideSegment { .. }) {
+            if matches!(
+                self.comps[idx].constraint,
+                PlacementConstraint::SlideSegment { .. }
+            ) {
                 let anchor_pt = Point2D::new(pose.u, pose.v);
                 if !point_in_polygon(anchor_pt, &self.outer_poly) {
                     penalty += 12_000.0;
@@ -229,8 +235,11 @@ impl SolverCtx {
                     .outer_bbox
                     .expand(-SAFETY_OUTLINE_MARGIN_MM)
                     .contains_rect(geom.true_bbox);
-                let inside_poly =
-                    polygon_contained_in(&geom.true_poly, &self.outer_poly, SAFETY_OUTLINE_MARGIN_MM);
+                let inside_poly = polygon_contained_in(
+                    &geom.true_poly,
+                    &self.outer_poly,
+                    SAFETY_OUTLINE_MARGIN_MM,
+                );
                 if !inside_bbox || !inside_poly {
                     let over_u = (self.outer_bbox.u0 - geom.true_bbox.u0).max(0.0)
                         + (geom.true_bbox.u1 - self.outer_bbox.u1).max(0.0);
@@ -753,9 +762,7 @@ fn build_solver_ctx(
                 } else {
                     for p in &fp.pads {
                         let touches_opp_or_drill = p.drill_mm.is_some()
-                            || p.layers
-                                .iter()
-                                .any(|l| l == "*.Cu" || l == "B.Cu");
+                            || p.layers.iter().any(|l| l == "*.Cu" || l == "B.Cu");
                         if touches_opp_or_drill {
                             let hw = p.size_w * 0.5 + 0.20;
                             let hh = p.size_h * 0.5 + 0.20;
@@ -899,13 +906,13 @@ fn build_solver_ctx(
     let mut mod_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, cs) in comps.iter().enumerate() {
         if !cs.hierarchy_prefix.is_empty() {
-            mod_map.entry(cs.hierarchy_prefix.clone()).or_default().push(idx);
+            mod_map
+                .entry(cs.hierarchy_prefix.clone())
+                .or_default()
+                .push(idx);
         }
     }
-    let module_groups: Vec<Vec<usize>> = mod_map
-        .into_values()
-        .filter(|g| g.len() >= 2)
-        .collect();
+    let module_groups: Vec<Vec<usize>> = mod_map.into_values().filter(|g| g.len() >= 2).collect();
 
     // Decoupling constraints
     let mut decouples = Vec::new();
@@ -1039,11 +1046,7 @@ fn build_solver_ctx(
     ))
 }
 
-fn neighbor_attraction_target(
-    ctx: &SolverCtx,
-    idx: usize,
-    poses: &[CompPose],
-) -> Point2D {
+fn neighbor_attraction_target(ctx: &SolverCtx, idx: usize, poses: &[CompPose]) -> Point2D {
     let mut su = 0.0;
     let mut sv = 0.0;
     let mut sw = 0.0;
@@ -1112,11 +1115,10 @@ fn local_candidate_cost(
             let hub_geom = &geoms[spec.hub_idx];
             let mut best_d = f64::INFINITY;
             for &hi in &spec.hub_pads {
-                let hp = hub_geom
-                    .pad_centers
-                    .get(hi)
-                    .copied()
-                    .unwrap_or_else(|| Point2D::new(poses[spec.hub_idx].u, poses[spec.hub_idx].v));
+                let hp =
+                    hub_geom.pad_centers.get(hi).copied().unwrap_or_else(|| {
+                        Point2D::new(poses[spec.hub_idx].u, poses[spec.hub_idx].v)
+                    });
                 for &ci in &spec.cap_pads {
                     let cp = cand_geom
                         .pad_centers
@@ -1144,11 +1146,9 @@ fn local_candidate_cost(
                     .copied()
                     .unwrap_or_else(|| Point2D::new(cand_pose.u, cand_pose.v));
                 for &ci in &spec.cap_pads {
-                    let cp = cap_geom
-                        .pad_centers
-                        .get(ci)
-                        .copied()
-                        .unwrap_or_else(|| Point2D::new(poses[spec.cap_idx].u, poses[spec.cap_idx].v));
+                    let cp = cap_geom.pad_centers.get(ci).copied().unwrap_or_else(|| {
+                        Point2D::new(poses[spec.cap_idx].u, poses[spec.cap_idx].v)
+                    });
                     best_d = best_d.min(hp.dist(cp));
                 }
             }
@@ -1183,7 +1183,9 @@ fn constructive_stage1(
         .movable_indices
         .iter()
         .copied()
-        .filter(|&i| ctx.comps[i].pad_count >= 8 || (!cap_indices.contains(&i) && ctx.comps[i].pad_count > 2))
+        .filter(|&i| {
+            ctx.comps[i].pad_count >= 8 || (!cap_indices.contains(&i) && ctx.comps[i].pad_count > 2)
+        })
         .collect();
     tier1.sort_by(|&a, &b| {
         ctx.comps[b]
@@ -1288,13 +1290,12 @@ fn constructive_stage1(
                 }
             }
             _ => {
-                let search_box = if let PlacementConstraint::RegionBox { rect } =
-                    &ctx.comps[idx].constraint
-                {
-                    rect.normalized()
-                } else {
-                    ctx.outer_bbox
-                };
+                let search_box =
+                    if let PlacementConstraint::RegionBox { rect } = &ctx.comps[idx].constraint {
+                        rect.normalized()
+                    } else {
+                        ctx.outer_bbox
+                    };
                 let clamped_target = Point2D::new(
                     target.u.clamp(search_box.u0, search_box.u1),
                     target.v.clamp(search_box.v0, search_box.v1),
@@ -1496,7 +1497,11 @@ fn greedy_zero_temp_polish(
             break;
         }
         if progress {
-            eprintln!("place-auto: polish pass {}/8 ({} movable part(s) in violation)", pass + 1, violating);
+            eprintln!(
+                "place-auto: polish pass {}/8 ({} movable part(s) in violation)",
+                pass + 1,
+                violating
+            );
         }
         let mut improved_any = false;
 
@@ -1661,7 +1666,11 @@ pub fn auto_place(
 
     // Stage 2: Simulated Annealing refinement
     let mut cur_cost = stage1_cost;
-    let board_span = ctx.outer_bbox.width().max(ctx.outer_bbox.height()).max(10.0);
+    let board_span = ctx
+        .outer_bbox
+        .width()
+        .max(ctx.outer_bbox.height())
+        .max(10.0);
     let total_iters = cfg.iterations;
 
     let free_movable: Vec<usize> = ctx
@@ -1717,8 +1726,9 @@ pub fn auto_place(
             let old_local = ctx.local_cost(&index, &[pick], &poses, &geoms);
             let mut next_pose = old_pose;
             if rot_deg.is_none() && rng.next_f64() < 0.25 {
-                next_pose.rot_deg =
-                    normalize_angle_deg(old_pose.rot_deg + 90.0 * ((1 + rng.range_usize(3)) as f64));
+                next_pose.rot_deg = normalize_angle_deg(
+                    old_pose.rot_deg + 90.0 * ((1 + rng.range_usize(3)) as f64),
+                );
             } else {
                 let dt = rng.normal_f64(0.0, (0.35 * (1.0 - progress)).max(0.02));
                 next_pose.slide_t = (old_pose.slide_t + dt).clamp(0.0, 1.0);
@@ -1843,7 +1853,8 @@ pub fn auto_place(
                 geoms[a] = ctx.compute_geom(a, next_a);
                 geoms[b] = ctx.compute_geom(b, next_b);
 
-                let new_cost = cur_cost + ctx.local_cost(&index, &[a, b], &poses, &geoms) - old_local;
+                let new_cost =
+                    cur_cost + ctx.local_cost(&index, &[a, b], &poses, &geoms) - old_local;
                 let delta = new_cost - cur_cost;
                 if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
                     cur_cost = new_cost;
@@ -1911,7 +1922,10 @@ pub fn auto_place(
     geoms = best_geoms;
     greedy_zero_temp_polish(&ctx, &index, &mut poses, &mut geoms, deadline, cfg.progress);
     if cfg.progress {
-        eprintln!("place-auto: finished in {:.1}s", started.elapsed().as_secs_f64());
+        eprintln!(
+            "place-auto: finished in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     // Round placements and write back to `board.components`
@@ -1951,7 +1965,11 @@ mod tests {
 
     #[test]
     fn test_local_cost_delta_matches_total_cost_delta() {
-        let mut board = BoardState::new("delta", LayerStackup::two_layer(1.6), DesignRules::default());
+        let mut board = BoardState::new(
+            "delta",
+            LayerStackup::two_layer(1.6),
+            DesignRules::default(),
+        );
         board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
         let pad = |n: &str, x: f64| PadDef {
             number: n.into(),
@@ -2002,7 +2020,12 @@ mod tests {
                         net: Some(format!("N{}", (i + 1) / 2 + 10)),
                     },
                 ],
-                placement: Some(Placement::new(2.0 + i as f64 * 2.1, 10.0, 0.0, ComponentSide::Front)),
+                placement: Some(Placement::new(
+                    2.0 + i as f64 * 2.1,
+                    10.0,
+                    0.0,
+                    ComponentSide::Front,
+                )),
                 constraint: PlacementConstraint::Free,
                 block_id: None,
                 silk: None,
@@ -2019,13 +2042,16 @@ mod tests {
                 .components
                 .iter()
                 .flat_map(|c| {
-                    c.pads.iter().filter(|p| p.net.as_deref() == Some(n.as_str())).map(|p| PadRef {
-                        component_path: c.path.clone(),
-                        component_ref: c.refdes.clone(),
-                        pad_number: p.pad_number.clone(),
-                        port_name: p.port_name.clone(),
-                        etype: p.etype.clone(),
-                    })
+                    c.pads
+                        .iter()
+                        .filter(|p| p.net.as_deref() == Some(n.as_str()))
+                        .map(|p| PadRef {
+                            component_path: c.path.clone(),
+                            component_ref: c.refdes.clone(),
+                            pad_number: p.pad_number.clone(),
+                            port_name: p.port_name.clone(),
+                            etype: p.etype.clone(),
+                        })
                 })
                 .collect();
             board.nets.push(NetDef {
@@ -2042,8 +2068,9 @@ mod tests {
 
         let (ctx, mut poses) = build_solver_ctx(&board, &AutoPlaceConfig::default()).unwrap();
         let index = ctx.build_comp_index();
-        let mut geoms: Vec<CompGeomCache> =
-            (0..ctx.comps.len()).map(|i| ctx.compute_geom(i, poses[i])).collect();
+        let mut geoms: Vec<CompGeomCache> = (0..ctx.comps.len())
+            .map(|i| ctx.compute_geom(i, poses[i]))
+            .collect();
         let mut rng = DeterministicRng::new(3);
         for _ in 0..200 {
             let a = rng.range_usize(poses.len());

@@ -4,7 +4,11 @@ use std::f64::consts::PI;
 #[inline]
 pub fn round4(val: f64) -> f64 {
     let r = (val * 10_000.0).round() / 10_000.0;
-    if r == 0.0 { 0.0 } else { r }
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
 }
 
 #[inline]
@@ -360,8 +364,12 @@ impl Contour {
         for i in 0..4 {
             corners[i] = match corners[i] {
                 CornerStyle::Sharp => CornerStyle::Sharp,
-                CornerStyle::Fillet { .. } if s[i] > 1e-6 => CornerStyle::Fillet { radius_mm: s[i] },
-                CornerStyle::Chamfer { .. } if s[i] > 1e-6 => CornerStyle::Chamfer { size_mm: s[i] },
+                CornerStyle::Fillet { .. } if s[i] > 1e-6 => {
+                    CornerStyle::Fillet { radius_mm: s[i] }
+                }
+                CornerStyle::Chamfer { .. } if s[i] > 1e-6 => {
+                    CornerStyle::Chamfer { size_mm: s[i] }
+                }
                 _ => CornerStyle::Sharp,
             };
         }
@@ -381,7 +389,11 @@ impl Contour {
         }
 
         // Bottom edge: BL -> BR
-        push_line(&mut primitives, Point2D::new(x0 + s0, y0), Point2D::new(x1 - s1, y0));
+        push_line(
+            &mut primitives,
+            Point2D::new(x0 + s0, y0),
+            Point2D::new(x1 - s1, y0),
+        );
         // BR corner (1)
         match corners[1] {
             CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
@@ -390,13 +402,21 @@ impl Contour {
                 end: Point2D::new(x1, y0 + r).round4(),
             }),
             CornerStyle::Chamfer { size_mm: d } => {
-                push_line(&mut primitives, Point2D::new(x1 - d, y0), Point2D::new(x1, y0 + d));
+                push_line(
+                    &mut primitives,
+                    Point2D::new(x1 - d, y0),
+                    Point2D::new(x1, y0 + d),
+                );
             }
             CornerStyle::Sharp => {}
         }
 
         // Right edge: BR -> TR
-        push_line(&mut primitives, Point2D::new(x1, y0 + s1), Point2D::new(x1, y1 - s2));
+        push_line(
+            &mut primitives,
+            Point2D::new(x1, y0 + s1),
+            Point2D::new(x1, y1 - s2),
+        );
         // TR corner (2)
         match corners[2] {
             CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
@@ -405,13 +425,21 @@ impl Contour {
                 end: Point2D::new(x1 - r, y1).round4(),
             }),
             CornerStyle::Chamfer { size_mm: d } => {
-                push_line(&mut primitives, Point2D::new(x1, y1 - d), Point2D::new(x1 - d, y1));
+                push_line(
+                    &mut primitives,
+                    Point2D::new(x1, y1 - d),
+                    Point2D::new(x1 - d, y1),
+                );
             }
             CornerStyle::Sharp => {}
         }
 
         // Top edge: TR -> TL
-        push_line(&mut primitives, Point2D::new(x1 - s2, y1), Point2D::new(x0 + s3, y1));
+        push_line(
+            &mut primitives,
+            Point2D::new(x1 - s2, y1),
+            Point2D::new(x0 + s3, y1),
+        );
         // TL corner (3)
         match corners[3] {
             CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
@@ -420,13 +448,21 @@ impl Contour {
                 end: Point2D::new(x0, y1 - r).round4(),
             }),
             CornerStyle::Chamfer { size_mm: d } => {
-                push_line(&mut primitives, Point2D::new(x0 + d, y1), Point2D::new(x0, y1 - d));
+                push_line(
+                    &mut primitives,
+                    Point2D::new(x0 + d, y1),
+                    Point2D::new(x0, y1 - d),
+                );
             }
             CornerStyle::Sharp => {}
         }
 
         // Left edge: TL -> BL
-        push_line(&mut primitives, Point2D::new(x0, y1 - s3), Point2D::new(x0, y0 + s0));
+        push_line(
+            &mut primitives,
+            Point2D::new(x0, y1 - s3),
+            Point2D::new(x0, y0 + s0),
+        );
         // BL corner (0)
         match corners[0] {
             CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
@@ -435,7 +471,11 @@ impl Contour {
                 end: Point2D::new(x0 + r, y0).round4(),
             }),
             CornerStyle::Chamfer { size_mm: d } => {
-                push_line(&mut primitives, Point2D::new(x0, y0 + d), Point2D::new(x0 + d, y0));
+                push_line(
+                    &mut primitives,
+                    Point2D::new(x0, y0 + d),
+                    Point2D::new(x0 + d, y0),
+                );
             }
             CornerStyle::Sharp => {}
         }
@@ -567,7 +607,12 @@ fn push_unique_pt(pts: &mut Vec<Point2D>, p: Point2D) {
     }
 }
 
-pub fn discretize_arc(start: Point2D, mid: Point2D, end: Point2D, max_chord_err: f64) -> Vec<Point2D> {
+pub fn discretize_arc(
+    start: Point2D,
+    mid: Point2D,
+    end: Point2D,
+    max_chord_err: f64,
+) -> Vec<Point2D> {
     let ax = start.u;
     let ay = start.v;
     let bx = mid.u;
@@ -651,7 +696,13 @@ pub fn segments_intersect(a0: Point2D, a1: Point2D, b0: Point2D, b1: Point2D) ->
         || (d4.abs() <= 1e-9 && on_segment_collinear(b1, a0, a1))
 }
 
-pub fn segments_properly_cross(a0: Point2D, a1: Point2D, b0: Point2D, b1: Point2D, eps: f64) -> bool {
+pub fn segments_properly_cross(
+    a0: Point2D,
+    a1: Point2D,
+    b0: Point2D,
+    b1: Point2D,
+    eps: f64,
+) -> bool {
     let d1 = cross_2d(b0, b1, a0);
     let d2 = cross_2d(b0, b1, a1);
     let d3 = cross_2d(a0, a1, b0);

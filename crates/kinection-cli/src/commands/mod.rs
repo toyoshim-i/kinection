@@ -28,7 +28,7 @@ pub use route::{
 };
 
 use agent_man::mcp::ToolResult;
-use kinection_finish::{HighlightBox, RenderOptions, render_board};
+use kinection_finish::{render_board, HighlightBox, RenderOptions};
 use kinection_model::{BoardState, Diagnostic, Point2D, Rect2D};
 use std::path::Path;
 use std::process::ExitCode;

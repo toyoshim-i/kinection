@@ -1,8 +1,8 @@
 use super::astar::SubPath;
 use super::RouteJob;
 use crate::geom_util::{
-    CachedOutline, circle_hits_keepout, dist_point_to_pad, keepout_forbids_track,
-    keepout_forbids_via,
+    circle_hits_keepout, dist_point_to_pad, keepout_forbids_track, keepout_forbids_via,
+    CachedOutline,
 };
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{BoardState, PadKind, Point2D, Rect2D, RoutingCorridor, WorldPad};
@@ -65,16 +65,20 @@ impl GridSpec {
     }
 
     #[inline]
-    pub(super) fn window_for_bbox(&self, rect: Rect2D, margin: f64) -> (usize, usize, usize, usize) {
+    pub(super) fn window_for_bbox(
+        &self,
+        rect: Rect2D,
+        margin: f64,
+    ) -> (usize, usize, usize, usize) {
         let r = rect.expand(margin);
         let x0 = (((r.u0 - self.u0) / self.res).floor() as isize).clamp(0, self.gw as isize - 1)
             as usize;
         let y0 = (((r.v0 - self.v0) / self.res).floor() as isize).clamp(0, self.gh as isize - 1)
             as usize;
-        let x1 = (((r.u1 - self.u0) / self.res).ceil() as isize + 1).clamp(1, self.gw as isize)
-            as usize;
-        let y1 = (((r.v1 - self.v0) / self.res).ceil() as isize + 1).clamp(1, self.gh as isize)
-            as usize;
+        let x1 =
+            (((r.u1 - self.u0) / self.res).ceil() as isize + 1).clamp(1, self.gw as isize) as usize;
+        let y1 =
+            (((r.v1 - self.v0) / self.res).ceil() as isize + 1).clamp(1, self.gh as isize) as usize;
         (x0, y0, x1.max(x0 + 1), y1.max(y0 + 1))
     }
 }
@@ -91,7 +95,6 @@ pub(super) struct BucketKey {
     pub(super) via_d_um: u32,
     pub(super) via_dr_um: u32,
 }
-
 
 /// Exit lane in front of a fine-pitch SMD pad (QFN/TSSOP rows at <= 0.65 mm pitch).
 pub(super) struct PadMouthLane {
@@ -143,7 +146,9 @@ pub(super) fn build_pad_mouth_lanes(
                 o.component_path == pad.component_path
                     && o.pad_number != pad.pad_number
                     && o.kind == PadKind::Smd
-                    && o.copper_layers.iter().any(|l| pad.copper_layers.contains(l))
+                    && o.copper_layers
+                        .iter()
+                        .any(|l| pad.copper_layers.contains(l))
             })
             .map(|o| o.center.dist(pad.center))
             .filter(|d| *d > 1e-3)
@@ -220,7 +225,12 @@ pub(super) fn apply_pad_mouth_lanes(
             (a1_ext, hw_ext),
             (a0_ext, hw_ext),
         ]
-        .map(|(a, l)| Point2D::new(lane.center.u + au * a - av * l, lane.center.v + av * a + au * l));
+        .map(|(a, l)| {
+            Point2D::new(
+                lane.center.u + au * a - av * l,
+                lane.center.v + av * a + au * l,
+            )
+        });
         let Some(bb) = Rect2D::from_points(&corners) else {
             continue;
         };
@@ -352,7 +362,12 @@ pub(super) fn precompute_job_costs(
         }
     }
     let base_via_cost = corridor.map_or(default_via_cost, |c| c.via_cost) as f32;
-    (base_cost, via_allowed, base_via_cost, min_pos.clamp(0.25, 1.0))
+    (
+        base_cost,
+        via_allowed,
+        base_via_cost,
+        min_pos.clamp(0.25, 1.0),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,7 +582,6 @@ pub(super) fn build_obstacle_bucket(
     }
 }
 
-
 #[inline]
 pub(super) fn probe_halo_at(
     grid: &GridSpec,
@@ -762,4 +776,3 @@ pub(super) fn stamp_escape_segment_halo(
         }
     }
 }
-

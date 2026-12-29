@@ -1,7 +1,7 @@
 //! Headless `kicad-cli` DRC runner and Gerber/drill/position fabrication exporter.
 
-use crate::KicadError;
 use crate::export::{export_kicad_pro_and_dru, kicad_uuid_for, pad_instance_uuid};
+use crate::KicadError;
 use kinection_model::codes;
 use kinection_model::geom::{Point2D, Rect2D};
 use kinection_model::{BoardState, Diagnostic};
@@ -100,10 +100,8 @@ pub fn run_kicad_drc(
         )));
     }
 
-    let tmp_report_path = std::env::temp_dir().join(format!(
-        "kinection-drc-{}.json",
-        Uuid::new_v4()
-    ));
+    let tmp_report_path =
+        std::env::temp_dir().join(format!("kinection-drc-{}.json", Uuid::new_v4()));
 
     // If `<stem>.kicad_pro` is not present alongside `pcb_path`, temporarily materialize
     // `.kicad_pro` (and `.kicad_dru` if custom constraints exist) from `board.rules` so
@@ -148,9 +146,8 @@ pub fn run_kicad_drc(
     if created_temp_dru {
         let _ = fs::remove_file(&dru_path);
     }
-    let output = output.map_err(|e| {
-        KicadError::KicadCli(format!("failed to invoke 'kicad-cli pcb drc': {e}"))
-    })?;
+    let output = output
+        .map_err(|e| KicadError::KicadCli(format!("failed to invoke 'kicad-cli pcb drc': {e}")))?;
 
     if !tmp_report_path.is_file() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -430,8 +427,7 @@ pub fn export_gerbers_and_fab(pcb_path: &Path, out_dir: &Path) -> Result<Vec<Pat
             pcb_path.display()
         )));
     }
-    fs::create_dir_all(out_dir)
-        .map_err(|e| KicadError::io(out_dir.display().to_string(), e))?;
+    fs::create_dir_all(out_dir).map_err(|e| KicadError::io(out_dir.display().to_string(), e))?;
 
     let mut out_dir_arg = out_dir.as_os_str().to_os_string();
     out_dir_arg.push(std::path::MAIN_SEPARATOR_STR);
@@ -462,15 +458,17 @@ pub fn export_gerbers_and_fab(pcb_path: &Path, out_dir: &Path) -> Result<Vec<Pat
     let pos_path = out_dir.join(format!("{stem}-pos.csv"));
     run_checked_cli(
         kicad_cli_command()
-            .args(["pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o"])
+            .args([
+                "pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o",
+            ])
             .arg(&pos_path)
             .arg(pcb_path),
         "kicad-cli pcb export pos",
     )?;
 
     let mut files: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(out_dir)
-        .map_err(|e| KicadError::io(out_dir.display().to_string(), e))?
+    for entry in
+        fs::read_dir(out_dir).map_err(|e| KicadError::io(out_dir.display().to_string(), e))?
     {
         let entry = entry.map_err(|e| KicadError::io(out_dir.display().to_string(), e))?;
         let p = entry.path();

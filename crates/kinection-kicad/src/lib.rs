@@ -18,16 +18,16 @@ pub mod sync;
 use kinection_model::Diagnostic;
 use thiserror::Error;
 
-pub use drc::{DrcReport, export_gerbers_and_fab, run_kicad_drc};
+pub use drc::{export_gerbers_and_fab, run_kicad_drc, DrcReport};
 pub use export::{export_kicad_pcb, export_kicad_pro_and_dru, write_kicad_pcb};
 pub use footprint::{
-    FootprintSearchConfig, parse_kicad_mod, resolve_footprint, resolve_footprint_path,
+    parse_kicad_mod, resolve_footprint, resolve_footprint_path, FootprintSearchConfig,
 };
-pub use sexpr::{Sexpr, fmt_f64, format_sexpr, format_sexpr_compact, parse_sexpr, parse_sexprs};
+pub use sexpr::{fmt_f64, format_sexpr, format_sexpr_compact, parse_sexpr, parse_sexprs, Sexpr};
 pub use sync::{
-    FlatComponent, FlatComponentPad, FlatNet, FlatPadRef, KinemaIr, NearbyGroup, SyncReport,
     apply_kinema_toml, parse_kicad_netlist, parse_unit_mm, sync_board_from_ir,
-    sync_board_from_netlist,
+    sync_board_from_netlist, FlatComponent, FlatComponentPad, FlatNet, FlatPadRef, KinemaIr,
+    NearbyGroup, SyncReport,
 };
 
 #[derive(Debug, Error)]

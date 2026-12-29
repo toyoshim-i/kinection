@@ -1,12 +1,12 @@
 use kinection_model::{
-    BoardOutline, BoardState, ComponentInstance, ComponentPadBinding, ComponentSide, Contour,
-    DesignRules, FootprintDef, KeepoutZone, LayerRegionCost, LayerStackup, NetDef, NetRole, PadDef,
-    PadKind, PadRef, PadShape, Placement, PlacementConstraint, Point2D, Provenance, Rect2D,
-    RoutingCorridor, SkewGroupConstraint, codes,
+    codes, BoardOutline, BoardState, ComponentInstance, ComponentPadBinding, ComponentSide,
+    Contour, DesignRules, FootprintDef, KeepoutZone, LayerRegionCost, LayerStackup, NetDef,
+    NetRole, PadDef, PadKind, PadRef, PadShape, Placement, PlacementConstraint, Point2D,
+    Provenance, Rect2D, RoutingCorridor, SkewGroupConstraint,
 };
 use kinection_route::{
-    AutoRouteConfig, DiffPairManualSpec, FanoutConfig, ManualRouteSpec, RouteStatus, TuneConfig,
     add_manual_diffpair, add_manual_route, auto_route, clear_routes, generate_fanout, tune_lengths,
+    AutoRouteConfig, DiffPairManualSpec, FanoutConfig, ManualRouteSpec, RouteStatus, TuneConfig,
 };
 use std::collections::BTreeMap;
 
@@ -56,9 +56,10 @@ fn build_bus_board(net_count: usize, layers: usize) -> BoardState {
         outer: Contour::rect(0.0, 0.0, 40.0, 30.0),
         cutouts: Vec::new(),
     };
-    board
-        .footprints
-        .insert("Test:BUS".into(), make_row_footprint("Test:BUS", net_count, 0.8, true));
+    board.footprints.insert(
+        "Test:BUS".into(),
+        make_row_footprint("Test:BUS", net_count, 0.8, true),
+    );
 
     let mut left_pads = Vec::new();
     let mut right_pads = Vec::new();
@@ -242,10 +243,15 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
     };
     let rep1 = auto_route(&mut board, &cfg).expect("partial route succeeds without error");
     assert_eq!(rep1.status, RouteStatus::Partial);
-    assert!(!rep1.timeout.is_empty(), "expected timeout nets, got {rep1:?}");
+    assert!(
+        !rep1.timeout.is_empty(),
+        "expected timeout nets, got {rep1:?}"
+    );
     assert!(rep1.infeasible.is_empty(), "individual nets are reachable");
     assert!(
-        rep1.diagnostics.iter().any(|d| d.code == codes::ROUTE_TIMEOUT),
+        rep1.diagnostics
+            .iter()
+            .any(|d| d.code == codes::ROUTE_TIMEOUT),
         "expected route-timeout diagnostic"
     );
     let bn = rep1.bottleneck.expect("bottleneck info must be populated");
@@ -261,7 +267,9 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
     assert_eq!(rep2.status, RouteStatus::Complete, "rep2={rep2:?}");
     assert!(rep2.unrouted.is_empty());
     for i in 0..5 {
-        assert!(board.net_connectivity(&format!("CHR[{i}]")).is_fully_routed());
+        assert!(board
+            .net_connectivity(&format!("CHR[{i}]"))
+            .is_fully_routed());
     }
 }
 
@@ -281,7 +289,10 @@ fn test_hard_keepout_wall_reports_infeasible() {
     assert_eq!(rep.status, RouteStatus::Infeasible);
     assert_eq!(rep.infeasible.len(), 2);
     assert!(rep.timeout.is_empty());
-    assert!(rep.diagnostics.iter().any(|d| d.code == codes::ROUTE_INFEASIBLE));
+    assert!(rep
+        .diagnostics
+        .iter()
+        .any(|d| d.code == codes::ROUTE_INFEASIBLE));
 }
 
 #[test]
@@ -315,7 +326,9 @@ fn test_corridor_steers_bus_to_back_layer_and_four_layer_routing() {
         "expected corridor to steer tracks onto In1.Cu"
     );
     for i in 0..4 {
-        assert!(board.net_connectivity(&format!("CHR[{i}]")).is_fully_routed());
+        assert!(board
+            .net_connectivity(&format!("CHR[{i}]"))
+            .is_fully_routed());
     }
 }
 
@@ -447,8 +460,8 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
 
 #[test]
 fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
-    use kinection_model::{DiffPairConstraint, PadDef, PadKind, PadShape, TrackSegment};
     use kinection_model::geom::point_to_segment_distance;
+    use kinection_model::{DiffPairConstraint, PadDef, PadKind, PadShape, TrackSegment};
 
     let mut board = BoardState::new(
         "rp2350b_qfn80_mock",
@@ -486,9 +499,10 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
     );
 
     // Target 5-pin 1.27 mm pitch connector on the right
-    board
-        .footprints
-        .insert("FP:HDR5".into(), make_row_footprint("FP:HDR5", 5, 1.27, true));
+    board.footprints.insert(
+        "FP:HDR5".into(),
+        make_row_footprint("FP:HDR5", 5, 1.27, true),
+    );
 
     let net_specs = [
         ("1", "SIG_A", NetRole::Signal, None),
@@ -633,7 +647,10 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
             let min_edge_gap = dm_segs
                 .iter()
                 .filter(|s| s.layer == seg.layer)
-                .map(|s| point_to_segment_distance(pt, s.start, s.end) - 0.5 * (seg.width_mm + s.width_mm))
+                .map(|s| {
+                    point_to_segment_distance(pt, s.start, s.end)
+                        - 0.5 * (seg.width_mm + s.width_mm)
+                })
                 .fold(f64::INFINITY, f64::min);
             assert!(
                 (0.149..=0.551).contains(&min_edge_gap),
@@ -649,7 +666,12 @@ fn track_to_pad_gap(t: &kinection_model::TrackSegment, pad: &kinection_model::Wo
     let poly = pad.polygon();
     let mut d = f64::INFINITY;
     for i in 0..poly.len() {
-        d = d.min(segment_to_segment_distance(t.start, t.end, poly[i], poly[(i + 1) % poly.len()]));
+        d = d.min(segment_to_segment_distance(
+            t.start,
+            t.end,
+            poly[i],
+            poly[(i + 1) % poly.len()],
+        ));
     }
     if point_in_polygon(t.start, &poly) || point_in_polygon(t.end, &poly) {
         d = 0.0;
@@ -693,16 +715,27 @@ fn sot23_5_footprint() -> FootprintDef {
 #[test]
 fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() {
     // Issue #4: 1.0 mm / 0.20 mm-clearance Power5V entering SOT-23-5 pads 1 and 3 next to GND pad 2.
-    let mut board = BoardState::new("sot23_power", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    let mut board = BoardState::new(
+        "sot23_power",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
     board
         .footprints
         .insert("Package_TO_SOT_SMD:SOT-23-5".into(), sot23_5_footprint());
-    board
-        .footprints
-        .insert("FP:HDR2".into(), make_row_footprint("FP:HDR2", 2, 2.54, false));
+    board.footprints.insert(
+        "FP:HDR2".into(),
+        make_row_footprint("FP:HDR2", 2, 2.54, false),
+    );
 
-    let u1_nets = [("1", "V5_IN"), ("2", "GND"), ("3", "V5_IN"), ("4", "NC4"), ("5", "VOUT")];
+    let u1_nets = [
+        ("1", "V5_IN"),
+        ("2", "GND"),
+        ("3", "V5_IN"),
+        ("4", "NC4"),
+        ("5", "VOUT"),
+    ];
     board.components.push(ComponentInstance {
         uuid: "u1".into(),
         path: "PWR.U1".into(),
@@ -778,7 +811,10 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
         ],
     });
     for (name, pads) in [
-        ("GND", vec![pref("PWR.U1", "U1", "2"), pref("PWR.J1", "J1", "2")]),
+        (
+            "GND",
+            vec![pref("PWR.U1", "U1", "2"), pref("PWR.J1", "J1", "2")],
+        ),
         ("NC4", vec![pref("PWR.U1", "U1", "4")]),
         ("VOUT", vec![pref("PWR.U1", "U1", "5")]),
     ] {
@@ -789,7 +825,11 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
             current: None,
             netclass: None,
             diffpair: None,
-            role: if name == "GND" { NetRole::Pour } else { NetRole::Signal },
+            role: if name == "GND" {
+                NetRole::Pour
+            } else {
+                NetRole::Signal
+            },
             pads,
         });
     }
@@ -799,7 +839,10 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
         ..AutoRouteConfig::default()
     };
     let rep = auto_route(&mut board, &cfg).expect("route V5_IN");
-    assert!(rep.routed.iter().any(|n| n == "V5_IN"), "V5_IN must route: {rep:#?}");
+    assert!(
+        rep.routed.iter().any(|n| n == "V5_IN"),
+        "V5_IN must route: {rep:#?}"
+    );
 
     let pads = board.world_pads();
     let mut min_gap = f64::INFINITY;
@@ -823,12 +866,22 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
 fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
     // Issue #3: one sealed-off pad must not make a multi-pad power net all-or-nothing, and the
     // diagnostic must name that exact pad and its immediate blockers.
-    let mut board = BoardState::new("partial_power", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    let mut board = BoardState::new(
+        "partial_power",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 24.0);
-    board
-        .footprints
-        .insert("FP:HDR1".into(), make_row_footprint("FP:HDR1", 1, 2.54, false));
-    let positions = [("P.J1", 5.0, 12.0), ("P.J2", 15.0, 12.0), ("P.J3", 25.0, 12.0), ("P.J4", 35.0, 12.0)];
+    board.footprints.insert(
+        "FP:HDR1".into(),
+        make_row_footprint("FP:HDR1", 1, 2.54, false),
+    );
+    let positions = [
+        ("P.J1", 5.0, 12.0),
+        ("P.J2", 15.0, 12.0),
+        ("P.J3", 25.0, 12.0),
+        ("P.J4", 35.0, 12.0),
+    ];
     let mut pads = Vec::new();
     for (path, u, v) in positions {
         board.components.push(ComponentInstance {
@@ -928,9 +981,10 @@ fn build_converging_bus_board() -> BoardState {
     let mut board = build_bus_board(8, 2);
     // Source: horizontal fine-pitch row (pins exit south); destination: vertical row far away,
     // so every net's shortest path converges onto the same diagonal.
-    board
-        .footprints
-        .insert("Test:SRC".into(), make_row_footprint("Test:SRC", 8, 0.65, false));
+    board.footprints.insert(
+        "Test:SRC".into(),
+        make_row_footprint("Test:SRC", 8, 0.65, false),
+    );
     {
         let src = board.find_component_mut("U_SRC").unwrap();
         src.footprint_id = "Test:SRC".into();
@@ -994,9 +1048,19 @@ fn test_multi_net_bus_converges_without_detours_or_via_hopscotch() {
             .map(|p| p.center)
             .collect();
         let direct = ends[0].dist(ends[1]);
-        stats.push((net, conn.is_fully_routed(), conn.track_length_mm, conn.via_count, direct));
+        stats.push((
+            net,
+            conn.is_fully_routed(),
+            conn.track_length_mm,
+            conn.via_count,
+            direct,
+        ));
     }
-    eprintln!("bus stats: {stats:?}\nreport: {:?} elapsed {:?}", rep.status, t0.elapsed());
+    eprintln!(
+        "bus stats: {stats:?}\nreport: {:?} elapsed {:?}",
+        rep.status,
+        t0.elapsed()
+    );
     // Before #1/#2 this bus routed 3/8 nets with up to 6 vias; sequential one-by-one routing
     // reached 6/8. With pad-mouth lanes and seeded negotiation all 8 must route cleanly.
     let routed_count = stats.iter().filter(|s| s.1).count();
@@ -1010,7 +1074,10 @@ fn test_multi_net_bus_converges_without_detours_or_via_hopscotch() {
             continue;
         }
         assert!(*vias <= 2, "{net} used {vias} vias (via hopscotch)");
-        assert!(*len <= direct * 2.0, "{net} detoured: {len:.1} mm vs direct {direct:.1} mm");
+        assert!(
+            *len <= direct * 2.0,
+            "{net} detoured: {len:.1} mm vs direct {direct:.1} mm"
+        );
     }
 }
 
@@ -1018,7 +1085,11 @@ fn test_multi_net_bus_converges_without_detours_or_via_hopscotch() {
 fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
     // Issue #2: on a 0.40 mm QFN edge, routing one pin (with a bend / via near its mouth) used to
     // seal the adjacent pin, giving an alternating routed/blocked pattern.
-    let mut board = BoardState::new("qfn_edge", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    let mut board = BoardState::new(
+        "qfn_edge",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
     let n = 7usize;
     let mut qfn_pads = Vec::new();
@@ -1153,7 +1224,10 @@ fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
             failed.push(net);
         }
     }
-    assert!(failed.is_empty(), "adjacent fine-pitch pins sealed off: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "adjacent fine-pitch pins sealed off: {failed:?}"
+    );
 
     // No via may sit inside the fine-pitch pad-mouth collar.
     let pads = board.world_pads();
@@ -1179,16 +1253,20 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
     use kinection_model::geom::segment_to_segment_distance;
     use kinection_model::Severity;
 
-    let mut board = BoardState::new("qspi_tune", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    let mut board = BoardState::new(
+        "qspi_tune",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 44.0, 32.0);
     board
         .footprints
         .insert("FP:P1".into(), make_row_footprint("FP:P1", 1, 1.0, false));
 
     let specs = [
-        ("QSPI_SD2", 26.0, 26.0, false), // longest (~24.0 mm)
-        ("QSPI_SD3", 20.0, 25.3, false), // within 1.0 mm band (~23.3 mm) -> must NOT be meandered
-        ("QSPI_SD1", 12.0, 22.0, false), // short (~20.0 mm) -> tune into band with gentle waves
+        ("QSPI_SD2", 26.0, 26.0, false),  // longest (~24.0 mm)
+        ("QSPI_SD3", 20.0, 25.3, false),  // within 1.0 mm band (~23.3 mm) -> must NOT be meandered
+        ("QSPI_SD1", 12.0, 22.0, false),  // short (~20.0 mm) -> tune into band with gentle waves
         ("QSPI_LOCKED", 4.0, 22.0, true), // locked -> must emit locked warning
     ];
 
@@ -1276,7 +1354,10 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
     )
     .expect("tune qspi_data");
 
-    assert!(rep.max_skew_after_mm <= 1.0, "skew exceeded 1.0 mm: {rep:#?}");
+    assert!(
+        rep.max_skew_after_mm <= 1.0,
+        "skew exceeded 1.0 mm: {rep:#?}"
+    );
     let sd3 = rep.entries.iter().find(|e| e.net == "QSPI_SD3").unwrap();
     assert!(
         (sd3.after_mm - sd3.before_mm).abs() < 1e-4,
@@ -1315,13 +1396,25 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
             let a = sd1_segs[i];
             let b = sd1_segs[j];
             let (va, vb) = if a.end.dist(b.start) < 1e-3 {
-                ((a.end.u - a.start.u, a.end.v - a.start.v), (b.end.u - b.start.u, b.end.v - b.start.v))
+                (
+                    (a.end.u - a.start.u, a.end.v - a.start.v),
+                    (b.end.u - b.start.u, b.end.v - b.start.v),
+                )
             } else if a.end.dist(b.end) < 1e-3 {
-                ((a.end.u - a.start.u, a.end.v - a.start.v), (b.start.u - b.end.u, b.start.v - b.end.v))
+                (
+                    (a.end.u - a.start.u, a.end.v - a.start.v),
+                    (b.start.u - b.end.u, b.start.v - b.end.v),
+                )
             } else if a.start.dist(b.start) < 1e-3 {
-                ((a.start.u - a.end.u, a.start.v - a.end.v), (b.end.u - b.start.u, b.end.v - b.start.v))
+                (
+                    (a.start.u - a.end.u, a.start.v - a.end.v),
+                    (b.end.u - b.start.u, b.end.v - b.start.v),
+                )
             } else if a.start.dist(b.end) < 1e-3 {
-                ((a.start.u - a.end.u, a.start.v - a.end.v), (b.start.u - b.end.u, b.start.v - b.end.v))
+                (
+                    (a.start.u - a.end.u, a.start.v - a.end.v),
+                    (b.start.u - b.end.u, b.start.v - b.end.v),
+                )
             } else {
                 continue;
             };

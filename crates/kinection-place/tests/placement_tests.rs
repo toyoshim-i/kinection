@@ -1,13 +1,13 @@
 use kinection_model::{
-    BoardState, ComponentInstance, ComponentPadBinding, ComponentSide, Contour, DesignRules,
+    codes, BoardState, ComponentInstance, ComponentPadBinding, ComponentSide, Contour, DesignRules,
     FootprintDef, KeepoutZone, LayerStackup, NearbyConstraint, NetDef, NetRole, PadDef, PadKind,
     PadRef, PadShape, Placement, PlacementConstraint, Point2D, Provenance, Rect2D, TrackSegment,
-    Via, codes,
+    Via,
 };
 use kinection_place::{
-    AutoPlaceConfig, align_components, auto_place, define_block, dissolve_block,
-    estimate_routing_capacity, move_block, move_component, nudge_component, set_lock,
-    set_placement, validate_placement,
+    align_components, auto_place, define_block, dissolve_block, estimate_routing_capacity,
+    move_block, move_component, nudge_component, set_lock, set_placement, validate_placement,
+    AutoPlaceConfig,
 };
 use std::collections::BTreeMap;
 
@@ -223,7 +223,13 @@ fn make_connector_footprint(
     }
 }
 
-fn connect_pad(board: &mut BoardState, comp_path: &str, pad_num: &str, net_name: &str, role: NetRole) {
+fn connect_pad(
+    board: &mut BoardState,
+    comp_path: &str,
+    pad_num: &str,
+    net_name: &str,
+    role: NetRole,
+) {
     let refdes = {
         let comp = board.find_component_mut(comp_path).unwrap();
         if let Some(existing) = comp.pads.iter_mut().find(|p| p.pad_number == pad_num) {
@@ -283,11 +289,16 @@ fn new_comp(path: &str, refdes: &str, fp_id: &str) -> ComponentInstance {
 
 #[test]
 fn test_constraints_locked_slide_region_and_ops() {
-    let mut board = BoardState::new("ops_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "ops_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 60.0, 40.0);
-    board
-        .footprints
-        .insert("FP:R0402".into(), make_two_pad_smd_footprint("FP:R0402", 1.0, 1.8, 1.1));
+    board.footprints.insert(
+        "FP:R0402".into(),
+        make_two_pad_smd_footprint("FP:R0402", 1.0, 1.8, 1.1),
+    );
     board.footprints.insert(
         "FP:USBC".into(),
         make_connector_footprint("FP:USBC", 6, 0.8, 9.0, 6.0),
@@ -295,11 +306,15 @@ fn test_constraints_locked_slide_region_and_ops() {
 
     board.components.push(new_comp("J_EDGE", "J1", "FP:USBC"));
     board.components.push(new_comp("J_USB", "J2", "FP:USBC"));
-    board.components.push(new_comp("PWR.R_SENSE", "R1", "FP:R0402"));
+    board
+        .components
+        .push(new_comp("PWR.R_SENSE", "R1", "FP:R0402"));
     for idx in 2..=5 {
-        board
-            .components
-            .push(new_comp(&format!("LED.R{idx}"), &format!("R{idx}"), "FP:R0402"));
+        board.components.push(new_comp(
+            &format!("LED.R{idx}"),
+            &format!("R{idx}"),
+            "FP:R0402",
+        ));
     }
 
     // Missing component -> INSTANCE_NOT_FOUND
@@ -480,10 +495,16 @@ fn test_constraints_locked_slide_region_and_ops() {
 
 #[test]
 fn test_validation_overlaps_outline_keepout_and_decoupling() {
-    let mut board =
-        BoardState::new("validate_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "validate_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 50.0, 40.0);
-    board.outline.cutouts.push(Contour::rect(20.0, 18.0, 25.0, 22.0));
+    board
+        .outline
+        .cutouts
+        .push(Contour::rect(20.0, 18.0, 25.0, 22.0));
     board.keepouts.push(KeepoutZone {
         name: "ANTENNA_KO".into(),
         layers: vec!["F.Cu".into()],
@@ -494,12 +515,14 @@ fn test_validation_overlaps_outline_keepout_and_decoupling() {
         forbid_copperpour: true,
     });
 
-    board
-        .footprints
-        .insert("FP:C0402".into(), make_two_pad_smd_footprint("FP:C0402", 1.0, 1.8, 1.1));
-    board
-        .footprints
-        .insert("FP:QFN16".into(), make_qfn_footprint("FP:QFN16", 4, 0.65, 4.0));
+    board.footprints.insert(
+        "FP:C0402".into(),
+        make_two_pad_smd_footprint("FP:C0402", 1.0, 1.8, 1.1),
+    );
+    board.footprints.insert(
+        "FP:QFN16".into(),
+        make_qfn_footprint("FP:QFN16", 4, 0.65, 4.0),
+    );
     board.footprints.insert(
         "FP:USBC".into(),
         make_connector_footprint("FP:USBC", 6, 0.8, 9.0, 6.0),
@@ -551,11 +574,9 @@ fn test_validation_overlaps_outline_keepout_and_decoupling() {
     )
     .unwrap();
     assert!(diags.iter().any(|d| d.code == codes::KEEPOUT_VIOLATION));
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.code == codes::DECOUPLE_DISTANCE_EXCEEDED)
-    );
+    assert!(diags
+        .iter()
+        .any(|d| d.code == codes::DECOUPLE_DISTANCE_EXCEEDED));
 
     // Place C2 overlapping U1 on Front -> COURTYARD_OVERLAP
     let ov_diags = set_placement(
@@ -577,7 +598,9 @@ fn test_validation_overlaps_outline_keepout_and_decoupling() {
         false,
     )
     .unwrap();
-    assert!(!back_diags.iter().any(|d| d.code == codes::COURTYARD_OVERLAP));
+    assert!(!back_diags
+        .iter()
+        .any(|d| d.code == codes::COURTYARD_OVERLAP));
 
     // Move C2 onto internal cutout at (22, 20) -> OUT_OF_OUTLINE
     let cut_diags = move_component(
@@ -627,25 +650,33 @@ fn test_validation_overlaps_outline_keepout_and_decoupling() {
 
 #[test]
 fn test_relocatable_block_move_rotate_copper_alignment_and_boundary_nets() {
-    let mut board = BoardState::new("block_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    let mut board = BoardState::new(
+        "block_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 80.0, 60.0);
 
-    board
-        .footprints
-        .insert("FP:QFN16".into(), make_qfn_footprint("FP:QFN16", 4, 0.8, 4.0));
+    board.footprints.insert(
+        "FP:QFN16".into(),
+        make_qfn_footprint("FP:QFN16", 4, 0.8, 4.0),
+    );
     board.footprints.insert(
         "FP:SOIC8".into(),
         make_dual_row_footprint("FP:SOIC8", 4, 1.27, 4.8, 6.2, 5.2),
     );
-    board
-        .footprints
-        .insert("FP:C0402".into(), make_two_pad_smd_footprint("FP:C0402", 1.0, 1.8, 1.1));
+    board.footprints.insert(
+        "FP:C0402".into(),
+        make_two_pad_smd_footprint("FP:C0402", 1.0, 1.8, 1.1),
+    );
     board.footprints.insert(
         "FP:CONN".into(),
         make_connector_footprint("FP:CONN", 4, 2.0, 10.0, 4.0),
     );
 
-    board.components.push(new_comp("MCU.U_MCU", "U1", "FP:QFN16"));
+    board
+        .components
+        .push(new_comp("MCU.U_MCU", "U1", "FP:QFN16"));
     board
         .components
         .push(new_comp("MCU.U_FLASH", "U2", "FP:SOIC8"));
@@ -686,11 +717,35 @@ fn test_relocatable_block_move_rotate_copper_alignment_and_boundary_nets() {
 
     // Internal nets: MCU.QSPI_SCLK (U_MCU.9 <-> U_FLASH.1 via F.Cu -> Via -> B.Cu -> Via -> F.Cu),
     // and MCU.VDD_LOCAL (U_MCU.13 <-> C_BYP.1 on F.Cu).
-    connect_pad(&mut board, "MCU.U_MCU", "9", "MCU.QSPI_SCLK", NetRole::Signal);
-    connect_pad(&mut board, "MCU.U_FLASH", "1", "MCU.QSPI_SCLK", NetRole::Signal);
+    connect_pad(
+        &mut board,
+        "MCU.U_MCU",
+        "9",
+        "MCU.QSPI_SCLK",
+        NetRole::Signal,
+    );
+    connect_pad(
+        &mut board,
+        "MCU.U_FLASH",
+        "1",
+        "MCU.QSPI_SCLK",
+        NetRole::Signal,
+    );
 
-    connect_pad(&mut board, "MCU.U_MCU", "13", "MCU.VDD_LOCAL", NetRole::Power);
-    connect_pad(&mut board, "MCU.C_BYP", "1", "MCU.VDD_LOCAL", NetRole::Power);
+    connect_pad(
+        &mut board,
+        "MCU.U_MCU",
+        "13",
+        "MCU.VDD_LOCAL",
+        NetRole::Power,
+    );
+    connect_pad(
+        &mut board,
+        "MCU.C_BYP",
+        "1",
+        "MCU.VDD_LOCAL",
+        NetRole::Power,
+    );
 
     // Boundary signal/power nets crossing out to J_EXT + Pour GND net (excluded from boundary_nets!)
     connect_pad(&mut board, "MCU.U_MCU", "1", "BUS_TX", NetRole::Signal);
@@ -815,7 +870,10 @@ fn test_relocatable_block_move_rotate_copper_alignment_and_boundary_nets() {
         board
             .tracks
             .iter()
-            .filter(|t| t.provenance == Provenance::Block { id: "mcu_subsys".into() })
+            .filter(|t| t.provenance
+                == Provenance::Block {
+                    id: "mcu_subsys".into()
+                })
             .count(),
         4
     );
@@ -823,7 +881,10 @@ fn test_relocatable_block_move_rotate_copper_alignment_and_boundary_nets() {
         board
             .vias
             .iter()
-            .filter(|v| v.provenance == Provenance::Block { id: "mcu_subsys".into() })
+            .filter(|v| v.provenance
+                == Provenance::Block {
+                    id: "mcu_subsys".into()
+                })
             .count(),
         2
     );
@@ -869,12 +930,10 @@ fn test_relocatable_block_move_rotate_copper_alignment_and_boundary_nets() {
     dissolve_block(&mut board, "mcu_subsys").unwrap();
     assert!(board.blocks.is_empty());
     assert!(board.components.iter().all(|c| c.block_id.is_none()));
-    assert!(
-        board
-            .tracks
-            .iter()
-            .all(|t| !matches!(t.provenance, Provenance::Block { .. }))
-    );
+    assert!(board
+        .tracks
+        .iter()
+        .all(|t| !matches!(t.provenance, Provenance::Block { .. })));
 }
 
 #[test]
@@ -887,7 +946,10 @@ fn test_deterministic_auto_place_18_components() {
         );
         board.outline.outer = Contour::rounded_rect(0.0, 0.0, 64.0, 45.0, 2.0);
         // Internal mounting slot cutout & RF keepout
-        board.outline.cutouts.push(Contour::rect(6.0, 6.0, 9.0, 9.0));
+        board
+            .outline
+            .cutouts
+            .push(Contour::rect(6.0, 6.0, 9.0, 9.0));
         board.keepouts.push(KeepoutZone {
             name: "MECH_POST".into(),
             layers: vec!["*.Cu".into()],
@@ -1197,7 +1259,10 @@ fn test_deterministic_auto_place_18_components() {
         .unwrap()
         .placement
         .unwrap();
-    assert_eq!(edge_pl, Placement::new(32.0, 2.5, 0.0, ComponentSide::Front));
+    assert_eq!(
+        edge_pl,
+        Placement::new(32.0, 2.5, 0.0, ComponentSide::Front)
+    );
 
     let usb_pl = board_a
         .find_component("USB.J_USB")
@@ -1216,13 +1281,7 @@ fn test_deterministic_auto_place_18_components() {
     assert!(Rect2D::new(10.0, 30.0, 25.0, 38.0).contains(bulk_pl.position()));
 
     // Verify DNP resistor was also placed cleanly
-    assert!(
-        board_a
-            .find_component("IO.R6")
-            .unwrap()
-            .placement
-            .is_some()
-    );
+    assert!(board_a.find_component("IO.R6").unwrap().placement.is_some());
 
     // Determinism across repeated runs with identical seed
     assert_eq!(report_a, report_b);
@@ -1323,12 +1382,10 @@ fn test_estimate_routing_capacity_narrow_gap_and_usb_slide_relief() {
     assert_eq!(top_cut.total_estimated_capacity, 8);
     assert!(top_cut.requested_tracks > top_cut.total_estimated_capacity);
     assert_eq!(top_cut.crossing_nets.len(), 13);
-    assert!(
-        before
-            .diagnostics
-            .iter()
-            .any(|d| d.code == codes::CHANNEL_CAPACITY_DEFICIT)
-    );
+    assert!(before
+        .diagnostics
+        .iter()
+        .any(|d| d.code == codes::CHANNEL_CAPACITY_DEFICIT));
 
     // Slide J_USB away along the top edge into the open bay at u = 41.0!
     move_component(
@@ -1346,12 +1403,10 @@ fn test_estimate_routing_capacity_narrow_gap_and_usb_slide_relief() {
         after.deficit_cuts, 0,
         "Expected deficit to disappear after sliding J_USB, got: {after:#?}"
     );
-    assert!(
-        !after
-            .diagnostics
-            .iter()
-            .any(|d| d.code == codes::CHANNEL_CAPACITY_DEFICIT)
-    );
+    assert!(!after
+        .diagnostics
+        .iter()
+        .any(|d| d.code == codes::CHANNEL_CAPACITY_DEFICIT));
     assert!(after.placement_score < before.placement_score);
 }
 
@@ -1481,7 +1536,8 @@ fn test_double_sided_edge_connector_back_collision_and_slide_overhang() {
 
     // 1. Double-sided edge connector (`F.CrtYd` + `B.CrtYd` in `raw_kicad_mod`)
     let mut edge_fp = make_two_pad_smd_footprint("FP:EDGE_2SIDE", 2.54, 10.0, 6.0);
-    edge_fp.raw_kicad_mod = Some("(footprint \"EDGE\" (fp_line (start -5 -3) (end 5 3) (layer \"B.CrtYd\")))".into());
+    edge_fp.raw_kicad_mod =
+        Some("(footprint \"EDGE\" (fp_line (start -5 -3) (end 5 3) (layer \"B.CrtYd\")))".into());
     board.footprints.insert("FP:EDGE_2SIDE".into(), edge_fp);
 
     // 2. Overhanging USB-C connector: pads at y = +1.0 (inside board), courtyard overhangs to y = -2.5 (outside board!)
@@ -1607,27 +1663,35 @@ fn test_double_sided_edge_connector_back_collision_and_slide_overhang() {
     )
     .unwrap();
     let val_clean = validate_placement(&board);
-    assert!(val_clean.is_clean(), "expected clean validation, got: {val_clean:?}");
+    assert!(
+        val_clean.is_clean(),
+        "expected clean validation, got: {val_clean:?}"
+    );
 }
-
-
 
 #[test]
 fn test_auto_place_with_locked_violation_stays_fast_and_clean() {
     // Issue #5: a hard violation between two *locked* parts used to force exhaustive O(N^2)
     // polish passes over every movable part. The incremental cost model must keep this fast
     // and leave the movable parts violation-free.
-    let mut board = BoardState::new("locked_overlap", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    let mut board = BoardState::new(
+        "locked_overlap",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
     board.outline.outer = Contour::rect(0.0, 0.0, 70.0, 50.0);
-    board
-        .footprints
-        .insert("FP:QFN32".into(), make_qfn_footprint("FP:QFN32", 8, 0.5, 5.0));
-    board
-        .footprints
-        .insert("FP:C0402".into(), make_two_pad_smd_footprint("FP:C0402", 1.0, 1.6, 0.9));
-    board
-        .footprints
-        .insert("FP:CONN".into(), make_connector_footprint("FP:CONN", 6, 2.0, 13.0, 3.0));
+    board.footprints.insert(
+        "FP:QFN32".into(),
+        make_qfn_footprint("FP:QFN32", 8, 0.5, 5.0),
+    );
+    board.footprints.insert(
+        "FP:C0402".into(),
+        make_two_pad_smd_footprint("FP:C0402", 1.0, 1.6, 0.9),
+    );
+    board.footprints.insert(
+        "FP:CONN".into(),
+        make_connector_footprint("FP:CONN", 6, 2.0, 13.0, 3.0),
+    );
 
     // Two locked connectors overlapping each other (an unfixable, unrelated violation).
     for (path, u) in [("J1", 20.0), ("J2", 24.0)] {
@@ -1638,17 +1702,43 @@ fn test_auto_place_with_locked_violation_stays_fast_and_clean() {
     }
     for m in 0..4 {
         let u = format!("M{m}.U1");
-        board.components.push(new_comp(&u, &format!("U{m}"), "FP:QFN32"));
+        board
+            .components
+            .push(new_comp(&u, &format!("U{m}"), "FP:QFN32"));
         for k in 0..8 {
             let cpath = format!("M{m}.C{k}");
             board
                 .components
                 .push(new_comp(&cpath, &format!("C{}", m * 10 + k), "FP:C0402"));
-            connect_pad(&mut board, &u, &(k * 4 + 1).to_string(), &format!("M{m}.V{k}"), NetRole::Power);
-            connect_pad(&mut board, &cpath, "1", &format!("M{m}.V{k}"), NetRole::Power);
+            connect_pad(
+                &mut board,
+                &u,
+                &(k * 4 + 1).to_string(),
+                &format!("M{m}.V{k}"),
+                NetRole::Power,
+            );
+            connect_pad(
+                &mut board,
+                &cpath,
+                "1",
+                &format!("M{m}.V{k}"),
+                NetRole::Power,
+            );
             connect_pad(&mut board, &cpath, "2", "GND", NetRole::Pour);
-            connect_pad(&mut board, &u, &(k * 4 + 2).to_string(), &format!("SIG{m}_{k}"), NetRole::Signal);
-            connect_pad(&mut board, "J1", &((k % 6) + 1).to_string(), &format!("SIG{m}_{k}"), NetRole::Signal);
+            connect_pad(
+                &mut board,
+                &u,
+                &(k * 4 + 2).to_string(),
+                &format!("SIG{m}_{k}"),
+                NetRole::Signal,
+            );
+            connect_pad(
+                &mut board,
+                "J1",
+                &((k % 6) + 1).to_string(),
+                &format!("SIG{m}_{k}"),
+                NetRole::Signal,
+            );
         }
         board.nearby_groups.push(NearbyConstraint {
             hub_wire: format!("M{m}.V"),

@@ -1,6 +1,6 @@
 use super::escape::TerminalSeed;
-use super::grid::{GridSpec, compute_stamped_cells, probe_halo_at};
-use super::{AutoRouteConfig, CongestionMap, DX, DY, RouteJob, RoutedSolution, SQRT_2};
+use super::grid::{compute_stamped_cells, probe_halo_at, GridSpec};
+use super::{AutoRouteConfig, CongestionMap, RouteJob, RoutedSolution, DX, DY, SQRT_2};
 use kinection_model::{Point2D, Rect2D, RoutingCorridor, TrackSegment, Via};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -83,7 +83,6 @@ impl PartialOrd for HeapItem {
     }
 }
 
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn route_single_job(
     grid: &GridSpec,
@@ -105,14 +104,11 @@ pub(super) fn route_single_job(
     let mut subpaths: Vec<SubPath> = Vec::with_capacity(job.clusters.len() - 1);
 
     while !remaining.is_empty() {
-        let (rem_pos, &target_ci) = remaining
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                tree_bbox
-                    .dist_to_rect(job.clusters[**a].bbox)
-                    .total_cmp(&tree_bbox.dist_to_rect(job.clusters[**b].bbox))
-            })?;
+        let (rem_pos, &target_ci) = remaining.iter().enumerate().min_by(|(_, a), (_, b)| {
+            tree_bbox
+                .dist_to_rect(job.clusters[**a].bbox)
+                .total_cmp(&tree_bbox.dist_to_rect(job.clusters[**b].bbox))
+        })?;
 
         let target_cluster = &job.clusters[target_ci];
         let mut search_rect = tree_bbox.union(target_cluster.bbox);
@@ -208,7 +204,12 @@ pub(super) fn route_single_job(
 
 /// Octilinear grid walk from `(x0, y0)` to `(x1, y1)` (diagonal run first, then straight),
 /// excluding the start cell.
-pub(super) fn octilinear_cell_walk(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<(usize, usize)> {
+pub(super) fn octilinear_cell_walk(
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let (mut x, mut y) = (x0 as i64, y0 as i64);
     let (tx, ty) = (x1 as i64, y1 as i64);
@@ -574,7 +575,6 @@ pub(super) fn astar_connect(
     })
 }
 
-
 pub(super) fn bump_continuous_conflict_history(
     grid: &GridSpec,
     tracks_a: &[TrackSegment],
@@ -599,10 +599,7 @@ pub(super) fn bump_continuous_conflict_history(
                     for dx in -2..=2 {
                         let nx = ix + dx;
                         let ny = iy + dy;
-                        if nx >= 0
-                            && (nx as usize) < grid.gw
-                            && ny >= 0
-                            && (ny as usize) < grid.gh
+                        if nx >= 0 && (nx as usize) < grid.gw && ny >= 0 && (ny as usize) < grid.gh
                         {
                             congestion.history_track
                                 [la * plane + (ny as usize) * grid.gw + (nx as usize)] += 2.5;
@@ -619,4 +616,3 @@ pub(super) fn bump_continuous_conflict_history(
         }
     }
 }
-

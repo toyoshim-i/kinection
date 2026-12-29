@@ -1,11 +1,11 @@
-use crate::validate::{PlacementValidation, effective_world_courtyard, validate_placement};
+use crate::validate::{effective_world_courtyard, validate_placement, PlacementValidation};
 use kinection_model::geom::{
     mst_edges, point_in_polygon, point_strictly_in_polygon, point_to_segment_distance,
     segment_to_segment_distance, segments_intersect, segments_properly_cross,
 };
 use kinection_model::{
-    BoardState, ComponentSide, Diagnostic, NetDef, NetRole, PadKind, Point2D, Rect2D, WorldPad,
-    codes, round4,
+    codes, round4, BoardState, ComponentSide, Diagnostic, NetDef, NetRole, PadKind, Point2D,
+    Rect2D, WorldPad,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -487,9 +487,9 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             continue;
         }
 
-        if let Some(bbox) = Rect2D::from_points(
-            &net_pads.iter().map(|p| p.center).collect::<Vec<_>>(),
-        ) {
+        if let Some(bbox) =
+            Rect2D::from_points(&net_pads.iter().map(|p| p.center).collect::<Vec<_>>())
+        {
             total_hpwl_mm += bbox.width() + bbox.height();
         }
 
@@ -600,12 +600,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             {
                 if bridge.dist > 0.05
                     && bridge.dist <= 25.0
-                    && !blocked_by_third_comp(
-                        bridge,
-                        Some(i),
-                        Some(j),
-                        Some(comp_obs[i].side),
-                    )
+                    && !blocked_by_third_comp(bridge, Some(i), Some(j), Some(comp_obs[i].side))
                 {
                     candidate_cuts.push((
                         (comp_obs[i].path.clone(), comp_obs[j].path.clone()),
@@ -711,12 +706,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                     chosen_dirs.push((du, dv));
                     if !blocked_by_third_comp(bridge, Some(i), None, Some(comp.side)) {
                         let edge_label = cardinal_outline_label(du, dv);
-                        candidate_cuts.push((
-                            (comp.path.clone(), edge_label),
-                            bridge,
-                            true,
-                            false,
-                        ));
+                        candidate_cuts.push(((comp.path.clone(), edge_label), bridge, true, false));
                     }
                 }
             }
@@ -804,8 +794,12 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
 
     // Sort worst deficit first, then highest utilization ratio, then requested_tracks descending.
     bottleneck_cuts.sort_by(|a, b| {
-        let def_a = a.requested_tracks.saturating_sub(a.total_estimated_capacity);
-        let def_b = b.requested_tracks.saturating_sub(b.total_estimated_capacity);
+        let def_a = a
+            .requested_tracks
+            .saturating_sub(a.total_estimated_capacity);
+        let def_b = b
+            .requested_tracks
+            .saturating_sub(b.total_estimated_capacity);
         let util_a = (a.requested_tracks as f64) / ((a.total_estimated_capacity.max(1)) as f64);
         let util_b = (b.requested_tracks as f64) / ((b.total_estimated_capacity.max(1)) as f64);
         def_b

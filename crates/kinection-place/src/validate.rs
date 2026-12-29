@@ -2,8 +2,8 @@ use kinection_model::geom::{
     point_in_polygon, polygon_contained_in, polygon_to_polygon_distance, polygons_overlap,
 };
 use kinection_model::{
-    BoardState, ComponentInstance, ComponentSide, Diagnostic, NearbyConstraint, NetRole,
-    PlacementConstraint, Point2D, Rect2D, WorldPad, codes, round4,
+    codes, round4, BoardState, ComponentInstance, ComponentSide, Diagnostic, NearbyConstraint,
+    NetRole, PlacementConstraint, Point2D, Rect2D, WorldPad,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +50,11 @@ impl PlacementValidation {
         let wanted: BTreeSet<&str> = instance_paths.iter().map(String::as_str).collect();
         self.diagnostics
             .iter()
-            .filter(|d| d.instances.iter().any(|inst| wanted.contains(inst.as_str())))
+            .filter(|d| {
+                d.instances
+                    .iter()
+                    .any(|inst| wanted.contains(inst.as_str()))
+            })
             .cloned()
             .collect()
     }
@@ -179,9 +183,7 @@ pub(crate) fn resolve_nearby_pad_numbers(
                 || wire_upper.ends_with(&format!(".{net_upper}"))
                 || net_upper.contains(&wire_upper)
                 || wire_upper.contains(&net_upper));
-        let net_role = board
-            .find_net(net_name)
-            .map_or(NetRole::Signal, |n| n.role);
+        let net_role = board.find_net(net_name).map_or(NetRole::Signal, |n| n.role);
 
         let score = if name_matches && (wire_is_gnd == net_is_gnd) {
             4
@@ -209,30 +211,31 @@ pub(crate) fn resolve_nearby_pad_numbers(
     }
 
     // 4. Fallback: closest pads (preferring hub_wire or non-ground pads if available).
-    let fallback_pads = |comp: &ComponentInstance, map: &BTreeMap<String, Vec<String>>| -> Vec<String> {
-        if let Some(p) = map.get(&group.hub_wire) {
-            if !p.is_empty() {
-                return p.clone();
+    let fallback_pads =
+        |comp: &ComponentInstance, map: &BTreeMap<String, Vec<String>>| -> Vec<String> {
+            if let Some(p) = map.get(&group.hub_wire) {
+                if !p.is_empty() {
+                    return p.clone();
+                }
             }
-        }
-        let mut non_gnd = Vec::new();
-        for (net_name, pads) in map {
-            if !is_ground_like(net_name) {
-                for p in pads {
-                    if !non_gnd.contains(p) {
-                        non_gnd.push(p.clone());
+            let mut non_gnd = Vec::new();
+            for (net_name, pads) in map {
+                if !is_ground_like(net_name) {
+                    for p in pads {
+                        if !non_gnd.contains(p) {
+                            non_gnd.push(p.clone());
+                        }
                     }
                 }
             }
-        }
-        if !non_gnd.is_empty() {
-            return non_gnd;
-        }
-        if let Some(fp) = board.footprints.get(&comp.footprint_id) {
-            return fp.pads.iter().map(|p| p.number.clone()).collect();
-        }
-        comp.pads.iter().map(|p| p.pad_number.clone()).collect()
-    };
+            if !non_gnd.is_empty() {
+                return non_gnd;
+            }
+            if let Some(fp) = board.footprints.get(&comp.footprint_id) {
+                return fp.pads.iter().map(|p| p.number.clone()).collect();
+            }
+            comp.pads.iter().map(|p| p.pad_number.clone()).collect()
+        };
 
     (
         group.hub_wire.clone(),
@@ -428,9 +431,7 @@ pub fn validate_placement(board: &BoardState) -> PlacementValidation {
                             let anchor_in = point_in_polygon(entry.pos, &outer_poly);
                             let pads = board.component_world_pads(entry.comp);
                             anchor_in
-                                && pads
-                                    .iter()
-                                    .all(|p| point_in_polygon(p.center, &outer_poly))
+                                && pads.iter().all(|p| point_in_polygon(p.center, &outer_poly))
                         }
                     }
                     _ => polygon_contained_in(&entry.courtyard, &outer_poly, 0.0),

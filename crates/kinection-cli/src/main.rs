@@ -925,14 +925,7 @@ fn execute_command(
             render,
             json,
         } => (
-            commands::cmd_fanout(
-                &board,
-                &nets,
-                stub_width,
-                via_pitch,
-                !no_under_body,
-                render,
-            ),
+            commands::cmd_fanout(&board, &nets, stub_width, via_pitch, !no_under_body, render),
             json,
         ),
         Commands::Corridor {
@@ -1192,7 +1185,10 @@ fn execute_command(
             output,
             write_rules,
             json,
-        } => (commands::cmd_export_kicad(&board, &output, write_rules), json),
+        } => (
+            commands::cmd_export_kicad(&board, &output, write_rules),
+            json,
+        ),
         Commands::Drc {
             board,
             kicad_pcb,

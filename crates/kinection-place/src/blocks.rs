@@ -1,10 +1,8 @@
 use crate::error::PlaceError;
-use crate::validate::{
-    component_net_pads_map, effective_world_courtyard, validate_placement,
-};
+use crate::validate::{component_net_pads_map, effective_world_courtyard, validate_placement};
 use kinection_model::{
-    BoardState, Diagnostic, NetRole, Placement, Point2D, Provenance, Rect2D, RelocatableBlock,
-    normalize_angle_deg,
+    normalize_angle_deg, BoardState, Diagnostic, NetRole, Placement, Point2D, Provenance, Rect2D,
+    RelocatableBlock,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -34,9 +32,7 @@ pub fn define_block(
 ) -> Result<RelocatableBlock, PlaceError> {
     let block_id = block_id.trim();
     if block_id.is_empty() {
-        return Err(PlaceError::invalid_argument(
-            "Block ID must not be empty",
-        ));
+        return Err(PlaceError::invalid_argument("Block ID must not be empty"));
     }
     if member_patterns.is_empty() {
         return Err(PlaceError::invalid_argument(
@@ -55,7 +51,8 @@ pub fn define_block(
     // Detach any old memberships if redefining this block or moving members from another block.
     if board.blocks.remove(block_id).is_some() {
         for comp in &mut board.components {
-            if comp.block_id.as_deref() == Some(block_id) && !member_set.contains(comp.path.as_str())
+            if comp.block_id.as_deref() == Some(block_id)
+                && !member_set.contains(comp.path.as_str())
             {
                 comp.block_id = None;
             }
@@ -234,13 +231,9 @@ pub fn move_block(
     new_anchor: Point2D,
     delta_rot_deg: f64,
 ) -> Result<BlockMoveReport, PlaceError> {
-    let block = board
-        .blocks
-        .get(block_id)
-        .cloned()
-        .ok_or_else(|| {
-            PlaceError::invalid_argument(format!("Relocatable block '{block_id}' was not found"))
-        })?;
+    let block = board.blocks.get(block_id).cloned().ok_or_else(|| {
+        PlaceError::invalid_argument(format!("Relocatable block '{block_id}' was not found"))
+    })?;
 
     let old_anchor = block.anchor;
     let target_anchor = new_anchor.round4();

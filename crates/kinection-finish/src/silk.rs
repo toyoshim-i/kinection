@@ -126,8 +126,12 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
         })
         .collect();
     work_indices.sort_by(|&a, &b| {
-        let area_a = courtyards_by_idx[a].as_ref().map_or(0.0, |(_, r, _)| r.area());
-        let area_b = courtyards_by_idx[b].as_ref().map_or(0.0, |(_, r, _)| r.area());
+        let area_a = courtyards_by_idx[a]
+            .as_ref()
+            .map_or(0.0, |(_, r, _)| r.area());
+        let area_b = courtyards_by_idx[b]
+            .as_ref()
+            .map_or(0.0, |(_, r, _)| r.area());
         area_a
             .partial_cmp(&area_b)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -182,10 +186,18 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
                     // Natural orientation preference: horizontal on N/S, vertical on W/E.
                     let orient_pref: u8 = match dir {
                         Cardinal::North | Cardinal::South => {
-                            if rot_deg.abs() < 1e-3 { 0 } else { 1 }
+                            if rot_deg.abs() < 1e-3 {
+                                0
+                            } else {
+                                1
+                            }
                         }
                         Cardinal::West | Cardinal::East => {
-                            if (rot_deg - 90.0).abs() < 1e-3 { 0 } else { 1 }
+                            if (rot_deg - 90.0).abs() < 1e-3 {
+                                0
+                            } else {
+                                1
+                            }
                         }
                     };
 
@@ -250,20 +262,22 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
                         if penalty == 0.0 {
                             // Soft check: does this candidate overlap another component's courtyard on the same side?
                             let box_bbox = Rect2D::from_points(&box_poly).unwrap();
-                            let overlaps_other_cy = courtyards_by_idx
-                                .iter()
-                                .enumerate()
-                                .any(|(other_idx, entry)| {
-                                    if other_idx == comp_idx {
-                                        return false;
-                                    }
-                                    let Some((other_side, other_rect, other_poly)) = entry else {
-                                        return false;
-                                    };
-                                    *other_side == pl.side
-                                        && box_bbox.intersects(*other_rect)
-                                        && polygons_overlap(&box_poly, other_poly, 1e-4)
-                                });
+                            let overlaps_other_cy =
+                                courtyards_by_idx
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(other_idx, entry)| {
+                                        if other_idx == comp_idx {
+                                            return false;
+                                        }
+                                        let Some((other_side, other_rect, other_poly)) = entry
+                                        else {
+                                            return false;
+                                        };
+                                        *other_side == pl.side
+                                            && box_bbox.intersects(*other_rect)
+                                            && polygons_overlap(&box_poly, other_poly, 1e-4)
+                                    });
 
                             let dist_rank =
                                 (world_center.dist(pl.position()) * 10_000.0).round() as i64;
@@ -400,8 +414,8 @@ fn collect_side_pad_obstacles(
     let side_cu = side.primary_copper_layer();
     let mut out = Vec::new();
     for pad in pads {
-        let on_side = pad.kind == PadKind::NpThruHole
-            || pad.copper_layers.iter().any(|l| l == side_cu);
+        let on_side =
+            pad.kind == PadKind::NpThruHole || pad.copper_layers.iter().any(|l| l == side_cu);
         if !on_side {
             continue;
         }

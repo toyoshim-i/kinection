@@ -1,7 +1,7 @@
-use crate::ExplainCallback;
 use crate::jobs::{JobManager, RunActionRequest, SseBroker};
-use crate::state::{CachedBoardSnapshot, UiStateResponse, refresh_board_from_disk};
-use kinection_finish::{RenderOptions, render_board};
+use crate::state::{refresh_board_from_disk, CachedBoardSnapshot, UiStateResponse};
+use crate::ExplainCallback;
+use kinection_finish::{render_board, RenderOptions};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -64,15 +64,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &AppContext) -> std::io::Result
     };
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            write_response(
-                &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                INDEX_HTML.as_bytes(),
-            )
-        }
+        ("GET", "/") | ("GET", "/index.html") => write_response(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            INDEX_HTML.as_bytes(),
+        ),
         ("GET", "/app.css") => write_response(
             &mut stream,
             200,
@@ -145,11 +143,7 @@ fn handle_get_state(stream: &mut TcpStream, ctx: &AppContext) -> std::io::Result
     write_response(stream, 200, "OK", "application/json; charset=utf-8", &bytes)
 }
 
-fn handle_post_run(
-    stream: &mut TcpStream,
-    ctx: &AppContext,
-    body: &[u8],
-) -> std::io::Result<()> {
+fn handle_post_run(stream: &mut TcpStream, ctx: &AppContext, body: &[u8]) -> std::io::Result<()> {
     let parsed: RunActionRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -251,7 +245,11 @@ fn handle_get_explain(
     ctx: &AppContext,
     query: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-    let Some(code) = query.get("code").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(code) = query
+        .get("code")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return write_json(
             stream,
             400,
@@ -474,7 +472,13 @@ fn write_json(
     val: &serde_json::Value,
 ) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    write_response(stream, code, reason, "application/json; charset=utf-8", &bytes)
+    write_response(
+        stream,
+        code,
+        reason,
+        "application/json; charset=utf-8",
+        &bytes,
+    )
 }
 
 fn write_response(

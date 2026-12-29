@@ -1,12 +1,12 @@
 use super::grid::{GridSpec, ObstacleBucket};
 use super::{RouteJob, RoutedSolution};
 use crate::geom_util::{
-    CachedOutline, coalesce_collinear_octilinear, dist_point_to_pad, is_track_segment_clean,
-    octilinearize_polyline,
+    coalesce_collinear_octilinear, dist_point_to_pad, is_track_segment_clean,
+    octilinearize_polyline, CachedOutline,
 };
 use kinection_model::{
-    BoardState, Point2D, Provenance, Rect2D, TrackSegment, Via, WorldPad, deterministic_uuid,
-    round4,
+    deterministic_uuid, round4, BoardState, Point2D, Provenance, Rect2D, TrackSegment, Via,
+    WorldPad,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -24,7 +24,6 @@ pub(super) struct TerminalCluster {
     pub(super) seeds: Vec<TerminalSeed>,
     pub(super) bbox: Rect2D,
 }
-
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_terminal_clusters(
@@ -326,24 +325,21 @@ pub(super) fn add_pad_axis_escape_seeds(
 
                         let seg1 = octilinearize_polyline(&[pad.center.round4(), esc_pt]);
                         let seg2 = octilinearize_polyline(&[esc_pt, gp]);
-                        let clean = seg1
-                            .windows(2)
-                            .chain(seg2.windows(2))
-                            .all(|seg_w| {
-                                seg_w[0].dist(seg_w[1]) <= 1e-5
-                                    || is_track_segment_clean(
-                                        board,
-                                        outline,
-                                        all_pads,
-                                        net_clr_map,
-                                        net_name,
-                                        clearance_mm,
-                                        layer_name,
-                                        seg_w[0],
-                                        seg_w[1],
-                                        w_esc,
-                                    )
-                            });
+                        let clean = seg1.windows(2).chain(seg2.windows(2)).all(|seg_w| {
+                            seg_w[0].dist(seg_w[1]) <= 1e-5
+                                || is_track_segment_clean(
+                                    board,
+                                    outline,
+                                    all_pads,
+                                    net_clr_map,
+                                    net_name,
+                                    clearance_mm,
+                                    layer_name,
+                                    seg_w[0],
+                                    seg_w[1],
+                                    w_esc,
+                                )
+                        });
 
                         if clean && seen.insert((li, ux, uy)) {
                             seeds.push(TerminalSeed {
@@ -375,7 +371,6 @@ pub(super) fn add_pad_axis_escape_seeds(
     }
 }
 
-
 pub(super) fn materialize_solution_copper(
     grid: &GridSpec,
     job: &RouteJob,
@@ -386,7 +381,11 @@ pub(super) fn materialize_solution_copper(
     sol.tracks.clear();
     sol.vias.clear();
 
-    let first_layer = grid.layers.first().cloned().unwrap_or_else(|| "F.Cu".into());
+    let first_layer = grid
+        .layers
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "F.Cu".into());
     let last_layer = grid.layers.last().cloned().unwrap_or_else(|| "B.Cu".into());
     let mut seg_counter = 0usize;
     let mut via_counter = 0usize;
@@ -550,7 +549,6 @@ pub(super) fn emit_simplified_segments(
     }
 }
 
-
 /// Post-widen open trunk segments of wide power/netclass jobs that fell back to narrower width
 /// so they still achieve maximum safe copper width up to `nominal_width_mm`.
 pub(super) fn widen_committed_power_trunks(
@@ -611,4 +609,3 @@ pub(super) fn widen_committed_power_trunks(
         }
     }
 }
-

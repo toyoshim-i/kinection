@@ -7,18 +7,18 @@ pub mod manual;
 pub mod tune;
 
 pub use autoroute::{
-    PartialNetInfo, UnreachablePad,
-    AutoRouteConfig, AutoRouteReport, BottleneckInfo, NetRouteSummary, RouteStatus, auto_route,
+    auto_route, AutoRouteConfig, AutoRouteReport, BottleneckInfo, NetRouteSummary, PartialNetInfo,
+    RouteStatus, UnreachablePad,
 };
-pub use fanout::{FanoutConfig, FanoutReport, generate_fanout};
+pub use fanout::{generate_fanout, FanoutConfig, FanoutReport};
 pub use manual::{
-    DiffPairManualSpec, ManualRouteOutcome, ManualRouteSpec, add_manual_diffpair,
-    add_manual_diffpair_checked, add_manual_route, add_manual_route_checked,
-    check_manual_copper_clearance, clear_routes, set_routes_locked,
+    add_manual_diffpair, add_manual_diffpair_checked, add_manual_route, add_manual_route_checked,
+    check_manual_copper_clearance, clear_routes, set_routes_locked, DiffPairManualSpec,
+    ManualRouteOutcome, ManualRouteSpec,
 };
-pub use tune::{NetLengthEntry, TuneConfig, TuneReport, tune_lengths};
+pub use tune::{tune_lengths, NetLengthEntry, TuneConfig, TuneReport};
 
-use kinection_model::{Diagnostic, codes};
+use kinection_model::{codes, Diagnostic};
 use thiserror::Error;
 
 /// Structured routing error returned by `kinection-route` operations.

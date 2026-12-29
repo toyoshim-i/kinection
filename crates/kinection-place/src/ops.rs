@@ -1,8 +1,8 @@
 use crate::error::PlaceError;
 use crate::validate::validate_placement;
 use kinection_model::{
-    BoardState, ComponentSide, Diagnostic, Placement, PlacementConstraint, Point2D,
-    normalize_angle_deg,
+    normalize_angle_deg, BoardState, ComponentSide, Diagnostic, Placement, PlacementConstraint,
+    Point2D,
 };
 
 const SLIDE_TOLERANCE_MM: f64 = 0.02;
@@ -20,7 +20,8 @@ pub fn set_placement(
     placement: Placement,
     constraint: Option<PlacementConstraint>,
 ) -> Result<Vec<Diagnostic>, PlaceError> {
-    let (_, diags) = set_placements_batch(board, &[(target.to_string(), Some(placement), constraint)])?;
+    let (_, diags) =
+        set_placements_batch(board, &[(target.to_string(), Some(placement), constraint)])?;
     Ok(diags)
 }
 

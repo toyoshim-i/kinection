@@ -1,7 +1,7 @@
 use super::{
-    CommandResult, load_board, parse_csv_list, parse_polyline, parse_rect_or_wh, save_board,
+    load_board, parse_csv_list, parse_polyline, parse_rect_or_wh, save_board, CommandResult,
 };
-use kinection_kicad::{FootprintSearchConfig, sync_board_from_ir, sync_board_from_netlist};
+use kinection_kicad::{sync_board_from_ir, sync_board_from_netlist, FootprintSearchConfig};
 use kinection_model::{
     BoardFrame, BoardState, Contour, CornerStyle, DesignRules, KeepoutZone, LayerStackup, Point2D,
 };
@@ -24,10 +24,8 @@ pub fn cmd_init(
             board_path.display()
         ));
     }
-    let stackup = try_cmd!(
-        LayerStackup::from_layer_count(layers, thickness)
-            .map_err(|e| CommandResult::err(e.to_string()))
-    );
+    let stackup = try_cmd!(LayerStackup::from_layer_count(layers, thickness)
+        .map_err(|e| CommandResult::err(e.to_string())));
     let rules = match preset.unwrap_or(if layers == 4 {
         "jlcpcb-4layer"
     } else {
@@ -275,7 +273,9 @@ pub fn cmd_keepout(
             layers: layer_list,
             polygon: poly,
             forbid_footprints: forbid_tokens.is_empty()
-                || forbid_tokens.iter().any(|f| f == "footprints" || f == "all"),
+                || forbid_tokens
+                    .iter()
+                    .any(|f| f == "footprints" || f == "all"),
             forbid_tracks: forbid_tokens.iter().any(|f| f == "tracks" || f == "all"),
             forbid_vias: forbid_tokens.iter().any(|f| f == "vias" || f == "all"),
             forbid_copperpour: forbid_tokens
@@ -313,10 +313,9 @@ pub fn cmd_sync(
     };
 
     let toml_content = match kinema_toml_path {
-        Some(p) => Some(try_cmd!(
-            fs::read_to_string(p)
-                .map_err(|e| CommandResult::err(format!("Failed to read '{}': {e}", p.display())))
-        )),
+        Some(p) => Some(try_cmd!(fs::read_to_string(p).map_err(|e| {
+            CommandResult::err(format!("Failed to read '{}': {e}", p.display()))
+        }))),
         None => {
             let default_toml = Path::new("kinema.toml");
             if default_toml.exists() {

@@ -1,11 +1,11 @@
 use crate::jobs::JobRecord;
 use kinection_model::geom::mst_edges;
 use kinection_model::{
-    BoardFrame, BoardMetrics, BoardState, CopperZone, Diagnostic, KeepoutZone, LayerStackup,
-    NetRole, Placement, PlacementConstraint, Point2D, Rect2D, RoutingCorridor, Severity, WorldPad,
-    round4, summarize_metrics,
+    round4, summarize_metrics, BoardFrame, BoardMetrics, BoardState, CopperZone, Diagnostic,
+    KeepoutZone, LayerStackup, NetRole, Placement, PlacementConstraint, Point2D, Rect2D,
+    RoutingCorridor, Severity, WorldPad,
 };
-use kinection_place::{ChannelCut, estimate_routing_capacity};
+use kinection_place::{estimate_routing_capacity, ChannelCut};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;

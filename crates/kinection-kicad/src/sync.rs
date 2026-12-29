@@ -1,14 +1,14 @@
 //! Incremental UUID-matched synchronization from Kinema `FlatNetlistIR` JSON,
 //! `kinema.toml`, and fallback KiCad `.net` S-expression netlists.
 
+use crate::footprint::{resolve_footprint, FootprintSearchConfig};
+use crate::sexpr::{parse_sexpr, Sexpr};
 use crate::KicadError;
-use crate::footprint::{FootprintSearchConfig, resolve_footprint};
-use crate::sexpr::{Sexpr, parse_sexpr};
 use kinection_model::geom::{point_to_segment_distance, round4};
 use kinection_model::{
-    BoardState, ComponentInstance, ComponentPadBinding, DesignRules, Diagnostic,
-    DiffPairConstraint, FootprintDef, MaxLengthConstraint, NearbyConstraint, NetDef, NetRole,
-    NetclassRule, PadRef, PlacementConstraint, SkewGroupConstraint, deterministic_uuid,
+    deterministic_uuid, BoardState, ComponentInstance, ComponentPadBinding, DesignRules,
+    Diagnostic, DiffPairConstraint, FootprintDef, MaxLengthConstraint, NearbyConstraint, NetDef,
+    NetRole, NetclassRule, PadRef, PlacementConstraint, SkewGroupConstraint,
 };
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -94,7 +94,11 @@ pub struct FlatComponentPad {
     pub pad_number: String,
     #[serde(default, alias = "port", alias = "name", alias = "pinfunction")]
     pub port_name: String,
-    #[serde(default = "default_etype", alias = "pintype", alias = "electrical_type")]
+    #[serde(
+        default = "default_etype",
+        alias = "pintype",
+        alias = "electrical_type"
+    )]
     pub etype: String,
     #[serde(default, alias = "net_name", alias = "wire")]
     pub net: Option<String>,
@@ -108,12 +112,7 @@ fn default_etype() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlatPadRef {
-    #[serde(
-        default,
-        alias = "path",
-        alias = "instance_path",
-        alias = "component"
-    )]
+    #[serde(default, alias = "path", alias = "instance_path", alias = "component")]
     pub component_path: String,
     #[serde(default, alias = "refdes", alias = "ref")]
     pub component_ref: String,
@@ -451,7 +450,10 @@ fn toml_val_to_mm(v: &toml::Value, field: &str) -> Result<f64, KicadError> {
     }
 }
 
-fn get_opt_mm(table: &toml::map::Map<String, toml::Value>, keys: &[&str]) -> Result<Option<f64>, KicadError> {
+fn get_opt_mm(
+    table: &toml::map::Map<String, toml::Value>,
+    keys: &[&str],
+) -> Result<Option<f64>, KicadError> {
     for &key in keys {
         if let Some(val) = table.get(key) {
             return Ok(Some(toml_val_to_mm(val, key)?));
@@ -652,9 +654,10 @@ fn parse_kinema_toml_internal(
             if let Some(v) = get_opt_mm(rt, &["min_track_width", "min_track_width_mm"])? {
                 rules.min_track_width_mm = v;
             }
-            if let Some(v) =
-                get_opt_mm(rt, &["min_via_diameter", "min_via_diameter_mm", "min_via_size"])?
-            {
+            if let Some(v) = get_opt_mm(
+                rt,
+                &["min_via_diameter", "min_via_diameter_mm", "min_via_size"],
+            )? {
                 rules.min_via_diameter_mm = v;
             }
             if let Some(v) = get_opt_mm(rt, &["min_via_drill", "min_via_drill_mm"])? {
@@ -884,22 +887,44 @@ fn apply_netclass_table(
     prefixed_only_fallback: bool,
 ) -> Result<(), KicadError> {
     let clearance_keys: &[&str] = if prefixed_only_fallback {
-        &["default_clearance", "default_clearance_mm", "clearance", "clearance_mm"]
+        &[
+            "default_clearance",
+            "default_clearance_mm",
+            "clearance",
+            "clearance_mm",
+        ]
     } else {
         &["clearance", "clearance_mm"]
     };
     let width_keys: &[&str] = if prefixed_only_fallback {
-        &["default_track_width", "default_track_width_mm", "track_width", "track_width_mm", "width"]
+        &[
+            "default_track_width",
+            "default_track_width_mm",
+            "track_width",
+            "track_width_mm",
+            "width",
+        ]
     } else {
         &["track_width", "track_width_mm", "width"]
     };
     let via_d_keys: &[&str] = if prefixed_only_fallback {
-        &["default_via_diameter", "default_via_diameter_mm", "via_diameter", "via_diameter_mm", "via_size"]
+        &[
+            "default_via_diameter",
+            "default_via_diameter_mm",
+            "via_diameter",
+            "via_diameter_mm",
+            "via_size",
+        ]
     } else {
         &["via_diameter", "via_diameter_mm", "via_size"]
     };
     let via_dr_keys: &[&str] = if prefixed_only_fallback {
-        &["default_via_drill", "default_via_drill_mm", "via_drill", "via_drill_mm"]
+        &[
+            "default_via_drill",
+            "default_via_drill_mm",
+            "via_drill",
+            "via_drill_mm",
+        ]
     } else {
         &["via_drill", "via_drill_mm"]
     };
@@ -960,10 +985,7 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let footprint = comp_node
-                .child_str("footprint")
-                .unwrap_or("")
-                .to_string();
+            let footprint = comp_node.child_str("footprint").unwrap_or("").to_string();
 
             let uuid = comp_node
                 .find_child("tstamps")
@@ -1233,10 +1255,7 @@ fn sync_board_with_parsed_ir(
         _ => None,
     };
 
-    let effective_search = staged_toml
-        .as_ref()
-        .map(|s| &s.search)
-        .unwrap_or(search);
+    let effective_search = staged_toml.as_ref().map(|s| &s.search).unwrap_or(search);
 
     // 2. Atomically resolve every unique footprint in the IR BEFORE mutating `board`.
     let mut instances_by_fp: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1369,26 +1388,26 @@ fn sync_board_with_parsed_ir(
         for raw_pr in &flat_net.pads {
             let mut pr = resolve_pad_ref(raw_pr);
             if let Some(comp_map) = comp_pads_map.get_mut(&pr.component_path) {
-                let binding = comp_map
-                    .entry(pr.pad_number.clone())
-                    .or_insert_with(|| ComponentPadBinding {
-                        pad_number: pr.pad_number.clone(),
-                        port_name: pr.port_name.clone(),
-                        etype: if pr.etype.is_empty() {
-                            default_etype()
-                        } else {
-                            pr.etype.clone()
-                        },
-                        net: Some(flat_net.name.clone()),
-                    });
+                let binding =
+                    comp_map
+                        .entry(pr.pad_number.clone())
+                        .or_insert_with(|| ComponentPadBinding {
+                            pad_number: pr.pad_number.clone(),
+                            port_name: pr.port_name.clone(),
+                            etype: if pr.etype.is_empty() {
+                                default_etype()
+                            } else {
+                                pr.etype.clone()
+                            },
+                            net: Some(flat_net.name.clone()),
+                        });
                 binding.net = Some(flat_net.name.clone());
                 if binding.port_name.is_empty() && !pr.port_name.is_empty() {
                     binding.port_name = pr.port_name.clone();
                 } else if pr.port_name.is_empty() && !binding.port_name.is_empty() {
                     pr.port_name = binding.port_name.clone();
                 }
-                if (binding.etype.is_empty() || binding.etype == "passive")
-                    && !pr.etype.is_empty()
+                if (binding.etype.is_empty() || binding.etype == "passive") && !pr.etype.is_empty()
                 {
                     binding.etype = pr.etype.clone();
                 } else if pr.etype.is_empty() && !binding.etype.is_empty() {
@@ -1405,10 +1424,7 @@ fn sync_board_with_parsed_ir(
     let mut old_world_pads_by_uuid: HashMap<String, Vec<kinection_model::WorldPad>> =
         HashMap::new();
     for old_comp in &board.components {
-        old_world_pads_by_uuid.insert(
-            old_comp.uuid.clone(),
-            board.component_world_pads(old_comp),
-        );
+        old_world_pads_by_uuid.insert(old_comp.uuid.clone(), board.component_world_pads(old_comp));
     }
 
     // Update footprint cache
@@ -1588,11 +1604,8 @@ fn sync_board_with_parsed_ir(
     }
 
     // 5. Build `board.nets` preserving existing `NetRole` & `clearance_mm` overrides
-    let old_nets_by_name: HashMap<String, NetDef> = board
-        .nets
-        .drain(..)
-        .map(|n| (n.name.clone(), n))
-        .collect();
+    let old_nets_by_name: HashMap<String, NetDef> =
+        board.nets.drain(..).map(|n| (n.name.clone(), n)).collect();
 
     let mut new_net_names: BTreeSet<String> = BTreeSet::new();
     let mut new_nets: Vec<NetDef> = Vec::with_capacity(parsed_nets_temp.len());
@@ -1657,7 +1670,8 @@ fn sync_board_with_parsed_ir(
         .collect();
 
     let default_decouple = board.rules.default_decouple_max_mm;
-    let known_comp_paths: BTreeSet<&str> = board.components.iter().map(|c| c.path.as_str()).collect();
+    let known_comp_paths: BTreeSet<&str> =
+        board.components.iter().map(|c| c.path.as_str()).collect();
     let mut normalized_nearby: Vec<NearbyConstraint> = Vec::new();
 
     for ng in &ir.nearby_groups {
@@ -1668,10 +1682,9 @@ fn sync_board_with_parsed_ir(
         let hub_is_comp = known_comp_paths.contains(ng.hub_path.as_str())
             || board.find_component(&ng.hub_path).is_some();
         let members_are_comps = !ng.members.is_empty()
-            && ng
-                .members
-                .iter()
-                .any(|m| known_comp_paths.contains(m.as_str()) || board.find_component(m).is_some());
+            && ng.members.iter().any(|m| {
+                known_comp_paths.contains(m.as_str()) || board.find_component(m).is_some()
+            });
 
         if hub_is_comp && members_are_comps {
             let max_distance_mm = parsed_ir_max
@@ -1827,10 +1840,8 @@ fn infer_net_role(
         .map_or(upper.as_str(), |(_, tail)| tail);
     let stripped = leaf.trim_start_matches('+');
 
-    if matches!(
-        upper.as_str(),
-        "GND" | "AGND" | "PGND" | "DGND"
-    ) || matches!(leaf, "GND" | "AGND" | "PGND" | "DGND")
+    if matches!(upper.as_str(), "GND" | "AGND" | "PGND" | "DGND")
+        || matches!(leaf, "GND" | "AGND" | "PGND" | "DGND")
     {
         return NetRole::Pour;
     }

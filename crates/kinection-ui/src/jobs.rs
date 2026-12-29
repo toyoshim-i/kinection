@@ -1,6 +1,6 @@
 use crate::state::{
-    CachedBoardSnapshot, now_epoch_ms, parse_diagnostics_from_cli_output, refresh_board_from_disk,
-    update_recent_job_diagnostics,
+    now_epoch_ms, parse_diagnostics_from_cli_output, refresh_board_from_disk,
+    update_recent_job_diagnostics, CachedBoardSnapshot,
 };
 use kinection_model::Diagnostic;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ impl SseBroker {
         rx
     }
 
-    pub fn broadcast(&self, event: impl Into<String>, payload: & serde_json::Value) {
+    pub fn broadcast(&self, event: impl Into<String>, payload: &serde_json::Value) {
         let msg = SseMessage {
             event: event.into(),
             data_json: serde_json::to_string(payload).unwrap_or_else(|_| "{}".into()),
@@ -324,7 +324,13 @@ impl SingleAction {
             Self::Outline { rect, radius } => {
                 let r = non_empty(Some(rect.as_str()))
                     .ok_or_else(|| "Outline requires --rect 'w,h' or 'u0,v0,u1,v1'".to_string())?;
-                args.extend(["outline".into(), "--board".into(), b, "--rect".into(), r.into()]);
+                args.extend([
+                    "outline".into(),
+                    "--board".into(),
+                    b,
+                    "--rect".into(),
+                    r.into(),
+                ]);
                 if let Some(rad) = radius {
                     if *rad > 0.0 {
                         args.extend(["--radius".into(), format!("{rad}")]);
@@ -338,7 +344,9 @@ impl SingleAction {
                 search_paths,
             } => {
                 if non_empty(ir.as_deref()).is_none() && non_empty(netlist.as_deref()).is_none() {
-                    return Err("Sync requires an IR JSON path (--ir) or .net path (--netlist)".into());
+                    return Err(
+                        "Sync requires an IR JSON path (--ir) or .net path (--netlist)".into(),
+                    );
                 }
                 args.extend(["sync".into(), "--board".into(), b]);
                 if let Some(ir_p) = non_empty(ir.as_deref()) {
@@ -574,7 +582,13 @@ impl SingleAction {
             Self::SnapshotSave { name } => {
                 let n = non_empty(Some(name.as_str()))
                     .ok_or_else(|| "Snapshot name cannot be empty".to_string())?;
-                args.extend(["snapshot".into(), "--board".into(), b, "--save".into(), n.into()]);
+                args.extend([
+                    "snapshot".into(),
+                    "--board".into(),
+                    b,
+                    "--save".into(),
+                    n.into(),
+                ]);
             }
             Self::SnapshotRestore { name } => {
                 let n = non_empty(Some(name.as_str()))
@@ -646,11 +660,7 @@ impl JobManager {
 
     pub fn active_and_history(&self) -> (Option<JobRecord>, Vec<JobRecord>) {
         let active = self.active_job.lock().ok().and_then(|g| g.clone());
-        let hist = self
-            .history
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let hist = self.history.lock().map(|g| g.clone()).unwrap_or_default();
         (active, hist)
     }
 
@@ -840,10 +850,7 @@ impl JobManager {
                 return (
                     JobStatus::Failed,
                     None,
-                    format!(
-                        "Failed to spawn '{}': {e}",
-                        self.kinection_bin.display()
-                    ),
+                    format!("Failed to spawn '{}': {e}", self.kinection_bin.display()),
                 );
             }
         };

@@ -3,7 +3,7 @@ use kinection_model::{
     FootprintDef, LayerStackup, NetDef, NetRole, PadDef, PadKind, PadRef, PadShape, Placement,
     PlacementConstraint,
 };
-use kinection_ui::{UiServerConfig, start_ui_server};
+use kinection_ui::{start_ui_server, UiServerConfig};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,12 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-fn http_request(
-    addr: SocketAddr,
-    method: &str,
-    target: &str,
-    body: Option<&str>,
-) -> (u16, String) {
+fn http_request(addr: SocketAddr, method: &str, target: &str, body: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to UI server");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -29,9 +24,7 @@ fn http_request(
             payload.len()
         )
     } else {
-        format!(
-            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-        )
+        format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).unwrap();
     stream.flush().unwrap();
@@ -320,8 +313,7 @@ fn test_ui_server_live_sse_watch_and_cli_workflow_execution() {
     assert_eq!(svg_code, 200);
     assert!(svg_body.contains("<svg"));
 
-    let (exp_code, exp_body) =
-        http_request(addr, "GET", "/api/explain?code=route-timeout", None);
+    let (exp_code, exp_body) = http_request(addr, "GET", "/api/explain?code=route-timeout", None);
     assert_eq!(exp_code, 200);
     assert!(exp_body.contains("Remediation guide for route-timeout"));
 

@@ -1,4 +1,4 @@
-use kinection_model::{Diagnostic, Point2D, codes};
+use kinection_model::{codes, Diagnostic, Point2D};
 use thiserror::Error;
 
 /// Structured placement and block manipulation error.

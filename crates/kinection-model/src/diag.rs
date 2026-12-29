@@ -120,7 +120,12 @@ impl Diagnostic {
     }
 
     pub fn format_agent_line(&self, mcp_hint: bool) -> String {
-        let mut line = format!("{}[{}]: {}", self.severity.as_str(), self.code, self.message);
+        let mut line = format!(
+            "{}[{}]: {}",
+            self.severity.as_str(),
+            self.code,
+            self.message
+        );
         if let Some(loc) = self.location {
             line.push_str(&format!(" at ({:.2}, {:.2})", loc.u, loc.v));
         } else if let Some(reg) = self.region {

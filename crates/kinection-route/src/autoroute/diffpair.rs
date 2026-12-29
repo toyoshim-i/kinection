@@ -1,15 +1,15 @@
-use super::astar::{AstarScratch, astar_connect};
-use super::escape::{TerminalSeed, emit_simplified_segments};
-use super::grid::{GridSpec, build_obstacle_bucket};
+use super::astar::{astar_connect, AstarScratch};
+use super::escape::{emit_simplified_segments, TerminalSeed};
+use super::grid::{build_obstacle_bucket, GridSpec};
 use super::{AutoRouteConfig, CongestionMap, RouteJob};
 use crate::geom_util::{
-    CachedOutline, build_net_clearance_map, coalesce_collinear_octilinear, copper_sets_conflict,
-    dist_point_to_pad, is_track_segment_clean, octilinearize_polyline,
+    build_net_clearance_map, coalesce_collinear_octilinear, copper_sets_conflict,
+    dist_point_to_pad, is_track_segment_clean, octilinearize_polyline, CachedOutline,
 };
 use crate::manual::offset_octilinear_polyline;
 use kinection_model::{
-    BoardState, DiffPairConstraint, Point2D, Provenance, Rect2D, TrackSegment, Via, WorldPad,
-    deterministic_uuid, round4,
+    deterministic_uuid, round4, BoardState, DiffPairConstraint, Point2D, Provenance, Rect2D,
+    TrackSegment, Via, WorldPad,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -96,7 +96,11 @@ pub(super) fn try_route_one_coupled_diffpair(
         if let Some(np) = neg_pads
             .iter()
             .filter(|np| np.component_path == pp.component_path && np.center.dist(pp.center) <= 4.0)
-            .min_by(|a, b| a.center.dist(pp.center).total_cmp(&b.center.dist(pp.center)))
+            .min_by(|a, b| {
+                a.center
+                    .dist(pp.center)
+                    .total_cmp(&b.center.dist(pp.center))
+            })
         {
             pairs.push((pp.clone(), np.clone()));
         }
@@ -106,7 +110,11 @@ pub(super) fn try_route_one_coupled_diffpair(
             if let Some(np) = neg_pads
                 .iter()
                 .filter(|np| np.center.dist(pp.center) <= 4.5)
-                .min_by(|a, b| a.center.dist(pp.center).total_cmp(&b.center.dist(pp.center)))
+                .min_by(|a, b| {
+                    a.center
+                        .dist(pp.center)
+                        .total_cmp(&b.center.dist(pp.center))
+                })
             {
                 if !pairs.iter().any(|(ep, _)| ep.center.dist(pp.center) < 0.05) {
                     pairs.push((pp.clone(), np.clone()));
@@ -143,12 +151,14 @@ pub(super) fn try_route_one_coupled_diffpair(
 
     let width_mm = dp.width_mm.max(board.rules.min_track_width_mm);
     let gap_mm = dp.gap_mm.max(board.rules.min_clearance_mm);
-    let min_gap = dp.min_gap_mm.unwrap_or(gap_mm).max(board.rules.min_clearance_mm);
+    let min_gap = dp
+        .min_gap_mm
+        .unwrap_or(gap_mm)
+        .max(board.rules.min_clearance_mm);
     let half_pitch = (width_mm + gap_mm) * 0.5;
     let bundle_width = 2.0 * width_mm + gap_mm + 0.02;
 
-    let (Some(pos_def), Some(neg_def)) =
-        (board.find_net(&dp.pos_net), board.find_net(&dp.neg_net))
+    let (Some(pos_def), Some(neg_def)) = (board.find_net(&dp.pos_net), board.find_net(&dp.neg_net))
     else {
         return false;
     };
@@ -218,44 +228,45 @@ pub(super) fn try_route_one_coupled_diffpair(
 
         // Collect clean bundle launch seeds around `mid_a` and `mid_b` within `pad_escape * 0.82`
         let launch_rad = (pad_escape * 0.82).max(0.95);
-        let collect_bundle_seeds = |mid: Point2D, pa: &WorldPad, na: &WorldPad| -> Vec<TerminalSeed> {
-            let mut out = Vec::new();
-            let pair_pitch = pa.center.dist(na.center);
-            let ideal_dist = if pair_pitch <= 0.65 { 0.85 } else { 0.60 };
-            let min_dist = if pair_pitch <= 0.65 { 0.55 } else { 0.20 };
-            let sb = Rect2D::new(mid.u, mid.v, mid.u, mid.v).expand(launch_rad);
-            let (x0, y0, x1, y1) = grid.window_for_bbox(sb, 0.0);
-            for iy in y0..y1 {
-                for ix in x0..x1 {
-                    let own = bucket.track_owner[li * plane + iy * grid.gw + ix];
-                    if own != 0 && own != 1 {
-                        continue;
-                    }
-                    let gp = grid.grid_to_point(ix, iy);
-                    let dm = gp.dist(mid);
-                    if dm >= min_dist
-                        && dm <= launch_rad
-                        && gp.dist(pa.center) <= pad_escape - 0.05
-                        && gp.dist(na.center) <= pad_escape - 0.05
-                    {
-                        out.push(TerminalSeed {
-                            layer: li,
-                            ix,
-                            iy,
-                            exact_anchor: gp,
-                            escape_via_pt: None,
-                        });
+        let collect_bundle_seeds =
+            |mid: Point2D, pa: &WorldPad, na: &WorldPad| -> Vec<TerminalSeed> {
+                let mut out = Vec::new();
+                let pair_pitch = pa.center.dist(na.center);
+                let ideal_dist = if pair_pitch <= 0.65 { 0.85 } else { 0.60 };
+                let min_dist = if pair_pitch <= 0.65 { 0.55 } else { 0.20 };
+                let sb = Rect2D::new(mid.u, mid.v, mid.u, mid.v).expand(launch_rad);
+                let (x0, y0, x1, y1) = grid.window_for_bbox(sb, 0.0);
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let own = bucket.track_owner[li * plane + iy * grid.gw + ix];
+                        if own != 0 && own != 1 {
+                            continue;
+                        }
+                        let gp = grid.grid_to_point(ix, iy);
+                        let dm = gp.dist(mid);
+                        if dm >= min_dist
+                            && dm <= launch_rad
+                            && gp.dist(pa.center) <= pad_escape - 0.05
+                            && gp.dist(na.center) <= pad_escape - 0.05
+                        {
+                            out.push(TerminalSeed {
+                                layer: li,
+                                ix,
+                                iy,
+                                exact_anchor: gp,
+                                escape_via_pt: None,
+                            });
+                        }
                     }
                 }
-            }
-            out.sort_by(|s1, s2| {
-                let d1 = (grid.grid_to_point(s1.ix, s1.iy).dist(mid) - ideal_dist).abs();
-                let d2 = (grid.grid_to_point(s2.ix, s2.iy).dist(mid) - ideal_dist).abs();
-                d1.total_cmp(&d2)
-            });
-            out.truncate(28);
-            out
-        };
+                out.sort_by(|s1, s2| {
+                    let d1 = (grid.grid_to_point(s1.ix, s1.iy).dist(mid) - ideal_dist).abs();
+                    let d2 = (grid.grid_to_point(s2.ix, s2.iy).dist(mid) - ideal_dist).abs();
+                    d1.total_cmp(&d2)
+                });
+                out.truncate(28);
+                out
+            };
 
         let starts = collect_bundle_seeds(mid_a, pos_a, neg_a);
         let targets = collect_bundle_seeds(mid_b, pos_b, neg_b);
@@ -278,8 +289,7 @@ pub(super) fn try_route_one_coupled_diffpair(
             }
         }
         let via_allowed = vec![false; plane];
-        let target_bbox =
-            Rect2D::new(mid_b.u, mid_b.v, mid_b.u, mid_b.v).expand(launch_rad);
+        let target_bbox = Rect2D::new(mid_b.u, mid_b.v, mid_b.u, mid_b.v).expand(launch_rad);
 
         let dummy_job = RouteJob {
             net: dp.name.clone(),
@@ -527,12 +537,12 @@ pub(super) fn build_and_verify_diffpair_copper(
     // Helper to connect a pad to a trunk endpoint (directly on `trunk_layer` if the pad carries
     // `trunk_layer`, or dropping a via at the trunk endpoint if switching layers!).
     let attach_endpoint = |net_name: &str,
-                               pad: &WorldPad,
-                               trunk_ep: Point2D,
-                               is_start: bool,
-                               tracks_out: &mut Vec<TrackSegment>,
-                               vias_out: &mut Vec<Via>,
-                               cnt: &mut usize|
+                           pad: &WorldPad,
+                           trunk_ep: Point2D,
+                           is_start: bool,
+                           tracks_out: &mut Vec<TrackSegment>,
+                           vias_out: &mut Vec<Via>,
+                           cnt: &mut usize|
      -> bool {
         let pad_layer = if pad.copper_layers.iter().any(|l| l == trunk_layer) {
             trunk_layer.to_string()
@@ -549,7 +559,9 @@ pub(super) fn build_and_verify_diffpair_copper(
             }
             for op in all_pads {
                 if op.net.as_deref() == Some(net_name) {
-                    if op.drill_mm.is_none() && dist_point_to_pad(trunk_ep, op) < via_diam * 0.5 + 0.05 {
+                    if op.drill_mm.is_none()
+                        && dist_point_to_pad(trunk_ep, op) < via_diam * 0.5 + 0.05
+                    {
                         return false;
                     }
                     continue;
@@ -560,7 +572,10 @@ pub(super) fn build_and_verify_diffpair_copper(
                     .and_then(|n| net_clr_map.get(n).copied())
                     .unwrap_or(board.rules.min_clearance_mm)
                     .max(ext_clr);
-                if (op.copper_layers.iter().any(|l| l == trunk_layer || l == &pad_layer)
+                if (op
+                    .copper_layers
+                    .iter()
+                    .any(|l| l == trunk_layer || l == &pad_layer)
                     && dist_point_to_pad(trunk_ep, op) < via_diam * 0.5 + p_clr - 1e-4)
                     || op.drill_mm.is_some_and(|dr| {
                         trunk_ep.dist(op.center)
@@ -620,14 +635,7 @@ pub(super) fn build_and_verify_diffpair_copper(
             });
             if ok {
                 emit_simplified_segments(
-                    net_name,
-                    &pad_layer,
-                    width_mm,
-                    provenance,
-                    locked,
-                    &pts,
-                    cnt,
-                    tracks_out,
+                    net_name, &pad_layer, width_mm, provenance, locked, &pts, cnt, tracks_out,
                 );
                 return true;
             }

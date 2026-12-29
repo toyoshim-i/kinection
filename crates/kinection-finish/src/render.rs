@@ -188,7 +188,10 @@ impl ViewTransform {
 }
 
 /// Renders `BoardState` simultaneously into clean vector SVG markup and an anti-aliased RGBA PNG.
-pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<RenderedBoard, FinishError> {
+pub fn render_board(
+    board: &BoardState,
+    opts: &RenderOptions,
+) -> Result<RenderedBoard, FinishError> {
     if opts.width_px < 16 || opts.height_px < 16 {
         return Err(FinishError::InvalidRender(format!(
             "Render dimensions {}x{} must be at least 16x16 px",
@@ -206,7 +209,8 @@ pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<Rendered
     let tf = ViewTransform::new(raw_target, opts.width_px, opts.height_px);
 
     let filter_nets = !opts.only_nets.is_empty();
-    let mut selected_nets: BTreeSet<String> = board.select_nets(&opts.only_nets).into_iter().collect();
+    let mut selected_nets: BTreeSet<String> =
+        board.select_nets(&opts.only_nets).into_iter().collect();
     for pat in &opts.only_nets {
         selected_nets.insert(pat.clone());
     }
@@ -221,9 +225,10 @@ pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<Rendered
 
     let layer_visible = |layer: &str| -> bool {
         opts.layers.is_empty()
-            || opts.layers.iter().any(|l| {
-                l.eq_ignore_ascii_case(layer) || (l == "*.Cu" && layer.ends_with(".Cu"))
-            })
+            || opts
+                .layers
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(layer) || (l == "*.Cu" && layer.ends_with(".Cu")))
     };
     let net_visible = |net: Option<&str>| -> bool {
         if !filter_nets {
@@ -266,7 +271,12 @@ pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<Rendered
             let pts_px: Vec<(f64, f64)> = zone.polygon.iter().map(|&p| tf.to_px(p)).collect();
             canvas.fill_polygon(&pts_px, fill);
             canvas.stroke_dashed_polygon(&pts_px, 0.85, 6.0, 4.0, stroke);
-            svg_polygon(&mut svg, &pts_px, Some(fill), Some((stroke, 1.4, Some("6,4"))));
+            svg_polygon(
+                &mut svg,
+                &pts_px,
+                Some(fill),
+                Some((stroke, 1.4, Some("6,4"))),
+            );
         }
     }
 
@@ -275,7 +285,10 @@ pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<Rendered
         if ko.polygon.len() < 3 {
             continue;
         }
-        if !opts.layers.is_empty() && !ko.layers.iter().any(|l| layer_visible(l)) && !ko.layers.is_empty() {
+        if !opts.layers.is_empty()
+            && !ko.layers.iter().any(|l| layer_visible(l))
+            && !ko.layers.is_empty()
+        {
             continue;
         }
         let pts_px: Vec<(f64, f64)> = ko.polygon.iter().map(|&p| tf.to_px(p)).collect();
@@ -456,10 +469,19 @@ pub fn render_board(board: &BoardState, opts: &RenderOptions) -> Result<Rendered
             .map(|p| tf.to_px(p))
             .collect();
         canvas.stroke_polygon(&outer_pts, 1.15, Rgba::EDGE_CUTS);
-        svg_polygon(&mut svg, &outer_pts, None, Some((Rgba::EDGE_CUTS, 2.2, None)));
+        svg_polygon(
+            &mut svg,
+            &outer_pts,
+            None,
+            Some((Rgba::EDGE_CUTS, 2.2, None)),
+        );
     }
     for cut in &board.outline.cutouts {
-        let cut_pts: Vec<(f64, f64)> = cut.discretize(0.05).into_iter().map(|p| tf.to_px(p)).collect();
+        let cut_pts: Vec<(f64, f64)> = cut
+            .discretize(0.05)
+            .into_iter()
+            .map(|p| tf.to_px(p))
+            .collect();
         if cut_pts.len() >= 2 {
             canvas.stroke_polygon(&cut_pts, 1.0, Rgba::EDGE_CUTS);
             svg_polygon(&mut svg, &cut_pts, None, Some((Rgba::EDGE_CUTS, 1.9, None)));

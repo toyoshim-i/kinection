@@ -1,9 +1,9 @@
 //! KiCad `fp-lib-table` footprint lookup and `.kicad_mod` physical parser.
 
+use crate::sexpr::{parse_sexpr, Sexpr};
 use crate::KicadError;
-use crate::sexpr::{Sexpr, parse_sexpr};
 use kinection_model::codes;
-use kinection_model::geom::{Point2D, discretize_arc, normalize_angle_deg, round4};
+use kinection_model::geom::{discretize_arc, normalize_angle_deg, round4, Point2D};
 use kinection_model::{Diagnostic, FootprintDef, FootprintLine, PadDef, PadKind, PadShape};
 use std::f64::consts::PI;
 use std::fs;
@@ -233,7 +233,10 @@ fn candidate_global_fp_lib_tables(cfg: &FootprintSearchConfig) -> Vec<PathBuf> {
     out
 }
 
-fn lookup_uris_in_fp_lib_table(table_path: &Path, lib_name: &str) -> Result<Vec<String>, KicadError> {
+fn lookup_uris_in_fp_lib_table(
+    table_path: &Path,
+    lib_name: &str,
+) -> Result<Vec<String>, KicadError> {
     let raw = fs::read_to_string(table_path)
         .map_err(|e| KicadError::io(table_path.display().to_string(), e))?;
     let ast = parse_sexpr(&raw)?;
@@ -308,10 +311,14 @@ fn expand_kicad_uri(raw_uri: &str, table_path: &Path, cfg: &FootprintSearchConfi
                     if !v.trim().is_empty() {
                         v
                     } else {
-                        default_footprint_base_dir(cfg).to_string_lossy().into_owned()
+                        default_footprint_base_dir(cfg)
+                            .to_string_lossy()
+                            .into_owned()
                     }
                 } else {
-                    default_footprint_base_dir(cfg).to_string_lossy().into_owned()
+                    default_footprint_base_dir(cfg)
+                        .to_string_lossy()
+                        .into_owned()
                 }
             } else {
                 std::env::var(var_name).unwrap_or_default()
@@ -771,9 +778,8 @@ fn parse_pad_node(node: &Sexpr) -> Option<PadDef> {
         if let Some(at_items) = at_node.as_list() {
             local_x = at_items.get(1).and_then(Sexpr::as_f64).unwrap_or(0.0);
             local_y = at_items.get(2).and_then(Sexpr::as_f64).unwrap_or(0.0);
-            local_angle_deg = normalize_angle_deg(
-                at_items.get(3).and_then(Sexpr::as_f64).unwrap_or(0.0),
-            );
+            local_angle_deg =
+                normalize_angle_deg(at_items.get(3).and_then(Sexpr::as_f64).unwrap_or(0.0));
         }
     }
 
@@ -785,7 +791,7 @@ fn parse_pad_node(node: &Sexpr) -> Option<PadDef> {
         for tok in drill_node.as_list().unwrap_or(&[]).iter().skip(1) {
             if let Some(val) = tok.as_f64() {
                 if val > 0.0 {
-                    max_d = Some(max_d.map_or(val, | cur | cur.max(val)));
+                    max_d = Some(max_d.map_or(val, |cur| cur.max(val)));
                 }
             }
         }
@@ -960,11 +966,7 @@ mod tests {
         // Issue #7: `Path::new("fp-lib-table").parent()` is `Some("")`, which must not anchor
         // `${KIPRJMOD}` at the filesystem root.
         let cfg = FootprintSearchConfig::default();
-        let p = expand_kicad_uri(
-            "${KIPRJMOD}/../lib.pretty",
-            Path::new("fp-lib-table"),
-            &cfg,
-        );
+        let p = expand_kicad_uri("${KIPRJMOD}/../lib.pretty", Path::new("fp-lib-table"), &cfg);
         assert_eq!(p, PathBuf::from("./../lib.pretty"));
         assert!(!p.starts_with("/"));
     }

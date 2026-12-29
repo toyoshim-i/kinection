@@ -1,7 +1,7 @@
 use crate::FinishError;
 use kinection_model::geom::{
-    point_in_polygon, point_to_polygon_boundary_distance, point_to_segment_distance, polygon_contained_in,
-    polygon_signed_area, round4, segments_properly_cross, Point2D, Rect2D,
+    point_in_polygon, point_to_polygon_boundary_distance, point_to_segment_distance,
+    polygon_contained_in, polygon_signed_area, round4, segments_properly_cross, Point2D, Rect2D,
 };
 use kinection_model::{
     codes, deterministic_uuid, BoardState, CopperZone, Diagnostic, NetRole, PadKind, PadShape,
@@ -267,10 +267,7 @@ pub fn apply_copper_pour(
     // Automatic Stitching Via Packing when stitch_pitch_mm is Some(stitch_pitch) and >= 2 layers have pours.
     let mut stitch_vias_added = 0usize;
     if let Some(stitch_pitch) = cfg.stitch_pitch_mm {
-        if stitch_pitch > 0.0
-            && layer_grids.len() >= 2
-            && board.stackup.copper_layers.len() >= 2
-        {
+        if stitch_pitch > 0.0 && layer_grids.len() >= 2 && board.stackup.copper_layers.len() >= 2 {
             stitch_vias_added = pack_stitch_vias(
                 board,
                 &cfg.net,
@@ -374,8 +371,7 @@ pub fn apply_copper_pour(
                 continue;
             }
             let reach = seg.width_mm * 0.5 + pitch * 0.85;
-            let seg_box =
-                Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v).expand(reach);
+            let seg_box = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v).expand(reach);
             let (ix0, iy0, ix1, iy1) = grid_index_window(grid_bbox, pitch, cols, rows, seg_box);
             for gy in iy0..=iy1 {
                 for gx in ix0..=ix1 {
@@ -566,8 +562,7 @@ pub fn apply_copper_pour(
             .copper_layers
             .iter()
             .any(|l| poured_layer_names.contains(&l.as_str()));
-        let has_fanout_link = (0..n_seg)
-            .any(|si| uf.find(pad_base + pi) == uf.find(seg_base + si))
+        let has_fanout_link = (0..n_seg).any(|si| uf.find(pad_base + pi) == uf.find(seg_base + si))
             || (0..n_via).any(|vi| uf.find(pad_base + pi) == uf.find(via_base + vi));
 
         if !on_poured_layer && !has_fanout_link {
@@ -1027,7 +1022,15 @@ fn build_layer_flood_grid(
     // Clip to board outer outline if present.
     if outer_poly.len() >= 3 {
         let mut inside_outer = vec![false; cols * rows];
-        fill_polygon_scanline(&mut inside_outer, true, outer_poly, grid_bbox, pitch, cols, rows);
+        fill_polygon_scanline(
+            &mut inside_outer,
+            true,
+            outer_poly,
+            grid_bbox,
+            pitch,
+            cols,
+            rows,
+        );
         for (v, &in_out) in valid.iter_mut().zip(inside_outer.iter()) {
             if !in_out {
                 *v = false;
@@ -1208,7 +1211,15 @@ fn pack_stitch_vias(
     // 3. NOT inside `forbid_vias` keepouts (plus `via_r` clearance from keepout edges).
     for ko in &board.keepouts {
         if ko.forbid_vias && ko.polygon.len() >= 3 {
-            fill_polygon_scanline(&mut eligible, false, &ko.polygon, grid_bbox, pitch, cols, rows);
+            fill_polygon_scanline(
+                &mut eligible,
+                false,
+                &ko.polygon,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+            );
             for i in 0..ko.polygon.len() {
                 let a = ko.polygon[i];
                 let b = ko.polygon[(i + 1) % ko.polygon.len()];
@@ -1475,7 +1486,8 @@ fn stitch_via_fillable_on_layer(
     };
     let own_clr = own.iter().map(|z| z.clearance_mm).fold(0.0_f64, f64::max);
     for oz in &board.zones {
-        if oz.net == net || oz.layer != layer || oz.priority < own_priority || oz.polygon.len() < 3 {
+        if oz.net == net || oz.layer != layer || oz.priority < own_priority || oz.polygon.len() < 3
+        {
             continue;
         }
         let reach = via_r + own_clr.max(oz.clearance_mm);
@@ -1552,7 +1564,12 @@ fn cell_center(grid_bbox: Rect2D, pitch: f64, gx: usize, gy: usize) -> Point2D {
 }
 
 #[inline]
-fn neighbors4(gx: usize, gy: usize, cols: usize, rows: usize) -> impl Iterator<Item = (usize, usize)> {
+fn neighbors4(
+    gx: usize,
+    gy: usize,
+    cols: usize,
+    rows: usize,
+) -> impl Iterator<Item = (usize, usize)> {
     let mut out = [(0usize, 0usize); 4];
     let mut len = 0usize;
     if gx > 0 {

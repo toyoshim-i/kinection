@@ -1,11 +1,11 @@
 //! Deterministic KiCad 9/10 `.kicad_pcb`, `.kicad_pro`, and `.kicad_dru` exporter.
 
+use crate::sexpr::{fmt_f64, format_sexpr, parse_sexpr, Sexpr};
 use crate::KicadError;
-use crate::sexpr::{Sexpr, fmt_f64, format_sexpr, parse_sexpr};
-use kinection_model::geom::{Contour, ContourPrimitive, Point2D, normalize_angle_deg, round4};
+use kinection_model::geom::{normalize_angle_deg, round4, Contour, ContourPrimitive, Point2D};
 use kinection_model::{
-    BoardState, ComponentInstance, ComponentSide, CopperZone, FootprintDef, KeepoutZone,
-    NetclassRule, PadDef, PadKind, PadShape, Placement, PlacementConstraint, deterministic_uuid,
+    deterministic_uuid, BoardState, ComponentInstance, ComponentSide, CopperZone, FootprintDef,
+    KeepoutZone, NetclassRule, PadDef, PadKind, PadShape, Placement, PlacementConstraint,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -60,8 +60,7 @@ pub fn export_kicad_pcb(board: &BoardState) -> Result<String, KicadError> {
     ];
 
     // Deterministic sorted net table: 0 = "", 1..=N = sorted unique net names
-    let mut net_names_set: BTreeSet<String> =
-        board.nets.iter().map(|n| n.name.clone()).collect();
+    let mut net_names_set: BTreeSet<String> = board.nets.iter().map(|n| n.name.clone()).collect();
     for comp in &board.components {
         for p in &comp.pads {
             if let Some(net) = &p.net {
@@ -136,12 +135,7 @@ pub fn export_kicad_pcb(board: &BoardState) -> Result<String, KicadError> {
     // Board outline & cutouts on `Edge.Cuts`
     emit_contour_edge_cuts(board, "outer", &board.outline.outer, &mut root_items);
     for (c_idx, cutout) in board.outline.cutouts.iter().enumerate() {
-        emit_contour_edge_cuts(
-            board,
-            &format!("cutout:{c_idx}"),
-            cutout,
-            &mut root_items,
-        );
+        emit_contour_edge_cuts(board, &format!("cutout:{c_idx}"), cutout, &mut root_items);
     }
 
     // Tracks
@@ -458,10 +452,7 @@ fn build_setup_node(board: &BoardState) -> Sexpr {
             Sexpr::list(vec![Sexpr::sym("type"), Sexpr::str("Bottom Silk Screen")]),
         ]),
         Sexpr::list(vec![Sexpr::sym("copper_finish"), Sexpr::str("None")]),
-        Sexpr::list(vec![
-            Sexpr::sym("dielectric_constraints"),
-            Sexpr::sym("no"),
-        ]),
+        Sexpr::list(vec![Sexpr::sym("dielectric_constraints"), Sexpr::sym("no")]),
     ]);
 
     Sexpr::list(vec![
@@ -547,13 +538,12 @@ fn build_polygon_node(board: &BoardState, polygon: &[Point2D]) -> Sexpr {
 
 fn build_keepout_zone_node(board: &BoardState, idx: usize, keepout: &KeepoutZone) -> Sexpr {
     let uuid = deterministic_uuid(&["keepout", &keepout.name, &idx.to_string()]);
-    let expanded_layers: Vec<String> = if keepout.layers.is_empty()
-        || keepout.layers.iter().any(|l| l == "*.Cu")
-    {
-        board.stackup.copper_layers.clone()
-    } else {
-        keepout.layers.clone()
-    };
+    let expanded_layers: Vec<String> =
+        if keepout.layers.is_empty() || keepout.layers.iter().any(|l| l == "*.Cu") {
+            board.stackup.copper_layers.clone()
+        } else {
+            keepout.layers.clone()
+        };
 
     let layer_spec = if expanded_layers.len() == 1 {
         Sexpr::list(vec![Sexpr::sym("layer"), Sexpr::str(&expanded_layers[0])])
@@ -584,10 +574,7 @@ fn build_keepout_zone_node(board: &BoardState, idx: usize, keepout: &KeepoutZone
             Sexpr::list(vec![Sexpr::sym("clearance"), Sexpr::int(0)]),
         ]),
         Sexpr::list(vec![Sexpr::sym("min_thickness"), Sexpr::num(0.25)]),
-        Sexpr::list(vec![
-            Sexpr::sym("filled_areas_thickness"),
-            Sexpr::sym("no"),
-        ]),
+        Sexpr::list(vec![Sexpr::sym("filled_areas_thickness"), Sexpr::sym("no")]),
         Sexpr::list(vec![
             Sexpr::sym("keepout"),
             Sexpr::list(vec![
@@ -632,7 +619,10 @@ fn build_copper_zone_node(
         Sexpr::list(vec![Sexpr::sym("uuid"), Sexpr::str(uuid)]),
     ];
     if !zone.name.is_empty() {
-        items.push(Sexpr::list(vec![Sexpr::sym("name"), Sexpr::str(&zone.name)]));
+        items.push(Sexpr::list(vec![
+            Sexpr::sym("name"),
+            Sexpr::str(&zone.name),
+        ]));
     }
     items.extend([
         Sexpr::list(vec![
@@ -646,19 +636,13 @@ fn build_copper_zone_node(
         ]),
         Sexpr::list(vec![
             Sexpr::sym("connect_pads"),
-            Sexpr::list(vec![
-                Sexpr::sym("clearance"),
-                Sexpr::num(zone.clearance_mm),
-            ]),
+            Sexpr::list(vec![Sexpr::sym("clearance"), Sexpr::num(zone.clearance_mm)]),
         ]),
         Sexpr::list(vec![
             Sexpr::sym("min_thickness"),
             Sexpr::num(zone.min_thickness_mm),
         ]),
-        Sexpr::list(vec![
-            Sexpr::sym("filled_areas_thickness"),
-            Sexpr::sym("no"),
-        ]),
+        Sexpr::list(vec![Sexpr::sym("filled_areas_thickness"), Sexpr::sym("no")]),
         Sexpr::list(vec![
             Sexpr::sym("fill"),
             Sexpr::sym("yes"),
@@ -688,7 +672,9 @@ fn build_footprint_node(
             return transform_raw_kicad_mod(board, comp, raw, pl, net_codes);
         }
     }
-    Ok(synthesize_footprint_node(board, comp, fp_def, pl, net_codes))
+    Ok(synthesize_footprint_node(
+        board, comp, fp_def, pl, net_codes,
+    ))
 }
 
 fn build_footprint_at_node(board: &BoardState, pl: Placement) -> Sexpr {
@@ -707,7 +693,12 @@ fn build_footprint_at_node(board: &BoardState, pl: Placement) -> Sexpr {
 }
 
 /// Convert `comp.silk` (`du, dv` in Board Frame) to `.kicad_pcb` footprint-child local `(cx, cy, abs_angle)`.
-fn silk_override_in_pcb_local(pl: Placement, du: f64, dv: f64, silk_rot_deg: f64) -> (f64, f64, f64) {
+fn silk_override_in_pcb_local(
+    pl: Placement,
+    du: f64,
+    dv: f64,
+    silk_rot_deg: f64,
+) -> (f64, f64, f64) {
     let target_board = Point2D::new(pl.u + du, pl.v + dv);
     let (lx, ly_raw) = pl.board_to_local(target_board);
     let cy = match pl.side {
@@ -762,19 +753,11 @@ fn transform_raw_kicad_mod(
 
     let raw_has_ref_prop = orig_items.iter().skip(2).any(|it| {
         it.head() == Some("property")
-            && it
-                .as_list()
-                .and_then(|l| l.get(1))
-                .and_then(Sexpr::as_atom)
-                == Some("Reference")
+            && it.as_list().and_then(|l| l.get(1)).and_then(Sexpr::as_atom) == Some("Reference")
     });
     let raw_has_val_prop = orig_items.iter().skip(2).any(|it| {
         it.head() == Some("property")
-            && it
-                .as_list()
-                .and_then(|l| l.get(1))
-                .and_then(Sexpr::as_atom)
-                == Some("Value")
+            && it.as_list().and_then(|l| l.get(1)).and_then(Sexpr::as_atom) == Some("Value")
     });
 
     let mut body_children: Vec<Sexpr> = Vec::new();
@@ -941,15 +924,7 @@ fn transform_raw_kicad_mod(
                     .and_then(Sexpr::as_atom)
                     .unwrap_or("")
                     .to_string();
-                transform_pad_node(
-                    &mut node,
-                    comp,
-                    &pad_num,
-                    pad_idx,
-                    pl,
-                    is_back,
-                    net_codes,
-                );
+                transform_pad_node(&mut node, comp, &pad_num, pad_idx, pl, is_back, net_codes);
                 pad_idx += 1;
                 body_children.push(node);
             }
@@ -1214,8 +1189,7 @@ fn synthesize_footprint_node(
     }
 
     // `(attr smd|through_hole [dnp])`
-    let has_th = fp_def
-        .is_some_and(|fp| fp.pads.iter().any(|p| p.kind == PadKind::ThruHole));
+    let has_th = fp_def.is_some_and(|fp| fp.pads.iter().any(|p| p.kind == PadKind::ThruHole));
     let mut attr_items = vec![
         Sexpr::sym("attr"),
         Sexpr::sym(if has_th { "through_hole" } else { "smd" }),
@@ -1435,11 +1409,7 @@ fn make_property_node(
         Sexpr::sym("effects"),
         Sexpr::list(vec![
             Sexpr::sym("font"),
-            Sexpr::list(vec![
-                Sexpr::sym("size"),
-                Sexpr::num(1.0),
-                Sexpr::num(1.0),
-            ]),
+            Sexpr::list(vec![Sexpr::sym("size"), Sexpr::num(1.0), Sexpr::num(1.0)]),
             Sexpr::list(vec![Sexpr::sym("thickness"), Sexpr::num(0.15)]),
         ]),
     ];
@@ -1795,8 +1765,8 @@ fn build_kicad_pro_json(board: &BoardState) -> Result<String, KicadError> {
         }
     }
 
-    let annular = ((board.rules.min_via_diameter_mm - board.rules.min_via_drill_mm) * 0.5)
-        .max(0.05);
+    let annular =
+        ((board.rules.min_via_diameter_mm - board.rules.min_via_drill_mm) * 0.5).max(0.05);
 
     let pro = serde_json::json!({
         "board": {

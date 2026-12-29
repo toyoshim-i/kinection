@@ -1,15 +1,15 @@
 use super::{
-    CommandResult, append_diagnostics, load_board, maybe_render_preview, parse_csv_list,
-    parse_opt_rect, parse_polyline, parse_rect_or_wh, save_board,
+    append_diagnostics, load_board, maybe_render_preview, parse_csv_list, parse_opt_rect,
+    parse_polyline, parse_rect_or_wh, save_board, CommandResult,
 };
 use kinection_finish::{
-    HighlightBox, PourConfig, RenderOptions, apply_copper_pour, auto_place_silkscreen,
-    cleanup_copper, render_board, set_silkscreen,
+    apply_copper_pour, auto_place_silkscreen, cleanup_copper, render_board, set_silkscreen,
+    HighlightBox, PourConfig, RenderOptions,
 };
 use kinection_kicad::{
     export_gerbers_and_fab, export_kicad_pro_and_dru, run_kicad_drc, write_kicad_pcb,
 };
-use kinection_model::{Rect2D, summarize_metrics};
+use kinection_model::{summarize_metrics, Rect2D};
 use kinection_place::validate_placement;
 use std::fs;
 use std::path::Path;
@@ -380,10 +380,8 @@ pub fn cmd_drc(
         return CommandResult::err(e.to_string());
     }
 
-    let report = try_cmd!(
-        run_kicad_drc(&board, pcb_path, refill_zones)
-            .map_err(|e| CommandResult::err(e.to_string()))
-    );
+    let report = try_cmd!(run_kicad_drc(&board, pcb_path, refill_zones)
+        .map_err(|e| CommandResult::err(e.to_string())));
 
     let mut fab_files = Vec::new();
     if report.passed {

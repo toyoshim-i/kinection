@@ -1,13 +1,13 @@
-use crate::RouteError;
 use crate::geom_util::{
-    CachedOutline, build_net_clearance_map, circle_hits_keepout, dist_point_to_pad,
-    dist_segment_to_pad, keepout_forbids_track, keepout_forbids_via, octilinearize_polyline,
-    segment_hits_keepout,
+    build_net_clearance_map, circle_hits_keepout, dist_point_to_pad, dist_segment_to_pad,
+    keepout_forbids_track, keepout_forbids_via, octilinearize_polyline, segment_hits_keepout,
+    CachedOutline,
 };
+use crate::RouteError;
 use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
 use kinection_model::{
-    BoardState, Diagnostic, Point2D, Provenance, Rect2D, TrackSegment, Via, codes,
-    deterministic_uuid, round4,
+    codes, deterministic_uuid, round4, BoardState, Diagnostic, Point2D, Provenance, Rect2D,
+    TrackSegment, Via,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -428,10 +428,9 @@ pub fn check_manual_copper_clearance(
                 .copied()
                 .unwrap_or(board.rules.min_clearance_mm);
             let req_clr = net_clr.max(other_clr);
-            let actual =
-                segment_to_segment_distance(seg.start, seg.end, other.start, other.end)
-                    - half_w
-                    - other.width_mm * 0.5;
+            let actual = segment_to_segment_distance(seg.start, seg.end, other.start, other.end)
+                - half_w
+                - other.width_mm * 0.5;
             if actual < req_clr - tol {
                 diags.push(
                     Diagnostic::error(
