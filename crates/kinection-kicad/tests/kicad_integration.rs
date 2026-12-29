@@ -1,0 +1,984 @@
+use kinection_kicad::{
+    FootprintSearchConfig, KicadError, Sexpr, export_gerbers_and_fab, export_kicad_pcb,
+    export_kicad_pro_and_dru, format_sexpr, parse_sexpr, resolve_footprint, run_kicad_drc,
+    sync_board_from_ir, sync_board_from_netlist, write_kicad_pcb,
+};
+use kinection_model::codes;
+use kinection_model::geom::{Contour, Point2D, Rect2D};
+use kinection_model::{
+    BoardOutline, BoardState, ComponentInstance, ComponentPadBinding, ComponentSide, CopperZone,
+    DesignRules, FootprintDef, KeepoutZone, LayerStackup, MaxLengthConstraint, NetDef, NetRole,
+    PadDef, PadKind, PadRef, PadShape, Placement, PlacementConstraint, Provenance,
+    RelocatableBlock, SilkOverride, SkewGroupConstraint, TrackSegment, Via,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn test_real_kicad_mod_roundtrip_and_search_paths() {
+    let cfg = FootprintSearchConfig::default();
+    let fp = resolve_footprint("Resistor_SMD:R_0402_1005Metric", &cfg)
+        .expect("resolve R_0402 from system library");
+    let raw = fp.raw_kicad_mod.as_deref().unwrap();
+    let ast = parse_sexpr(raw).expect("parse real .kicad_mod");
+    let formatted = format_sexpr(&ast);
+    let reparsed = parse_sexpr(&formatted).expect("reparse formatted .kicad_mod");
+    assert_eq!(ast, reparsed);
+    assert_eq!(formatted, format_sexpr(&reparsed));
+
+    // Also test direct `<Library>.pretty` directory in `search_paths`
+    let tmp = TempDir::new().unwrap();
+    let pretty_dir = tmp.path().join("DirectLib.pretty");
+    fs::create_dir_all(&pretty_dir).unwrap();
+    fs::write(pretty_dir.join("PartA.kicad_mod"), raw).unwrap();
+
+    let cfg_direct = FootprintSearchConfig {
+        search_paths: vec![pretty_dir],
+        ..Default::default()
+    };
+    let resolved_direct =
+        resolve_footprint("DirectLib:PartA", &cfg_direct).expect("resolve from direct .pretty dir");
+    assert_eq!(resolved_direct.pads.len(), 2);
+
+    // Custom string escaping roundtrip
+    let tricky = Sexpr::list(vec![
+        Sexpr::sym("test"),
+        Sexpr::str("quote:\" slash:\\ newline:\n tab:\t end"),
+    ]);
+    let s = format_sexpr(&tricky);
+    assert_eq!(parse_sexpr(&s).unwrap(), tricky);
+}
+
+#[test]
+fn test_incremental_sync_preserves_state_and_fails_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let custom_pretty = tmp.path().join("libs").join("Custom.pretty");
+    fs::create_dir_all(&custom_pretty).unwrap();
+
+    // Copy R_0402 into Custom.pretty as Custom:R0402 so we can test kinema.toml `[kicad]` search_paths
+    let sys_r0402 =
+        resolve_footprint("Resistor_SMD:R_0402_1005Metric", &FootprintSearchConfig::default())
+            .unwrap();
+    fs::write(
+        custom_pretty.join("R0402.kicad_mod"),
+        sys_r0402.raw_kicad_mod.as_deref().unwrap(),
+    )
+    .unwrap();
+
+    let kinema_toml = r#"
+[project]
+name = "cartridge_demo"
+
+[kicad]
+search_paths = ["libs"]
+
+[rules]
+preset = "jlcpcb-2layer"
+min_clearance = "150um"
+min_track_width = "6mil"
+edge_clearance = "0.35mm"
+default_decouple_max = "3.5mm"
+
+[netclass.Power]
+clearance = "0.2mm"
+track_width = "0.4mm"
+via_diameter = "0.7mm"
+via_drill = "0.35mm"
+"#;
+
+    let ir_v1 = serde_json::json!({
+        "top_module": "CartridgeTop",
+        "components": [
+            {
+                "path": "MCU.R1",
+                "module_name": "Resistor",
+                "identity_key": "MCU.R1",
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "refdes": "R1",
+                "prefix": "R",
+                "footprint": "Custom:R0402",
+                "mpn": "RC0402-10K",
+                "value": "10k",
+                "dnp": false,
+                "properties": { "Tolerance": "1%" },
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "VCC_3V3" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "SIG_A" }
+                ]
+            },
+            {
+                "path": "MCU.R2",
+                "module_name": "Resistor",
+                "identity_key": "MCU.R2",
+                "uuid": "22222222-2222-4222-8222-222222222222",
+                "refdes": "R2",
+                "prefix": "R",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "mpn": null,
+                "value": "10k",
+                "dnp": false,
+                "properties": {},
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "SIG_A" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "GND" }
+                ]
+            },
+            {
+                "path": "MCU.R_DEL",
+                "module_name": "Resistor",
+                "identity_key": "MCU.R_DEL",
+                "uuid": "33333333-3333-4333-8333-333333333333",
+                "refdes": "R3",
+                "prefix": "R",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "mpn": null,
+                "value": "1k",
+                "dnp": false,
+                "properties": {},
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "OLD_NET" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "GND" }
+                ]
+            }
+        ],
+        "nets": [
+            {
+                "name": "GND",
+                "pads": [
+                    { "component_path": "MCU.R2", "component_ref": "R2", "pad_number": "2", "port_name": "B", "etype": "passive" },
+                    { "component_path": "MCU.R_DEL", "component_ref": "R3", "pad_number": "2", "port_name": "B", "etype": "passive" }
+                ],
+                "width": null,
+                "current": null,
+                "netclass": null,
+                "diffpair": null
+            },
+            {
+                "name": "VCC_3V3",
+                "pads": [
+                    { "component_path": "MCU.R1", "component_ref": "R1", "pad_number": "1", "port_name": "A", "etype": "power_in" }
+                ],
+                "width": "0.35mm",
+                "current": "200mA",
+                "netclass": "Power",
+                "diffpair": null
+            },
+            {
+                "name": "SIG_A",
+                "pads": [
+                    { "component_path": "MCU.R1", "component_ref": "R1", "pad_number": "2", "port_name": "B", "etype": "passive" },
+                    { "component_path": "MCU.R2", "component_ref": "R2", "pad_number": "1", "port_name": "A", "etype": "passive" }
+                ],
+                "width": null,
+                "current": null,
+                "netclass": null,
+                "diffpair": null
+            },
+            {
+                "name": "OLD_NET",
+                "pads": [
+                    { "component_path": "MCU.R_DEL", "component_ref": "R3", "pad_number": "1", "port_name": "A", "etype": "passive" }
+                ],
+                "width": null,
+                "current": null,
+                "netclass": null,
+                "diffpair": null
+            },
+            {
+                "name": "USB_DP",
+                "pads": [],
+                "width": null,
+                "current": null,
+                "netclass": null,
+                "diffpair": "USB"
+            },
+            {
+                "name": "USB_DM",
+                "pads": [],
+                "width": null,
+                "current": null,
+                "netclass": null,
+                "diffpair": "USB"
+            }
+        ],
+        "nearby_groups": [
+            {
+                "hub_wire": "VCC_3V3",
+                "hub_path": "MCU",
+                "members": ["MCU.R1"],
+                "pads": [
+                    { "component_path": "MCU.R1", "component_ref": "R1", "pad_number": "1", "port_name": "A", "etype": "passive" }
+                ]
+            }
+        ],
+        "join_nodes": []
+    });
+
+    let search = FootprintSearchConfig {
+        project_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let mut board = BoardState::new("default", LayerStackup::two_layer(1.6), DesignRules::default());
+    let rep1 = sync_board_from_ir(&mut board, &ir_v1.to_string(), Some(kinema_toml), &search)
+        .expect("initial sync");
+
+    assert_eq!(board.project_name, "cartridge_demo");
+    assert_eq!(rep1.added_components.len(), 3);
+    assert!(rep1.updated_components.is_empty());
+    assert!(rep1.removed_components.is_empty());
+    assert_eq!(board.rules.min_clearance_mm, 0.15);
+    assert_eq!(board.rules.min_track_width_mm, 0.1524);
+    assert_eq!(board.rules.edge_clearance_mm, 0.35);
+    assert!(board.rules.netclasses.contains_key("Power"));
+    assert_eq!(board.find_net("GND").unwrap().role, NetRole::Pour);
+    assert_eq!(board.find_net("VCC_3V3").unwrap().role, NetRole::Power);
+    assert_eq!(board.find_net("SIG_A").unwrap().role, NetRole::Signal);
+    assert_eq!(board.rules.diffpairs.len(), 1);
+    assert_eq!(board.rules.diffpairs[0].name, "USB");
+    assert_eq!(board.rules.diffpairs[0].pos_net, "USB_DP");
+    assert_eq!(board.rules.diffpairs[0].neg_net, "USB_DM");
+    assert_eq!(board.nearby_groups[0].max_distance_mm, Some(3.5));
+
+    // Customize physical layout state on `board` before incremental re-sync
+    {
+        let r1 = board.find_component_mut("MCU.R1").unwrap();
+        r1.placement = Some(Placement::new(10.0, 10.0, 0.0, ComponentSide::Front));
+        r1.constraint = PlacementConstraint::Locked;
+        r1.block_id = Some("mcu_blk".into());
+        r1.silk = Some(SilkOverride {
+            du: 0.0,
+            dv: 1.5,
+            rot_deg: 0.0,
+            hidden: false,
+        });
+
+        let r2 = board.find_component_mut("MCU.R2").unwrap();
+        r2.placement = Some(Placement::new(15.0, 10.0, 0.0, ComponentSide::Front));
+    }
+    board.blocks.insert(
+        "mcu_blk".into(),
+        RelocatableBlock {
+            id: "mcu_blk".into(),
+            anchor: Point2D::new(10.0, 10.0),
+            rot_deg: 0.0,
+            members: vec!["MCU.R1".into(), "MCU.R_DEL".into()],
+            copper_tag: "block:mcu_blk".into(),
+        },
+    );
+    board.nearby_groups[0].max_distance_mm = Some(2.25);
+
+    // Add an unlocked track touching R1 pad 2 (at u = 10.0 + 0.51 = 10.51, v = 10.0) on SIG_A,
+    // and an unlocked track on OLD_NET (which should be pruned when OLD_NET is deleted).
+    board.tracks.push(TrackSegment {
+        id: "trk_sig_a".into(),
+        net: "SIG_A".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(10.51, 10.0),
+        end: Point2D::new(14.49, 10.0),
+        provenance: Provenance::Auto {
+            group: "all".into(),
+            phase: 1,
+        },
+        locked: false,
+    });
+    board.tracks.push(TrackSegment {
+        id: "trk_old_net".into(),
+        net: "OLD_NET".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(20.0, 20.0),
+        end: Point2D::new(25.0, 20.0),
+        provenance: Provenance::Auto {
+            group: "all".into(),
+            phase: 1,
+        },
+        locked: false,
+    });
+
+    // Test ATOMIC failure when an IR references a missing footprint: `board` MUST NOT mutate!
+    let board_snapshot = board.clone();
+    let bad_ir = serde_json::json!({
+        "top_module": "CartridgeTop",
+        "components": [
+            {
+                "path": "MCU.U_BAD",
+                "module_name": "BadIC",
+                "uuid": "99999999-9999-4999-8999-999999999999",
+                "refdes": "U99",
+                "footprint": "NonExistentLib:ImaginaryQFN_999",
+                "value": "BAD",
+                "pads": []
+            }
+        ],
+        "nets": []
+    });
+    let err = sync_board_from_ir(&mut board, &bad_ir.to_string(), None, &search)
+        .expect_err("missing footprint must fail atomically");
+    match err {
+        KicadError::FootprintResolution { diagnostics } => {
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, codes::FOOTPRINT_NOT_FOUND);
+            assert_eq!(diagnostics[0].instances, vec!["MCU.U_BAD"]);
+        }
+        other => panic!("expected FootprintResolution error, got {other:?}"),
+    }
+    assert_eq!(board, board_snapshot, "board mutated after failed sync!");
+
+    // Now test v2 sync:
+    // - Delete `Custom.pretty` from disk to ALSO verify cached `board.footprints` fallback for `Custom:R0402`!
+    // - R1 keeps UUID, changes pad 2 net from SIG_A -> SIG_B (triggering `stale_copper_nets`!)
+    // - R_DEL is removed (pruning `OLD_NET` unlocked track and removing `MCU.R_DEL` from `mcu_blk`!)
+    // - R_NEW is added (`placement: None`)
+    fs::remove_dir_all(&custom_pretty).unwrap();
+
+    let ir_v2 = serde_json::json!({
+        "top_module": "CartridgeTop",
+        "components": [
+            {
+                "path": "MCU.R1",
+                "module_name": "Resistor",
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "refdes": "R1",
+                "footprint": "Custom:R0402",
+                "mpn": "RC0402-10K",
+                "value": "22k",
+                "dnp": false,
+                "properties": { "Tolerance": "1%" },
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "VCC_3V3" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "SIG_B" }
+                ]
+            },
+            {
+                "path": "MCU.R2",
+                "module_name": "Resistor",
+                "uuid": "22222222-2222-4222-8222-222222222222",
+                "refdes": "R2",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "value": "10k",
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "SIG_B" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "GND" }
+                ]
+            },
+            {
+                "path": "MCU.R_NEW",
+                "module_name": "Resistor",
+                "uuid": "44444444-4444-4444-8444-444444444444",
+                "refdes": "R4",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "value": "4.7k",
+                "pads": [
+                    { "pad_number": "1", "port_name": "A", "etype": "passive", "net": "VCC_3V3" },
+                    { "pad_number": "2", "port_name": "B", "etype": "passive", "net": "GND" }
+                ]
+            }
+        ],
+        "nets": [
+            {
+                "name": "GND",
+                "pads": [
+                    { "component_path": "MCU.R2", "component_ref": "R2", "pad_number": "2", "port_name": "B", "etype": "passive" },
+                    { "component_path": "MCU.R_NEW", "component_ref": "R4", "pad_number": "2", "port_name": "B", "etype": "passive" }
+                ]
+            },
+            {
+                "name": "VCC_3V3",
+                "pads": [
+                    { "component_path": "MCU.R1", "component_ref": "R1", "pad_number": "1", "port_name": "A", "etype": "power_in" },
+                    { "component_path": "MCU.R_NEW", "component_ref": "R4", "pad_number": "1", "port_name": "A", "etype": "passive" }
+                ],
+                "width": "0.35mm",
+                "netclass": "Power"
+            },
+            {
+                "name": "SIG_B",
+                "pads": [
+                    { "component_path": "MCU.R1", "component_ref": "R1", "pad_number": "2", "port_name": "B", "etype": "passive" },
+                    { "component_path": "MCU.R2", "component_ref": "R2", "pad_number": "1", "port_name": "A", "etype": "passive" }
+                ]
+            }
+        ],
+        "nearby_groups": [
+            {
+                "hub_wire": "VCC_3V3",
+                "hub_path": "MCU",
+                "members": ["MCU.R1"],
+                "pads": []
+            }
+        ]
+    });
+
+    let rep2 = sync_board_from_ir(&mut board, &ir_v2.to_string(), None, &search)
+        .expect("incremental sync v2 using cached Custom:R0402");
+
+    assert_eq!(rep2.added_components, vec!["MCU.R_NEW"]);
+    assert_eq!(rep2.removed_components, vec!["MCU.R_DEL"]);
+    assert_eq!(rep2.updated_components, vec!["MCU.R1", "MCU.R2"]);
+    assert!(rep2.stale_copper_nets.contains(&"SIG_A".to_string()));
+    assert!(rep2.stale_copper_nets.contains(&"SIG_B".to_string()));
+
+    let r1 = board.find_component("MCU.R1").unwrap();
+    assert_eq!(
+        r1.placement,
+        Some(Placement::new(10.0, 10.0, 0.0, ComponentSide::Front))
+    );
+    assert_eq!(r1.constraint, PlacementConstraint::Locked);
+    assert_eq!(r1.block_id.as_deref(), Some("mcu_blk"));
+    assert!(r1.silk.is_some());
+    assert_eq!(r1.value, "22k");
+
+    let r_new = board.find_component("MCU.R_NEW").unwrap();
+    assert_eq!(r_new.placement, None);
+    assert_eq!(r_new.constraint, PlacementConstraint::Free);
+
+    assert_eq!(
+        board.blocks.get("mcu_blk").unwrap().members,
+        vec!["MCU.R1".to_string()]
+    );
+    assert!(board.tracks.is_empty(), "unlocked tracks on deleted nets SIG_A and OLD_NET must be pruned");
+    assert_eq!(
+        board.nearby_groups[0].max_distance_mm,
+        Some(2.25),
+        "existing nearby max_distance_mm override must be preserved"
+    );
+}
+
+#[test]
+fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
+    let tmp = TempDir::new().unwrap();
+    let search = FootprintSearchConfig::default();
+
+    // Build a 2-resistor board via `sync_board_from_ir` using real `Resistor_SMD:R_0402_1005Metric`:
+    // R1 on Front at (10, 10) rotated 90 deg CCW;
+    // R2 on Back at (20, 10) rotated 270 deg CCW!
+    // Testing front + back mirroring, non-zero rotations, tracks, vias, copper pour zone, and rounded outline!
+    let ir = serde_json::json!({
+        "top_module": "TwoResistorBoard",
+        "components": [
+            {
+                "path": "DIV.R1",
+                "module_name": "R",
+                "uuid": "a1111111-1111-4111-8111-111111111111",
+                "refdes": "R1",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "mpn": "RC0402FR-0710KL",
+                "value": "10k",
+                "dnp": false,
+                "properties": { "Vendor": "Yageo" },
+                "pads": [
+                    { "pad_number": "1", "port_name": "1", "etype": "passive", "net": "SIG" },
+                    { "pad_number": "2", "port_name": "2", "etype": "passive", "net": "GND" }
+                ]
+            },
+            {
+                "path": "DIV.R2",
+                "module_name": "R",
+                "uuid": "b2222222-2222-4222-8222-222222222222",
+                "refdes": "R2",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "mpn": "RC0402FR-0720KL",
+                "value": "20k",
+                "dnp": true,
+                "properties": {},
+                "pads": [
+                    { "pad_number": "1", "port_name": "1", "etype": "passive", "net": "SIG" },
+                    { "pad_number": "2", "port_name": "2", "etype": "passive", "net": "GND" }
+                ]
+            }
+        ],
+        "nets": [
+            {
+                "name": "SIG",
+                "pads": [
+                    { "component_path": "DIV.R1", "component_ref": "R1", "pad_number": "1", "port_name": "1", "etype": "passive" },
+                    { "component_path": "DIV.R2", "component_ref": "R2", "pad_number": "1", "port_name": "1", "etype": "passive" }
+                ]
+            },
+            {
+                "name": "GND",
+                "pads": [
+                    { "component_path": "DIV.R1", "component_ref": "R1", "pad_number": "2", "port_name": "2", "etype": "passive" },
+                    { "component_path": "DIV.R2", "component_ref": "R2", "pad_number": "2", "port_name": "2", "etype": "passive" }
+                ]
+            }
+        ]
+    });
+
+    let mut board = BoardState::new(
+        "two_resistor_test",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline = BoardOutline {
+        outer: Contour::rounded_rect(0.0, 0.0, 30.0, 20.0, 1.5),
+        cutouts: Vec::new(),
+    };
+    board.keepouts.push(KeepoutZone {
+        name: "corner_keepout".into(),
+        layers: vec!["F.Cu".into(), "B.Cu".into()],
+        polygon: Rect2D::new(1.0, 16.0, 4.0, 19.0).to_polygon(),
+        forbid_footprints: true,
+        forbid_tracks: true,
+        forbid_vias: true,
+        forbid_copperpour: false,
+    });
+
+    sync_board_from_ir(&mut board, &ir.to_string(), None, &search).unwrap();
+
+    // Place R1 on Front at (10, 10, rot = 90) and R2 on Back at (20, 10, rot = 270)
+    {
+        let r1 = board.find_component_mut("DIV.R1").unwrap();
+        r1.placement = Some(Placement::new(10.0, 10.0, 90.0, ComponentSide::Front));
+        r1.silk = Some(SilkOverride {
+            du: -2.0,
+            dv: 0.0,
+            rot_deg: 90.0,
+            hidden: false,
+        });
+    }
+    {
+        let r2 = board.find_component_mut("DIV.R2").unwrap();
+        r2.placement = Some(Placement::new(20.0, 10.0, 270.0, ComponentSide::Back));
+    }
+
+    // Query exact pad world centers from `kinection-model` so we also verify 100% geometric
+    // agreement between `kinection-model`'s world pad math and KiCad 10's `.kicad_pcb` engine!
+    let r1_pads = board.component_world_pads(board.find_component("DIV.R1").unwrap());
+    let r2_pads = board.component_world_pads(board.find_component("DIV.R2").unwrap());
+    let r1_p1 = r1_pads.iter().find(|p| p.pad_number == "1").unwrap().center;
+    let r1_p2 = r1_pads.iter().find(|p| p.pad_number == "2").unwrap().center;
+    let r2_p1 = r2_pads.iter().find(|p| p.pad_number == "1").unwrap().center;
+    let r2_p2 = r2_pads.iter().find(|p| p.pad_number == "2").unwrap().center;
+
+    // Route SIG from R1.1 (F.Cu) -> via at (15.0, r1_p1.v) -> (15.0, r2_p1.v) -> R2.1 (B.Cu)
+    // (stepping in v at u=15.0 avoids crossing R2 pad 2 at (20.0, 9.49)!)
+    let via_sig = Point2D::new(15.0, r1_p1.v);
+    let bend_b = Point2D::new(15.0, r2_p1.v);
+    board.tracks.push(TrackSegment {
+        id: "sig_f".into(),
+        net: "SIG".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: r1_p1,
+        end: via_sig,
+        provenance: Provenance::Manual,
+        locked: true,
+    });
+    board.vias.push(Via {
+        id: "sig_via".into(),
+        net: "SIG".into(),
+        at: via_sig,
+        diameter_mm: 0.6,
+        drill_mm: 0.3,
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        provenance: Provenance::Manual,
+        locked: true,
+    });
+    if (via_sig.v - bend_b.v).abs() > 1e-4 {
+        board.tracks.push(TrackSegment {
+            id: "sig_b1".into(),
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            width_mm: 0.2,
+            start: via_sig,
+            end: bend_b,
+            provenance: Provenance::Manual,
+            locked: true,
+        });
+    }
+    board.tracks.push(TrackSegment {
+        id: "sig_b2".into(),
+        net: "SIG".into(),
+        layer: "B.Cu".into(),
+        width_mm: 0.2,
+        start: bend_b,
+        end: r2_p1,
+        provenance: Provenance::Manual,
+        locked: true,
+    });
+
+    // Connect GND via copper pour zones on F.Cu & B.Cu + a stitching via so R1.2 (F.Cu) and R2.2 (B.Cu) connect through the refilled pour!
+    let pour_poly = Rect2D::new(1.0, 1.0, 29.0, 15.0).to_polygon();
+    assert!(r1_p2.v < 14.5 && r2_p2.v < 14.5);
+    for (zid, layer) in [("z_gnd_f", "F.Cu"), ("z_gnd_b", "B.Cu")] {
+        board.zones.push(CopperZone {
+            id: zid.into(),
+            name: "GND_POUR".into(),
+            net: "GND".into(),
+            layer: layer.into(),
+            priority: 0,
+            clearance_mm: 0.25,
+            min_thickness_mm: 0.2,
+            thermal_gap_mm: 0.3,
+            thermal_bridge_width_mm: 0.3,
+            polygon: pour_poly.clone(),
+        });
+    }
+    board.vias.push(Via {
+        id: "gnd_stitch".into(),
+        net: "GND".into(),
+        at: Point2D::new(15.0, 6.0),
+        diameter_mm: 0.6,
+        drill_mm: 0.3,
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        provenance: Provenance::Stitch,
+        locked: false,
+    });
+
+    // Verify deterministic `.kicad_pcb` output + `.kicad_pro` & `.kicad_dru`
+    board.rules.max_lengths.push(MaxLengthConstraint {
+        name: "sig_max".into(),
+        nets: vec!["SIG".into()],
+        max_length_mm: 50.0,
+    });
+    board.rules.skew_groups.push(SkewGroupConstraint {
+        name: "grp".into(),
+        nets: vec!["SIG".into()],
+        max_skew_mm: 2.0,
+    });
+
+    let pcb_a = export_kicad_pcb(&board).expect("export_kicad_pcb 1");
+    let pcb_b = export_kicad_pcb(&board).expect("export_kicad_pcb 2");
+    assert_eq!(pcb_a, pcb_b, "PCB export must be byte-for-byte deterministic");
+
+    let (pro_json, dru_text) = export_kicad_pro_and_dru(&board).expect("export pro & dru");
+    let pro_val: serde_json::Value = serde_json::from_str(&pro_json).expect("valid .kicad_pro JSON");
+    assert_eq!(pro_val["meta"]["version"], 3);
+    assert!(dru_text.contains("(version 1)"));
+    assert!(dru_text.contains("max_length_sig_max"));
+
+    let pcb_path = tmp.path().join("two_resistor_test.kicad_pcb");
+    fs::write(tmp.path().join("two_resistor_test.kicad_pro"), &pro_json).unwrap();
+    fs::write(tmp.path().join("two_resistor_test.kicad_dru"), &dru_text).unwrap();
+    write_kicad_pcb(&board, &pcb_path).unwrap();
+
+    let drc = run_kicad_drc(&board, &pcb_path, true).expect("run real kicad-cli pcb drc");
+    assert!(
+        drc.passed,
+        "expected 0 DRC violations, got: {:#?}",
+        drc.diagnostics
+    );
+    assert_eq!(drc.violation_count, 0);
+    assert_eq!(drc.unconnected_count, 0);
+    assert!(drc.diagnostics.is_empty());
+
+    // Also test Gerber + Drill + CPL CSV fabrication export
+    let fab_dir = tmp.path().join("fab");
+    let fab_files = export_gerbers_and_fab(&pcb_path, &fab_dir).expect("export gerbers & fab");
+    assert!(
+        fab_files.iter().any(|p| p.extension().is_some_and(|e| e == "drl")),
+        "missing .drl drill file in {fab_files:?}"
+    );
+    assert!(
+        fab_files
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-pos.csv"))),
+        "missing -pos.csv file in {fab_files:?}"
+    );
+    assert!(fab_files.len() >= 5);
+}
+
+#[test]
+fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
+    let tmp = TempDir::new().unwrap();
+
+    // 4-layer board with synthetic FootprintDef (`raw_kicad_mod: None`)
+    let mut board = BoardState::new(
+        "synth_4layer",
+        LayerStackup::four_layer(1.6),
+        DesignRules::jlcpcb_4layer(),
+    );
+    board.outline = BoardOutline {
+        outer: Contour::rect(0.0, 0.0, 30.0, 20.0),
+        cutouts: Vec::new(),
+    };
+    board.footprints.insert(
+        "Synth:Pad2".into(),
+        FootprintDef {
+            footprint_id: "Synth:Pad2".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.6,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.6,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            courtyards: Vec::new(),
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+
+    for (idx, u) in [(1, 10.0), (2, 20.0)] {
+        board.components.push(ComponentInstance {
+            uuid: format!("u{idx}"),
+            path: format!("TOP.R{idx}"),
+            module_name: "R".into(),
+            refdes: format!("R{idx}"),
+            value: "1k".into(),
+            footprint_id: "Synth:Pad2".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![
+                ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("NET_A".into()),
+                },
+                ComponentPadBinding {
+                    pad_number: "2".into(),
+                    port_name: "2".into(),
+                    etype: "passive".into(),
+                    net: Some("NET_B".into()),
+                },
+            ],
+            placement: Some(Placement::new(u, 10.0, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Free,
+            block_id: None,
+            silk: None,
+        });
+    }
+
+    for (net_name, pad_num) in [("NET_A", "1"), ("NET_B", "2")] {
+        board.nets.push(NetDef {
+            name: net_name.into(),
+            width_mm: Some(0.2),
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: vec![
+                PadRef {
+                    component_path: "TOP.R1".into(),
+                    component_ref: "R1".into(),
+                    pad_number: pad_num.into(),
+                    port_name: pad_num.into(),
+                    etype: "passive".into(),
+                },
+                PadRef {
+                    component_path: "TOP.R2".into(),
+                    component_ref: "R2".into(),
+                    pad_number: pad_num.into(),
+                    port_name: pad_num.into(),
+                    etype: "passive".into(),
+                },
+            ],
+        });
+    }
+
+    // 1) First export UNROUTED board -> DRC must fail with 2 unconnected items at accurate (u, v)!
+    let unrouted_pcb = tmp.path().join("unrouted.kicad_pcb");
+    write_kicad_pcb(&board, &unrouted_pcb).unwrap();
+    let drc_unrouted = run_kicad_drc(&board, &unrouted_pcb, false).unwrap();
+    assert!(!drc_unrouted.passed);
+    assert_eq!(drc_unrouted.unconnected_count, 2);
+    assert!(
+        drc_unrouted
+            .diagnostics
+            .iter()
+            .all(|d| d.code == codes::KICAD_DRC_VIOLATION)
+    );
+    let diag_net_a = drc_unrouted
+        .diagnostics
+        .iter()
+        .find(|d| d.nets.contains(&"NET_A".to_string()))
+        .expect("diagnostic mapped to NET_A");
+    assert!(diag_net_a.instances.contains(&"TOP.R1".to_string()));
+    assert!(diag_net_a.instances.contains(&"TOP.R2".to_string()));
+    // R1.1 is at (9.4, 10.0) and R2.1 is at (19.4, 10.0) -> midpoint is (14.4, 10.0)
+    let loc = diag_net_a.location.expect("unconnected diagnostic location");
+    assert!((loc.u - 14.4).abs() < 0.05, "unexpected u: {}", loc.u);
+    assert!((loc.v - 10.0).abs() < 0.05, "unexpected v: {}", loc.v);
+
+    // 2) Route NET_A on F.Cu and NET_B through In1.Cu via 2 vias -> DRC must PASS on 4-layer synthetic board!
+    board.tracks.push(TrackSegment {
+        id: "a_top".into(),
+        net: "NET_A".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(9.4, 10.0),
+        end: Point2D::new(9.4, 12.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.tracks.push(TrackSegment {
+        id: "a_mid".into(),
+        net: "NET_A".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(9.4, 12.0),
+        end: Point2D::new(19.4, 12.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.tracks.push(TrackSegment {
+        id: "a_end".into(),
+        net: "NET_A".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(19.4, 12.0),
+        end: Point2D::new(19.4, 10.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+
+    // NET_B: R1.2 (10.6, 10.0) -> via (12.0, 8.0) -> In1.Cu -> via (20.6, 8.0) -> R2.2 (20.6, 10.0)
+    board.tracks.push(TrackSegment {
+        id: "b_s1".into(),
+        net: "NET_B".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(10.6, 10.0),
+        end: Point2D::new(10.6, 8.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.vias.push(Via {
+        id: "b_v1".into(),
+        net: "NET_B".into(),
+        at: Point2D::new(10.6, 8.0),
+        diameter_mm: 0.6,
+        drill_mm: 0.3,
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.tracks.push(TrackSegment {
+        id: "b_in1".into(),
+        net: "NET_B".into(),
+        layer: "In1.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(10.6, 8.0),
+        end: Point2D::new(20.6, 8.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.vias.push(Via {
+        id: "b_v2".into(),
+        net: "NET_B".into(),
+        at: Point2D::new(20.6, 8.0),
+        diameter_mm: 0.6,
+        drill_mm: 0.3,
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    board.tracks.push(TrackSegment {
+        id: "b_s2".into(),
+        net: "NET_B".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(20.6, 8.0),
+        end: Point2D::new(20.6, 10.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+
+    let routed_pcb = tmp.path().join("routed_4layer.kicad_pcb");
+    write_kicad_pcb(&board, &routed_pcb).unwrap();
+    let drc_clean = run_kicad_drc(&board, &routed_pcb, false).unwrap();
+    assert!(
+        drc_clean.passed,
+        "expected synthetic 4-layer board to pass DRC, got: {:#?}",
+        drc_clean.diagnostics
+    );
+
+    // 3) Add a shorting track from R1.2 [NET_B] (10.6, 10.0) directly onto NET_A (10.6, 12.0) on F.Cu!
+    board.tracks.push(TrackSegment {
+        id: "short_seg".into(),
+        net: "NET_B".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: Point2D::new(10.6, 10.0),
+        end: Point2D::new(10.6, 12.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    let shorted_pcb = tmp.path().join("shorted.kicad_pcb");
+    write_kicad_pcb(&board, &shorted_pcb).unwrap();
+    let drc_shorted = run_kicad_drc(&board, &shorted_pcb, false).unwrap();
+    assert!(!drc_shorted.passed);
+    assert!(drc_shorted.violation_count >= 1);
+    let short_diag = drc_shorted
+        .diagnostics
+        .iter()
+        .find(|d| d.nets.contains(&"NET_A".to_string()) && d.nets.contains(&"NET_B".to_string()))
+        .expect("shorting diagnostic identifying NET_A and NET_B");
+    assert_eq!(short_diag.code, codes::KICAD_DRC_VIOLATION);
+    assert_eq!(short_diag.layer.as_deref(), Some("F.Cu"));
+    let sloc = short_diag.location.expect("short location");
+    assert!(
+        sloc.u >= 9.0 && sloc.u <= 20.0 && sloc.v >= 10.0 && sloc.v <= 14.0,
+        "unexpected shorting location: {sloc:?}"
+    );
+}
+
+#[test]
+fn test_sync_from_kicad_netlist_end_to_end() {
+    let net_sexpr = r#"(export (version "E")
+        (design (source "/tmp/blinky.kicad_sch"))
+        (components
+            (comp (ref "R1")
+                (value "330R")
+                (footprint "Resistor_SMD:R_0402_1005Metric")
+                (tstamps "aaaaaaaa-1111-4111-8111-111111111111")
+            )
+            (comp (ref "R2")
+                (value "330R")
+                (footprint "Resistor_SMD:R_0402_1005Metric")
+                (tstamps "bbbbbbbb-2222-4222-8222-222222222222")
+            )
+        )
+        (nets
+            (net (code "1") (name "GND")
+                (node (ref "R1") (pin "2") (pinfunction "2") (pintype "passive"))
+                (node (ref "R2") (pin "2") (pinfunction "2") (pintype "passive"))
+            )
+            (net (code "2") (name "VDD")
+                (node (ref "R1") (pin "1") (pinfunction "1") (pintype "power_in"))
+                (node (ref "R2") (pin "1") (pinfunction "1") (pintype "passive"))
+            )
+        )
+    )"#;
+
+    let mut board = BoardState::new("default", LayerStackup::two_layer(1.6), DesignRules::default());
+    let rep = sync_board_from_netlist(
+        &mut board,
+        net_sexpr,
+        None,
+        &FootprintSearchConfig::default(),
+    )
+    .expect("sync from kicad .net");
+    assert_eq!(rep.top_module, "blinky");
+    assert_eq!(rep.total_components, 2);
+    assert_eq!(rep.total_nets, 2);
+    assert_eq!(board.find_net("GND").unwrap().role, NetRole::Pour);
+    assert_eq!(board.find_net("VDD").unwrap().role, NetRole::Power);
+}
