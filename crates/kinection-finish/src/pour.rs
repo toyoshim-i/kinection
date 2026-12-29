@@ -1,6 +1,6 @@
 use crate::FinishError;
 use kinection_model::geom::{
-    point_to_polygon_boundary_distance, point_to_segment_distance, polygon_contained_in,
+    point_in_polygon, point_to_polygon_boundary_distance, point_to_segment_distance, polygon_contained_in,
     polygon_signed_area, round4, segments_properly_cross, Point2D, Rect2D,
 };
 use kinection_model::{
@@ -65,6 +65,9 @@ pub struct PourReport {
     pub net: String,
     pub zones_updated: usize,
     pub stitch_vias_added: usize,
+    /// Unlocked stitching vias (any net) removed because they would be filled on < 2 layers.
+    #[serde(default)]
+    pub stitch_vias_pruned: usize,
     pub islands: Vec<PourIslandInfo>,
     pub isolated_island_count: usize,
     pub unreached_pads: Vec<(String, String, Point2D)>,
@@ -197,6 +200,7 @@ pub fn apply_copper_pour(
             net: cfg.net.clone(),
             zones_updated,
             stitch_vias_added: 0,
+            stitch_vias_pruned: 0,
             islands: Vec::new(),
             isolated_island_count: 0,
             unreached_pads: Vec::new(),
@@ -287,6 +291,21 @@ pub fn apply_copper_pour(
             );
         }
     }
+
+    // Drop stitching vias (this net's and earlier pours') that cannot be anchored on two layers,
+    // e.g. when this pour overrides part of a lower-priority plane.
+    let own_stitch_before = board
+        .vias
+        .iter()
+        .filter(|v| v.net == cfg.net && v.provenance == Provenance::Stitch && !v.locked)
+        .count();
+    let stitch_vias_pruned = prune_unanchored_stitch_vias(board);
+    let own_stitch_after = board
+        .vias
+        .iter()
+        .filter(|v| v.net == cfg.net && v.provenance == Provenance::Stitch && !v.locked)
+        .count();
+    stitch_vias_added = stitch_vias_added.saturating_sub(own_stitch_before - own_stitch_after);
 
     // Run 3D Connected-Components across:
     //   [0 .. N_islands)                         = 2D flooded pour islands across all poured layers
@@ -578,6 +597,7 @@ pub fn apply_copper_pour(
         net: cfg.net.clone(),
         zones_updated,
         stitch_vias_added,
+        stitch_vias_pruned,
         islands,
         isolated_island_count,
         unreached_pads,
@@ -979,9 +999,29 @@ fn build_layer_flood_grid(
     let mut valid = vec![false; cols * rows];
 
     let mut zone_clearance = board.rules.min_clearance_mm;
+    let mut own_priority = 0u32;
     for z in zones {
         zone_clearance = zone_clearance.max(z.clearance_mm);
+        own_priority = own_priority.max(z.priority);
         fill_polygon_scanline(&mut valid, true, &z.polygon, grid_bbox, pitch, cols, rows);
+    }
+
+    // Exclude other-net zones on this layer that fill at the same or higher priority (e.g. an
+    // `AGND` island inside a `GND` plane) plus their clearance, mirroring KiCad's fill order.
+    for oz in &board.zones {
+        if oz.net == pour_net || oz.layer != layer || oz.priority < own_priority {
+            continue;
+        }
+        if oz.polygon.len() < 3 {
+            continue;
+        }
+        fill_polygon_scanline(&mut valid, false, &oz.polygon, grid_bbox, pitch, cols, rows);
+        let clr = zone_clearance.max(oz.clearance_mm);
+        for i in 0..oz.polygon.len() {
+            let a = oz.polygon[i];
+            let b = oz.polygon[(i + 1) % oz.polygon.len()];
+            stamp_segment_exclusion(&mut valid, grid_bbox, pitch, cols, rows, a, b, clr);
+        }
     }
 
     // Clip to board outer outline if present.
@@ -1110,11 +1150,20 @@ fn pack_stitch_vias(
     // Pre-build a boolean mask of cells eligible for a stitch via across ALL layers.
     let mut eligible = vec![true; cols * rows];
 
-    // 1. Cell must be valid on ALL poured layers (and have valid 4-neighbors or margin so the via
-    //    doesn't hang outside the flooded pour boundary).
+    // 1. The via must be embedded in solid fill on ALL poured layers: the distance from the cell
+    //    to the nearest unfillable cell must cover the via radius plus one zone minimum-thickness
+    //    band, otherwise KiCad's fill removes the sliver and the via dangles on that layer.
+    let min_thickness = board
+        .zones
+        .iter()
+        .filter(|z| z.net == pour_net)
+        .map(|z| z.min_thickness_mm)
+        .fold(0.0_f64, f64::max);
+    let required_fill_radius = via_r + min_thickness;
     for lg in layer_grids {
-        for (elig, &is_valid) in eligible.iter_mut().zip(lg.valid.iter()) {
-            if !is_valid {
+        let dist = chamfer_distance_to_invalid(&lg.valid, cols, rows, pitch);
+        for (elig, &d) in eligible.iter_mut().zip(dist.iter()) {
+            if d + 1e-9 < required_fill_radius {
                 *elig = false;
             }
         }
@@ -1342,6 +1391,147 @@ fn pack_stitch_vias(
 // ---------------------------------------------------------------------------
 // Fast Grid Stamping & Scanline Helpers
 // ---------------------------------------------------------------------------
+
+/// Two-pass 8-neighbour chamfer distance transform: for every cell, the approximate Euclidean
+/// distance (mm) from the cell center to the nearest invalid cell (or grid border).
+fn chamfer_distance_to_invalid(valid: &[bool], cols: usize, rows: usize, pitch: f64) -> Vec<f64> {
+    let ortho = pitch;
+    let diag = pitch * std::f64::consts::SQRT_2;
+    let mut d: Vec<f64> = valid
+        .iter()
+        .map(|&v| if v { f64::INFINITY } else { 0.0 })
+        .collect();
+    // Forward pass.
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let idx = gy * cols + gx;
+            if d[idx] == 0.0 {
+                continue;
+            }
+            let mut best = d[idx];
+            // Grid border counts as unfillable at half a cell beyond the edge.
+            if gx == 0 || gy == 0 || gx + 1 == cols || gy + 1 == rows {
+                best = best.min(pitch * 0.5);
+            }
+            if gx > 0 {
+                best = best.min(d[idx - 1] + ortho);
+            }
+            if gy > 0 {
+                best = best.min(d[idx - cols] + ortho);
+                if gx > 0 {
+                    best = best.min(d[idx - cols - 1] + diag);
+                }
+                if gx + 1 < cols {
+                    best = best.min(d[idx - cols + 1] + diag);
+                }
+            }
+            d[idx] = best;
+        }
+    }
+    // Backward pass.
+    for gy in (0..rows).rev() {
+        for gx in (0..cols).rev() {
+            let idx = gy * cols + gx;
+            if d[idx] == 0.0 {
+                continue;
+            }
+            let mut best = d[idx];
+            if gx + 1 < cols {
+                best = best.min(d[idx + 1] + ortho);
+            }
+            if gy + 1 < rows {
+                best = best.min(d[idx + cols] + ortho);
+                if gx + 1 < cols {
+                    best = best.min(d[idx + cols + 1] + diag);
+                }
+                if gx > 0 {
+                    best = best.min(d[idx + cols - 1] + diag);
+                }
+            }
+            d[idx] = best;
+        }
+    }
+    d
+}
+
+/// Returns true when the via at `at` (radius `via_r`) on `layer` sits in fill of a zone owned by
+/// `net`, i.e. inside one of its zones and not overridden by an equal/higher-priority other-net
+/// zone or a `forbid_copperpour` keepout on that layer.
+fn stitch_via_fillable_on_layer(
+    board: &BoardState,
+    net: &str,
+    at: Point2D,
+    via_r: f64,
+    layer: &str,
+) -> bool {
+    let own: Vec<&CopperZone> = board
+        .zones
+        .iter()
+        .filter(|z| z.net == net && z.layer == layer && z.polygon.len() >= 3)
+        .filter(|z| point_in_polygon(at, &z.polygon))
+        .collect();
+    let Some(own_priority) = own.iter().map(|z| z.priority).max() else {
+        return false;
+    };
+    let own_clr = own.iter().map(|z| z.clearance_mm).fold(0.0_f64, f64::max);
+    for oz in &board.zones {
+        if oz.net == net || oz.layer != layer || oz.priority < own_priority || oz.polygon.len() < 3 {
+            continue;
+        }
+        let reach = via_r + own_clr.max(oz.clearance_mm);
+        if point_in_polygon(at, &oz.polygon) || polygon_edge_distance(at, &oz.polygon) < reach {
+            return false;
+        }
+    }
+    for ko in &board.keepouts {
+        if ko.forbid_copperpour
+            && ko.applies_to_layer(layer)
+            && ko.polygon.len() >= 3
+            && (point_in_polygon(at, &ko.polygon) || polygon_edge_distance(at, &ko.polygon) < via_r)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn polygon_edge_distance(pt: Point2D, poly: &[Point2D]) -> f64 {
+    let mut best = f64::INFINITY;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        best = best.min(point_to_segment_distance(pt, a, b));
+    }
+    best
+}
+
+/// Removes unlocked stitching vias (of any net) that would be filled on fewer than two copper
+/// layers, e.g. after a later higher-priority pour (`AGND`) overrides part of a `GND` plane.
+/// Such vias are reported by KiCad DRC as `via_dangling`.
+pub fn prune_unanchored_stitch_vias(board: &mut BoardState) -> usize {
+    let layers = board.stackup.copper_layers.clone();
+    let mut doomed: Vec<String> = Vec::new();
+    for via in &board.vias {
+        if via.locked || via.provenance != Provenance::Stitch {
+            continue;
+        }
+        let via_r = via.diameter_mm * 0.5;
+        let anchored = layers
+            .iter()
+            .filter(|l| board.via_spans_layer(via, l))
+            .filter(|l| stitch_via_fillable_on_layer(board, &via.net, via.at, via_r, l))
+            .count();
+        if anchored < 2 {
+            doomed.push(via.id.clone());
+        }
+    }
+    if doomed.is_empty() {
+        return 0;
+    }
+    let before = board.vias.len();
+    board.vias.retain(|v| !doomed.contains(&v.id));
+    before - board.vias.len()
+}
 
 fn choose_flood_pitch(bbox: Rect2D) -> f64 {
     let area = bbox.area().max(1.0);

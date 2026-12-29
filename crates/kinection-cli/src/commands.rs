@@ -1454,10 +1454,11 @@ pub fn cmd_pour(
             }
             let img = maybe_render_preview(&board, want_render, Vec::new(), None);
             let mut msg = format!(
-                "Applied '{}' pour: {} zone(s), {} stitch via(s), {} isolated island(s), {} unreached pad(s)",
+                "Applied '{}' pour: {} zone(s), {} stitch via(s) ({} unanchored pruned), {} isolated island(s), {} unreached pad(s)",
                 rep.net,
                 rep.zones_updated,
                 rep.stitch_vias_added,
+                rep.stitch_vias_pruned,
                 rep.isolated_island_count,
                 rep.unreached_pads.len()
             );
@@ -1486,8 +1487,11 @@ pub fn cmd_cleanup(board_path: &Path) -> CommandResult {
     }
     CommandResult::ok(
         format!(
-            "Cleaned copper: {} dangling stub(s), {} zero-length segment(s), {} orphan via(s) removed",
-            rep.dangling_segments_removed, rep.zero_length_removed, rep.orphan_vias_removed
+            "Cleaned copper: {} dangling stub(s), {} zero-length segment(s), {} orphan via(s), {} single-layer stitch via(s) removed",
+            rep.dangling_segments_removed,
+            rep.zero_length_removed,
+            rep.orphan_vias_removed,
+            rep.dangling_stitch_vias_removed
         ),
         serde_json::to_value(rep).unwrap_or(serde_json::Value::Null),
     )

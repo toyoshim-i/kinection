@@ -1068,3 +1068,71 @@ fn test_render_board_plus_v_up_orientation_and_layer_net_filters() {
     assert!(!any_red, "Filtering layers=['B.Cu'] must suppress F.Cu pads/tracks");
 }
 
+
+#[test]
+fn test_stitch_vias_never_land_where_only_one_layer_fills() {
+    // Issue #9: GND on F.Cu+B.Cu, then a higher-priority AGND island on F.Cu and a B.Cu-only
+    // copper-pour keepout. Every remaining stitch via must be fillable on both layers.
+    let mut board = BoardState::new("stitch_test", LayerStackup::two_layer(1.6), DesignRules::default());
+    board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
+    add_test_r0402_footprint(&mut board);
+    place_r0402(&mut board, "C1", 5.0, 5.0, 0.0, ComponentSide::Front, Some("GND"), Some("AGND"));
+    board.nets.push(make_net("GND", vec![("C1", "1")]));
+    board.nets.push(make_net("AGND", vec![("C1", "2")]));
+
+    let agnd_rect = Rect2D::new(20.0, 2.0, 38.0, 28.0);
+    let ko_rect = Rect2D::new(2.0, 15.0, 18.0, 28.0);
+    board.keepouts.push(KeepoutZone {
+        name: "no_pour_bcu".into(),
+        layers: vec!["B.Cu".into()],
+        polygon: ko_rect.to_polygon(),
+        forbid_footprints: false,
+        forbid_tracks: false,
+        forbid_vias: false,
+        forbid_copperpour: true,
+    });
+
+    // GND first (as in the reported workflow), then AGND overrides part of F.Cu.
+    let gnd_cfg = PourConfig {
+        net: "GND".into(),
+        layers: vec!["F.Cu".into(), "B.Cu".into()],
+        stitch_pitch_mm: Some(4.0),
+        ..PourConfig::default()
+    };
+    let gnd_rep = apply_copper_pour(&mut board, &gnd_cfg).expect("GND pour");
+    assert!(gnd_rep.stitch_vias_added > 0);
+    for v in board.vias.iter().filter(|v| v.net == "GND") {
+        let in_ko = point_in_polygon(v.at, &ko_rect.expand(0.3).to_polygon());
+        assert!(!in_ko, "stitch via {:?} inside B.Cu pour keepout", v.at);
+    }
+
+    let agnd_cfg = PourConfig {
+        net: "AGND".into(),
+        layers: vec!["F.Cu".into()],
+        polygon: Some(agnd_rect.to_polygon()),
+        priority: 1,
+        stitch_pitch_mm: None,
+        ..PourConfig::default()
+    };
+    let agnd_rep = apply_copper_pour(&mut board, &agnd_cfg).expect("AGND pour");
+    assert!(
+        agnd_rep.stitch_vias_pruned > 0,
+        "GND stitch vias under the AGND island must be pruned: {agnd_rep:?}"
+    );
+    for v in board.vias.iter().filter(|v| v.net == "GND") {
+        assert!(
+            !point_in_polygon(v.at, &agnd_rect.expand(0.3).to_polygon()),
+            "GND stitch via {:?} would only fill on B.Cu under AGND",
+            v.at
+        );
+    }
+
+    // Re-pouring GND after AGND must avoid the AGND island up front.
+    let regnd = apply_copper_pour(&mut board, &gnd_cfg).expect("GND re-pour");
+    assert!(regnd.stitch_vias_added > 0);
+    assert_eq!(regnd.stitch_vias_pruned, 0);
+    for v in board.vias.iter().filter(|v| v.net == "GND") {
+        assert!(!point_in_polygon(v.at, &agnd_rect.to_polygon()));
+    }
+    assert_eq!(cleanup_copper(&mut board).dangling_stitch_vias_removed, 0);
+}

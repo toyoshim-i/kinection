@@ -12,6 +12,9 @@ pub struct CleanupReport {
     pub dangling_segments_removed: usize,
     pub zero_length_removed: usize,
     pub orphan_vias_removed: usize,
+    /// Unlocked stitching vias that would be filled on fewer than two layers.
+    #[serde(default)]
+    pub dangling_stitch_vias_removed: usize,
 }
 
 /// Prunes unlocked zero-length track segments, iteratively removes unlocked degree-1
@@ -82,6 +85,7 @@ pub fn cleanup_copper(board: &mut BoardState) -> CleanupReport {
         report.orphan_vias_removed = before_vias - board.vias.len();
     }
 
+    report.dangling_stitch_vias_removed = crate::pour::prune_unanchored_stitch_vias(board);
     report
 }
 
