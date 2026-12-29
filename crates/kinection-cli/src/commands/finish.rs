@@ -3,8 +3,8 @@ use super::{
     parse_polyline, parse_rect_or_wh, save_board, CommandResult,
 };
 use kinection_finish::{
-    apply_copper_pour, auto_place_silkscreen, cleanup_copper, render_board, set_silkscreen,
-    HighlightBox, PourConfig, RenderOptions,
+    apply_copper_pour, audit_board, auto_place_silkscreen, cleanup_copper, render_board,
+    set_silkscreen, HighlightBox, PourConfig, RenderOptions,
 };
 use kinection_kicad::{
     export_gerbers_and_fab, export_kicad_pro_and_dru, refill_kicad_zones, run_kicad_drc,
@@ -155,6 +155,25 @@ pub fn cmd_silk(
             None => "Updated silkscreen override".to_string(),
         },
         serde_json::json!({ "auto_report": rep }),
+    )
+}
+
+pub fn cmd_audit(board_path: &Path) -> CommandResult {
+    let board = try_cmd!(load_board(board_path));
+    let report = audit_board(&board);
+    let summary = &report.summary;
+    let msg = format!(
+        "SI audit: {} ({} flagged return path(s), {} diffpair crossing(s), {} active pour island(s), {} 90-deg bend(s) [{} high-priority])",
+        if report.passed { "PASSED" } else { "ISSUES FOUND" },
+        summary.flagged_return_paths,
+        summary.diffpair_crossings,
+        summary.active_pour_islands,
+        summary.bends_90deg,
+        summary.high_priority_bends_90deg
+    );
+    CommandResult::ok(
+        msg,
+        serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
     )
 }
 

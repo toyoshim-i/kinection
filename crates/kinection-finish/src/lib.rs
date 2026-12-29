@@ -1,11 +1,16 @@
 //! Copper pours, flooded island analysis & stitching vias, dangling copper cleanup,
 //! collision-free silkscreen layout, and pure-Rust SVG/PNG rendering.
 
+pub mod audit;
 pub mod cleanup;
 pub mod pour;
 pub mod render;
 pub mod silk;
 
+pub use audit::{
+    audit_board, AuditReport, AuditSummary, Bend90Finding, DiffPairAudit, DiffPairCrossing,
+    ParallelAggressor, PourIslandAlert, ReturnPathEntry,
+};
 pub use cleanup::{cleanup_copper, CleanupReport};
 pub use pour::{
     apply_copper_pour, prune_unanchored_stitch_vias, PourConfig, PourIslandInfo, PourReport,

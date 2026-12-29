@@ -16,7 +16,7 @@ mod route;
 
 pub use board::{cmd_init, cmd_keepout, cmd_outline, cmd_sync};
 pub use finish::{
-    cmd_cleanup, cmd_drc, cmd_export_kicad, cmd_inspect, cmd_pour, cmd_render, cmd_silk,
+    cmd_audit, cmd_cleanup, cmd_drc, cmd_export_kicad, cmd_inspect, cmd_pour, cmd_render, cmd_silk,
 };
 pub use place::{
     cmd_estimate, cmd_place_align, cmd_place_auto, cmd_place_block, cmd_place_lock, cmd_place_move,

@@ -582,6 +582,13 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Audit GND return-path loops, diffpair reference-plane integrity, active pour islands, and 90-deg bends
+    Audit {
+        #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
+        board: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Render full or zoomed board preview (outline, courtyards, pads, tracks, ratsnest) to PNG/SVG
     Render {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
@@ -1166,6 +1173,7 @@ fn execute_command(
             json,
         ),
         Commands::Inspect { board, json } => (commands::cmd_inspect(&board), json),
+        Commands::Audit { board, json } => (commands::cmd_audit(&board), json),
         Commands::Render {
             board,
             output,
@@ -1300,7 +1308,7 @@ pub fn build_mcp_engine() -> Result<agent_man::DocEngine, String> {
             | "place-auto" | "estimate" | "snapshot" => Some("placement"),
             "fanout" | "corridor" | "route-manual" | "route-tune" | "route-auto"
             | "route-clear" | "route-lock" | "route-unlock" => Some("routing"),
-            "pour" | "cleanup" | "silk" | "export-kicad" | "drc" => Some("finishing"),
+            "pour" | "cleanup" | "silk" | "audit" | "export-kicad" | "drc" => Some("finishing"),
             "inspect" | "render" => Some("mcp"),
             _ => None,
         };

@@ -27,6 +27,7 @@ kinection pour --net GND --layers F.Cu,B.Cu --inset 0.35 --stitch-pitch 4.0
 
 ## Deterministic KiCad Export & DRC (`export-kicad`, `drc`)
 
+- `kinection audit --json` runs read-only signal-integrity checks across routed and poured copper: decoupling/nearby GND return-path loop ratios (`> 1.5x` straight-line), differential-pair opposite-layer crossings, parallel aggressor runs, reference-plane coverage %, isolated pour islands trapping active pads or vias, and 90-degree corners (flagging clock/crystal/diffpair nets as high priority).
 - `kinection export-kicad -o board.kicad_pcb` emits a complete KiCad 9/10 PCB file preserving Kinema UUIDs (`/<uuid>`) for `kinema check --strict`. When the board contains copper zones and `kicad-cli` is available, `export-kicad` automatically refills them via `kicad-cli pcb drc --refill-zones --save-board` and removes leftover `~*.lck` files (pass `--no-refill-zones` to skip refill; a reminder is printed whenever zones remain unfilled).
 - `kinection drc` exports the board and runs `kicad-cli pcb drc --format json --refill-zones`, translating any KiCad violations back into Board Frame `(u, v)` coordinates and Kinema instance paths ([kicad-drc-violation](../rules/kicad-drc-violation.md)).
 
