@@ -7,7 +7,7 @@ use crate::geom_util::{
 use crate::manual::offset_octilinear_polyline;
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{
-    BoardState, Diagnostic, DiffPairConstraint, NetRole, Point2D, Provenance, Rect2D,
+    BoardState, Diagnostic, DiffPairConstraint, NetRole, PadKind, Point2D, Provenance, Rect2D,
     RoutingCorridor, TrackSegment, Via, WorldPad, codes, deterministic_uuid, round4,
 };
 use serde::{Deserialize, Serialize};
@@ -512,6 +512,7 @@ fn seeded_sequential_then_negotiate(
 
     if trial_unrouted < seq_unrouted.len() {
         *board = trial;
+        refine_nets_individually(board, &joint, &seq_cfg)?;
         // Nets outside the joint set keep their sequential outcome.
         merged.routed.retain(|n| !joint_set.contains(n));
         merged.infeasible.retain(|n| !joint_set.contains(n));
@@ -554,6 +555,38 @@ fn seeded_sequential_then_negotiate(
     }
     merged.iterations_used = merged.iterations_used.max(joint_rep.iterations_used);
     Ok(filter_report_to_selected(board, merged, selected))
+}
+
+/// Local rip-up-and-reroute polish: re-route each net alone against everything else and keep
+/// the new copper only when it stays connected with fewer vias or a shorter length.
+fn refine_nets_individually(
+    board: &mut BoardState,
+    nets: &[String],
+    cfg: &AutoRouteConfig,
+) -> Result<(), RouteError> {
+    for net in nets {
+        let before = board.net_connectivity(net);
+        if !before.is_fully_routed() {
+            continue;
+        }
+        let mut trial = board.clone();
+        trial
+            .tracks
+            .retain(|t| !(t.net == *net && !t.locked && t.provenance.is_auto()));
+        trial
+            .vias
+            .retain(|v| !(v.net == *net && !v.locked && v.provenance.is_auto()));
+        execute_negotiation_pass(&mut trial, std::slice::from_ref(net), cfg, false)?;
+        let after = trial.net_connectivity(net);
+        let better = after.is_fully_routed()
+            && (after.via_count < before.via_count
+                || (after.via_count == before.via_count
+                    && after.track_length_mm + 0.05 < before.track_length_mm));
+        if better {
+            *board = trial;
+        }
+    }
+    Ok(())
 }
 
 fn find_repair_neighbor_nets(
@@ -690,6 +723,7 @@ fn execute_negotiation_pass(
     for (idx, net) in board.nets.iter().enumerate() {
         net_id_map.insert(net.name.clone(), (idx + 1) as i32);
     }
+    let mouth_lanes = build_pad_mouth_lanes(board, &all_pads, &net_id_map);
 
     let mut already_routed = Vec::new();
     let mut jobs: Vec<RouteJob> = Vec::new();
@@ -794,7 +828,7 @@ fn execute_negotiation_pass(
                 &conn.pad_clusters,
             );
 
-            let (base_cost, via_allowed, base_via_cost, h_min) = precompute_job_costs(
+            let (mut base_cost, mut via_allowed, base_via_cost, h_min) = precompute_job_costs(
                 &grid,
                 bucket,
                 net_id,
@@ -802,9 +836,68 @@ fn execute_negotiation_pass(
                 corr,
                 cfg.default_via_cost,
             );
+            apply_pad_mouth_lanes(
+                &grid,
+                &mouth_lanes,
+                net_id,
+                via_diam_mm,
+                cand_w,
+                clearance_mm,
+                true,
+                &mut base_cost,
+                &mut via_allowed,
+            );
+            // Keep the A* heuristic admissible under the own-lane discount.
+            let h_min = if mouth_lanes.is_empty() {
+                h_min
+            } else {
+                (h_min * OWN_LANE_BIAS).max(0.2)
+            };
 
-            let groups = cluster_reachability_groups(&grid, &base_cost, &via_allowed, &clusters);
-            let largest = groups.iter().max_by_key(|g| g.len()).cloned().unwrap_or_default();
+            let mut groups =
+                cluster_reachability_groups(&grid, &base_cost, &via_allowed, &clusters);
+            let mut largest = groups
+                .iter()
+                .max_by_key(|g| g.len())
+                .cloned()
+                .unwrap_or_default();
+
+            // If a tight corridor + expanded neighbor via-collar disconnected a cluster, retry
+            // with only the core pad-mouth collar & track steering so reachability never regresses.
+            if largest.len() < clusters.len() && !mouth_lanes.is_empty() {
+                let (mut fb_cost, mut fb_via, _, _) = precompute_job_costs(
+                    &grid,
+                    bucket,
+                    net_id,
+                    &net_pads,
+                    corr,
+                    cfg.default_via_cost,
+                );
+                apply_pad_mouth_lanes(
+                    &grid,
+                    &mouth_lanes,
+                    net_id,
+                    via_diam_mm,
+                    cand_w,
+                    clearance_mm,
+                    false,
+                    &mut fb_cost,
+                    &mut fb_via,
+                );
+                let fb_groups = cluster_reachability_groups(&grid, &fb_cost, &fb_via, &clusters);
+                let fb_largest = fb_groups
+                    .iter()
+                    .max_by_key(|g| g.len())
+                    .cloned()
+                    .unwrap_or_default();
+                if fb_largest.len() > largest.len() {
+                    base_cost = fb_cost;
+                    via_allowed = fb_via;
+                    groups = fb_groups;
+                    largest = fb_largest;
+                }
+            }
+            let _ = groups;
             if largest.len() == clusters.len() {
                 built_job = Some((
                     cand_w,
@@ -1395,6 +1488,174 @@ fn greedy_conflict_free_subset(
     committed
 }
 
+/// Exit lane in front of a fine-pitch SMD pad (QFN/TSSOP rows at <= 0.65 mm pitch).
+struct PadMouthLane {
+    net_id: i32,
+    center: Point2D,
+    /// Unit vector pointing outward along the pad axis (away from the package body).
+    axis: (f64, f64),
+    /// Lane extent along `axis`, measured from the pad center.
+    along: (f64, f64),
+    half_width: f64,
+    layers: Vec<String>,
+}
+
+const FINE_PITCH_ROW_MM: f64 = 0.65;
+const PAD_MOUTH_LENGTH_MM: f64 = 1.20;
+const FOREIGN_LANE_PENALTY: f32 = 18.0;
+const OWN_LANE_BIAS: f32 = 0.85;
+
+/// Builds outward exit lanes for unrouted fine-pitch pads so that early nets neither drop vias
+/// across a neighbour's pad mouth nor bend 45 degrees over the neighbour's exit, which permanently
+/// sealed adjacent 0.40 mm pins.
+fn build_pad_mouth_lanes(
+    board: &BoardState,
+    all_pads: &[WorldPad],
+    net_id_map: &HashMap<String, i32>,
+) -> Vec<PadMouthLane> {
+    // Only guard multi-pad nets that still need copper routed out of their fine-pitch pads.
+    let mut needs_escape_nets: BTreeSet<&str> = BTreeSet::new();
+    for net in &board.nets {
+        if net.pads.len() >= 2 && !board.net_connectivity(&net.name).is_fully_routed() {
+            needs_escape_nets.insert(net.name.as_str());
+        }
+    }
+
+    let mut lanes = Vec::new();
+    for pad in all_pads {
+        if pad.kind != PadKind::Smd || pad.copper_layers.is_empty() {
+            continue;
+        }
+        let Some(pad_net) = pad.net.as_deref() else {
+            continue;
+        };
+        if !needs_escape_nets.contains(pad_net) {
+            continue;
+        }
+        let pitch = all_pads
+            .iter()
+            .filter(|o| {
+                o.component_path == pad.component_path
+                    && o.pad_number != pad.pad_number
+                    && o.kind == PadKind::Smd
+                    && o.copper_layers.iter().any(|l| pad.copper_layers.contains(l))
+            })
+            .map(|o| o.center.dist(pad.center))
+            .filter(|d| *d > 1e-3)
+            .fold(f64::INFINITY, f64::min);
+        if !pitch.is_finite() || pitch > FINE_PITCH_ROW_MM + 1e-6 {
+            continue;
+        }
+        let Some(comp) = board.find_component(&pad.component_path) else {
+            continue;
+        };
+        let Some(pl) = comp.placement else {
+            continue;
+        };
+        let rad = pad.angle_deg.to_radians();
+        let (sn, cs) = rad.sin_cos();
+        let (mut axis, half_len) = if pad.size_w >= pad.size_h {
+            ((cs, sn), pad.size_w * 0.5)
+        } else {
+            ((-sn, cs), pad.size_h * 0.5)
+        };
+        let to_pad = (pad.center.u - pl.u, pad.center.v - pl.v);
+        if to_pad.0 * axis.0 + to_pad.1 * axis.1 < 0.0 {
+            axis = (-axis.0, -axis.1);
+        }
+        let Some(&net_id) = net_id_map.get(pad_net) else {
+            continue;
+        };
+        lanes.push(PadMouthLane {
+            net_id,
+            center: pad.center,
+            axis,
+            along: (half_len, half_len + PAD_MOUTH_LENGTH_MM),
+            half_width: pitch * 0.5,
+            layers: pad.copper_layers.clone(),
+        });
+    }
+    lanes
+}
+
+/// Applies pad-mouth lanes to one job's cost grid: no vias anywhere in a lane (collar) nor within
+/// via-exclusion distance of an unrouted neighbour's lane when `expand_neighbor_via_collar` is set,
+/// other nets pay a strong penalty to cross a lane, and the owning net is biased to exit straight.
+#[allow(clippy::too_many_arguments)]
+fn apply_pad_mouth_lanes(
+    grid: &GridSpec,
+    lanes: &[PadMouthLane],
+    net_id: i32,
+    via_diam_mm: f64,
+    width_mm: f64,
+    clearance_mm: f64,
+    expand_neighbor_via_collar: bool,
+    base_cost: &mut [f32],
+    via_allowed: &mut [bool],
+) {
+    if lanes.is_empty() {
+        return;
+    }
+    let plane = grid.gw * grid.gh;
+    let via_excl = via_diam_mm * 0.5 + width_mm * 0.5 + clearance_mm;
+    for lane in lanes {
+        let is_own = lane.net_id == net_id;
+        let collar_pad = if !is_own && expand_neighbor_via_collar {
+            via_excl
+        } else {
+            0.0
+        };
+        let (au, av) = lane.axis;
+        let a0_ext = (lane.along.0 - collar_pad).max(0.0);
+        let a1_ext = lane.along.1 + collar_pad;
+        let hw_ext = lane.half_width + collar_pad;
+        let corners = [
+            (a0_ext, -hw_ext),
+            (a1_ext, -hw_ext),
+            (a1_ext, hw_ext),
+            (a0_ext, hw_ext),
+        ]
+        .map(|(a, l)| Point2D::new(lane.center.u + au * a - av * l, lane.center.v + av * a + au * l));
+        let Some(bb) = Rect2D::from_points(&corners) else {
+            continue;
+        };
+        let (x0, y0, x1, y1) = grid.window_for_bbox(bb, 0.0);
+        let layer_idx: Vec<usize> = lane
+            .layers
+            .iter()
+            .filter_map(|l| grid.layers.iter().position(|gl| gl == l))
+            .collect();
+        for iy in y0..y1 {
+            for ix in x0..x1 {
+                let pt = grid.grid_to_point(ix, iy);
+                let du = pt.u - lane.center.u;
+                let dv = pt.v - lane.center.v;
+                let a = du * au + dv * av;
+                let lat = (-du * av + dv * au).abs();
+                if a < a0_ext || a > a1_ext || lat > hw_ext {
+                    continue;
+                }
+                let p_idx = iy * grid.gw + ix;
+                via_allowed[p_idx] = false;
+                if a < lane.along.0 || a > lane.along.1 || lat > lane.half_width {
+                    continue;
+                }
+                for &li in &layer_idx {
+                    let g = li * plane + p_idx;
+                    if base_cost[g] <= 0.0 {
+                        continue;
+                    }
+                    if is_own {
+                        base_cost[g] *= OWN_LANE_BIAS;
+                    } else {
+                        base_cost[g] *= FOREIGN_LANE_PENALTY;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn precompute_job_costs(
     grid: &GridSpec,
     bucket: &ObstacleBucket,
@@ -1507,7 +1768,9 @@ fn build_obstacle_bucket(
     let mut track_owner = vec![0i32; l_count * plane];
     let mut via_owner = vec![0i32; plane];
 
-    let diag_margin = grid.res * 0.36;
+    // Keep the diagonal chord sagitta guard tight (<= 0.015 mm on 0.10 mm grid) so parallel
+    // 0.20 mm tracks + 0.15 mm clearance keep comfortable margin on 0.40 mm QFN pin pitches.
+    let diag_margin = (grid.res * 0.14).min(0.015);
     let half_w = width_mm * 0.5;
     let via_r = via_diam_mm * 0.5;
     let via_drill_r = via_drill_mm * 0.5;
