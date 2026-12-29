@@ -371,10 +371,15 @@ pub(super) fn apply_pad_mouth_lanes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn precompute_job_costs(
+    board: &BoardState,
     grid: &GridSpec,
     bucket: &ObstacleBucket,
+    net_name: &str,
     net_id: i32,
+    width_mm: f64,
+    via_diam_mm: f64,
     job_pads: &[WorldPad],
     corridor: Option<&RoutingCorridor>,
     default_via_cost: f64,
@@ -443,11 +448,43 @@ pub(super) fn precompute_job_costs(
                     for ix in x0..x1 {
                         let g_idx = li * plane + iy * grid.gw + ix;
                         let own = bucket.track_owner[g_idx];
-                        if (own == 0 || own == net_id)
+                        if (own == 0 || own != net_id)
                             && base_cost[g_idx] < 0.0
                             && pad.touches_point_on_layer(grid.grid_to_point(ix, iy), lname, 0.05)
                         {
                             base_cost[g_idx] = 2.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply net-scoped keepouts (those with non-empty `allow_nets`) per job so allowed nets
+    // stay free inside the guard region while unrelated nets remain blocked.
+    let half_w = width_mm * 0.5;
+    let via_r = via_diam_mm * 0.5;
+    for kz in &board.keepouts {
+        if kz.allow_nets.is_empty() || kz.allows_net(net_name) {
+            continue;
+        }
+        let Some(kb) = Rect2D::from_points(&kz.polygon) else {
+            continue;
+        };
+        let block_via = keepout_forbids_via(kz, &grid.layers, net_name);
+        let max_r = half_w.max(via_r);
+        let (x0, y0, x1, y1) = grid.window_for_bbox(kb, max_r + grid.res);
+        for iy in y0..y1 {
+            for ix in x0..x1 {
+                let pt = grid.grid_to_point(ix, iy);
+                let p_idx = iy * grid.gw + ix;
+                if block_via && circle_hits_keepout(pt, via_r, &kz.polygon) {
+                    via_allowed[p_idx] = false;
+                }
+                if circle_hits_keepout(pt, half_w, &kz.polygon) {
+                    for (li, lname) in grid.layers.iter().enumerate() {
+                        if keepout_forbids_track(kz, lname, net_name) {
+                            base_cost[li * plane + p_idx] = -1.0;
                         }
                     }
                 }
@@ -512,12 +549,15 @@ pub(super) fn build_obstacle_bucket(
         }
     }
 
-    // 1b. Keepouts (stamped strictly inside each keepout's bounding box!)
+    // 1b. Global keepouts (net-allowlist keepouts are applied per job in `precompute_job_costs`)
     for kz in &board.keepouts {
+        if !kz.allow_nets.is_empty() {
+            continue;
+        }
         let Some(kb) = Rect2D::from_points(&kz.polygon) else {
             continue;
         };
-        let block_via = keepout_forbids_via(kz, &grid.layers);
+        let block_via = keepout_forbids_via(kz, &grid.layers, "");
         let max_r = half_w.max(via_r);
         let (x0, y0, x1, y1) = grid.window_for_bbox(kb, max_r + grid.res);
         for iy in y0..y1 {
@@ -529,7 +569,7 @@ pub(super) fn build_obstacle_bucket(
                 }
                 if circle_hits_keepout(pt, half_w, &kz.polygon) {
                     for (li, lname) in grid.layers.iter().enumerate() {
-                        if keepout_forbids_track(kz, lname) {
+                        if keepout_forbids_track(kz, lname, "") {
                             track_owner[li * plane + p_idx] = -1;
                         }
                     }

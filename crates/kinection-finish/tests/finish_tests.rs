@@ -224,6 +224,8 @@ fn test_pour_detects_isolated_island_and_bridges_via_stitching() {
         forbid_tracks: false,
         forbid_vias: true,
         forbid_copperpour: false,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
 
     // 1) Single-layer F.Cu GND pour: right side is completely severed from left main plane.
@@ -702,6 +704,8 @@ fn test_render_board_full_and_zoom_svg_and_png_decoding() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: true,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
 
     add_test_r0402_footprint(&mut board);
@@ -1157,6 +1161,8 @@ fn test_stitch_vias_never_land_where_only_one_layer_fills() {
         forbid_tracks: false,
         forbid_vias: false,
         forbid_copperpour: true,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
 
     // GND first (as in the reported workflow), then AGND overrides part of F.Cu.

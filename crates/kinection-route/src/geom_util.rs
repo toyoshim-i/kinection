@@ -233,13 +233,18 @@ pub(crate) fn segment_hits_keepout(a: Point2D, b: Point2D, half_w: f64, poly: &[
     false
 }
 
-pub(crate) fn keepout_forbids_via(kz: &KeepoutZone, copper_layers: &[String]) -> bool {
+pub(crate) fn keepout_forbids_via(
+    kz: &KeepoutZone,
+    copper_layers: &[String],
+    net_name: &str,
+) -> bool {
     kz.forbid_vias
+        && !kz.allows_net(net_name)
         && (kz.applies_to_layer("*.Cu") || copper_layers.iter().any(|l| kz.applies_to_layer(l)))
 }
 
-pub(crate) fn keepout_forbids_track(kz: &KeepoutZone, layer: &str) -> bool {
-    kz.forbid_tracks && kz.applies_to_layer(layer)
+pub(crate) fn keepout_forbids_track(kz: &KeepoutZone, layer: &str, net_name: &str) -> bool {
+    kz.forbid_tracks && kz.applies_to_layer(layer) && !kz.allows_net(net_name)
 }
 
 /// Build a lookup map from net name to its effective clearance.
@@ -379,7 +384,9 @@ pub(crate) fn is_track_segment_clean(
         return false;
     }
     for kz in &board.keepouts {
-        if keepout_forbids_track(kz, layer) && segment_hits_keepout(a, b, half_w, &kz.polygon) {
+        if keepout_forbids_track(kz, layer, net_name)
+            && segment_hits_keepout(a, b, half_w, &kz.polygon)
+        {
             return false;
         }
     }

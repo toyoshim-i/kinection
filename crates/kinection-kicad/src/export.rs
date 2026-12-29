@@ -192,9 +192,9 @@ pub fn export_kicad_pcb(board: &BoardState) -> Result<String, KicadError> {
         root_items.push(Sexpr::list(items));
     }
 
-    // Keepout zones
+    // Keepout zones (omit router-only and net-allowlist keepouts that KiCad cannot scope)
     for (k_idx, keepout) in board.keepouts.iter().enumerate() {
-        if keepout.polygon.len() >= 3 {
+        if keepout.polygon.len() >= 3 && !keepout.omits_kicad_export() {
             root_items.push(build_keepout_zone_node(board, k_idx, keepout));
         }
     }
@@ -1934,4 +1934,65 @@ fn build_kicad_dru(board: &BoardState) -> String {
 
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinection_model::{Contour, DesignRules, LayerStackup, Rect2D};
+
+    #[test]
+    fn test_export_omits_router_only_and_allow_nets_keepouts() {
+        let mut board = BoardState::new(
+            "ko_export",
+            LayerStackup::two_layer(1.6),
+            DesignRules::jlcpcb_2layer(),
+        );
+        board.outline.outer = Contour::rect(0.0, 0.0, 20.0, 20.0);
+        let poly = Rect2D::new(5.0, 5.0, 10.0, 10.0).to_polygon();
+        board.keepouts.push(KeepoutZone {
+            name: "ko_real".into(),
+            layers: vec!["*.Cu".into()],
+            polygon: poly.clone(),
+            forbid_footprints: false,
+            forbid_tracks: true,
+            forbid_vias: true,
+            forbid_copperpour: false,
+            router_only: false,
+            allow_nets: Vec::new(),
+        });
+        board.keepouts.push(KeepoutZone {
+            name: "ko_router".into(),
+            layers: vec!["B.Cu".into()],
+            polygon: poly.clone(),
+            forbid_footprints: false,
+            forbid_tracks: true,
+            forbid_vias: true,
+            forbid_copperpour: false,
+            router_only: true,
+            allow_nets: Vec::new(),
+        });
+        board.keepouts.push(KeepoutZone {
+            name: "ko_scoped".into(),
+            layers: vec!["B.Cu".into()],
+            polygon: poly,
+            forbid_footprints: false,
+            forbid_tracks: true,
+            forbid_vias: true,
+            forbid_copperpour: false,
+            router_only: false,
+            allow_nets: vec!["MCU.XIN".into(), "GND".into()],
+        });
+
+        let pcb = export_kicad_pcb(&board).expect("export");
+        assert!(pcb.contains("ko_real"), "global keepout must be exported");
+        assert!(
+            !pcb.contains("ko_router"),
+            "router_only keepout must be omitted"
+        );
+        assert!(
+            !pcb.contains("ko_scoped"),
+            "allow_nets keepout must be omitted"
+        );
+    }
 }

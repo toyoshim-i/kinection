@@ -140,6 +140,12 @@ pub struct KeepoutZone {
     pub forbid_tracks: bool,
     pub forbid_vias: bool,
     pub forbid_copperpour: bool,
+    /// When true, enforce only inside Kinection (router/fanout/pour/placement) and omit from KiCad export.
+    #[serde(default)]
+    pub router_only: bool,
+    /// Optional net names or patterns (`MCU.*`, `BUS[*]`) exempt from track/via/copperpour restrictions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_nets: Vec<String>,
 }
 
 impl KeepoutZone {
@@ -150,6 +156,50 @@ impl KeepoutZone {
                 .iter()
                 .any(|l| l == layer || l == "*.Cu" || (layer == "*.Cu" && l.ends_with(".Cu")))
     }
+
+    /// True if `net_name` matches any pattern in `allow_nets`.
+    pub fn allows_net(&self, net_name: &str) -> bool {
+        self.allow_nets
+            .iter()
+            .any(|pat| net_matches_pattern(net_name, pat))
+    }
+
+    /// True when this keepout must be omitted from KiCad `.kicad_pcb` export because it is
+    /// router-only or net-scoped (KiCad native keepouts cannot express net allowlists).
+    pub fn omits_kicad_export(&self) -> bool {
+        self.router_only || !self.allow_nets.is_empty()
+    }
+}
+
+/// Match a single net name against a Kinection selector pattern (`*`, `BUS[*]`, `BUS[lo..hi]`,
+/// `PREFIX*`, or exact match).
+pub fn net_matches_pattern(net_name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    if let Some((base, inside)) = parse_bracket_pattern(pat) {
+        if let Some((nb, idx_s)) = parse_bracket_pattern(net_name) {
+            if nb == base {
+                if inside == "*" {
+                    return idx_s.parse::<i64>().is_ok();
+                }
+                if let (Some((lo, hi)), Ok(idx)) = (parse_index_range(inside), idx_s.parse::<i64>())
+                {
+                    let (min_i, max_i) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    return idx >= min_i && idx <= max_i;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        return net_name.starts_with(prefix);
+    }
+    net_name == pat
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

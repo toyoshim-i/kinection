@@ -342,7 +342,7 @@ pub fn check_manual_copper_clearance(
             );
         }
         for kz in &board.keepouts {
-            if keepout_forbids_track(kz, &seg.layer)
+            if keepout_forbids_track(kz, &seg.layer, &seg.net)
                 && segment_hits_keepout(seg.start, seg.end, half_w, &kz.polygon)
             {
                 diags.push(
@@ -505,7 +505,7 @@ pub fn check_manual_copper_clearance(
             );
         }
         for kz in &board.keepouts {
-            if keepout_forbids_via(kz, &board.stackup.copper_layers)
+            if keepout_forbids_via(kz, &board.stackup.copper_layers, &via.net)
                 && circle_hits_keepout(via.at, via_r, &kz.polygon)
             {
                 diags.push(

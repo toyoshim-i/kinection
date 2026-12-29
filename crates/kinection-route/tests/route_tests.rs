@@ -210,6 +210,8 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: false,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
     board.keepouts.push(KeepoutZone {
         name: "top_edge".into(),
@@ -219,6 +221,8 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: false,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
     let mut layer_costs = BTreeMap::new();
     layer_costs.insert("F.Cu".into(), 1.0);
@@ -284,6 +288,8 @@ fn test_hard_keepout_wall_reports_infeasible() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: true,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
     let rep = auto_route(&mut board, &AutoRouteConfig::default()).unwrap();
     assert_eq!(rep.status, RouteStatus::Infeasible);
@@ -941,6 +947,8 @@ fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
             forbid_tracks: true,
             forbid_vias: true,
             forbid_copperpour: false,
+            router_only: false,
+            allow_nets: Vec::new(),
         });
     }
 
@@ -1902,5 +1910,97 @@ fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
     assert!(
         u_vals.len() >= 2,
         "expected vias staggered across multiple outward rows, got u={u_vals:?}"
+    );
+}
+
+#[test]
+fn test_keepout_allow_nets_exempts_protected_net_and_blocks_others() {
+    // Issue #16: a keepout with `allow_nets` must block unrelated nets while allowing the
+    // protected circuit's own nets to route cleanly through the guarded area.
+    let mut board = BoardState::new(
+        "ko_allow",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 24.0, 20.0);
+    board
+        .footprints
+        .insert("FP:P1".into(), make_row_footprint("FP:P1", 1, 1.0, false));
+
+    for (net, v) in [("MCU.XIN", 10.0), ("OTHER", 10.0)] {
+        let u0 = if net == "MCU.XIN" { 3.0 } else { 4.0 };
+        let u1 = if net == "MCU.XIN" { 21.0 } else { 20.0 };
+        let v0 = if net == "MCU.XIN" { v } else { 12.0 };
+        for (suffix, u) in [("A", u0), ("B", u1)] {
+            let path = format!("{net}_{suffix}");
+            board.components.push(ComponentInstance {
+                uuid: path.clone(),
+                path: path.clone(),
+                module_name: "TP".into(),
+                refdes: path.clone(),
+                value: "TP".into(),
+                footprint_id: "FP:P1".into(),
+                mpn: None,
+                dnp: false,
+                properties: BTreeMap::new(),
+                pads: vec![ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some(net.into()),
+                }],
+                placement: Some(Placement::new(u, v0, 0.0, ComponentSide::Front)),
+                constraint: PlacementConstraint::Locked,
+                block_id: None,
+                silk: None,
+            });
+        }
+        board.nets.push(NetDef {
+            name: net.into(),
+            width_mm: Some(0.20),
+            clearance_mm: Some(0.15),
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: ["A", "B"]
+                .into_iter()
+                .map(|s| PadRef {
+                    component_path: format!("{net}_{s}"),
+                    component_ref: format!("{net}_{s}"),
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                })
+                .collect(),
+        });
+    }
+
+    // Wall spanning full board height forcing any net crossing u=11..13 through the keepout.
+    board.keepouts.push(KeepoutZone {
+        name: "xo_guard".into(),
+        layers: vec!["*.Cu".into()],
+        polygon: Rect2D::new(11.0, 0.0, 13.0, 20.0).to_polygon(),
+        forbid_footprints: false,
+        forbid_tracks: true,
+        forbid_vias: true,
+        forbid_copperpour: false,
+        router_only: false,
+        allow_nets: vec!["MCU.*".into()],
+    });
+    assert!(board.keepouts[0].omits_kicad_export());
+
+    let rep = auto_route(
+        &mut board,
+        &AutoRouteConfig {
+            net_patterns: vec!["MCU.XIN".into(), "OTHER".into()],
+            ..AutoRouteConfig::default()
+        },
+    )
+    .expect("auto_route allow_nets");
+    assert!(rep.routed.contains(&"MCU.XIN".to_string()), "rep: {rep:#?}");
+    assert!(
+        rep.infeasible.contains(&"OTHER".to_string()),
+        "rep: {rep:#?}"
     );
 }

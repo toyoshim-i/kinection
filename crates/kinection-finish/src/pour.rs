@@ -1051,9 +1051,13 @@ fn build_layer_flood_grid(
         }
     }
 
-    // Exclude forbid_copperpour keepouts on this layer.
+    // Exclude forbid_copperpour keepouts on this layer (unless this pour net is allowlisted).
     for ko in &board.keepouts {
-        if ko.forbid_copperpour && ko.applies_to_layer(layer) && ko.polygon.len() >= 3 {
+        if ko.forbid_copperpour
+            && ko.applies_to_layer(layer)
+            && !ko.allows_net(pour_net)
+            && ko.polygon.len() >= 3
+        {
             fill_polygon_scanline(&mut valid, false, &ko.polygon, grid_bbox, pitch, cols, rows);
         }
     }
@@ -1208,9 +1212,9 @@ fn pack_stitch_vias(
         }
     }
 
-    // 3. NOT inside `forbid_vias` keepouts (plus `via_r` clearance from keepout edges).
+    // 3. NOT inside `forbid_vias` keepouts (unless this pour net is allowlisted).
     for ko in &board.keepouts {
-        if ko.forbid_vias && ko.polygon.len() >= 3 {
+        if ko.forbid_vias && !ko.allows_net(pour_net) && ko.polygon.len() >= 3 {
             fill_polygon_scanline(
                 &mut eligible,
                 false,
@@ -1498,6 +1502,7 @@ fn stitch_via_fillable_on_layer(
     for ko in &board.keepouts {
         if ko.forbid_copperpour
             && ko.applies_to_layer(layer)
+            && !ko.allows_net(net)
             && ko.polygon.len() >= 3
             && (point_in_polygon(at, &ko.polygon) || polygon_edge_distance(at, &ko.polygon) < via_r)
         {

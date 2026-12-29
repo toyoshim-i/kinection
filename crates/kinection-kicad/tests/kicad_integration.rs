@@ -534,6 +534,8 @@ fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: false,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
 
     sync_board_from_ir(&mut board, &ir.to_string(), None, &search).unwrap();

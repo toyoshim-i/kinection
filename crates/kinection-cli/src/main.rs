@@ -112,6 +112,12 @@ pub enum Commands {
         /// Forbidden items (comma-separated: footprints,tracks,vias,copperpour,all)
         #[arg(long)]
         forbid: Vec<String>,
+        /// Enforce only inside Kinection (router/fanout/pour/placement); omit from KiCad export
+        #[arg(long)]
+        router_only: bool,
+        /// Net names or glob patterns exempt from track/via/pour restrictions (also omits from KiCad export)
+        #[arg(long)]
+        allow_nets: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -769,6 +775,8 @@ fn execute_command(
             polygon,
             layers,
             forbid,
+            router_only,
+            allow_nets,
             json,
         } => (
             commands::cmd_keepout(
@@ -779,6 +787,8 @@ fn execute_command(
                 polygon.as_deref(),
                 &layers,
                 &forbid,
+                router_only,
+                &allow_nets,
             ),
             json,
         ),

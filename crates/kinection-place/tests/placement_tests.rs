@@ -513,6 +513,8 @@ fn test_validation_overlaps_outline_keepout_and_decoupling() {
         forbid_tracks: true,
         forbid_vias: true,
         forbid_copperpour: true,
+        router_only: false,
+        allow_nets: Vec::new(),
     });
 
     board.footprints.insert(
@@ -958,6 +960,8 @@ fn test_deterministic_auto_place_18_components() {
             forbid_tracks: true,
             forbid_vias: true,
             forbid_copperpour: true,
+            router_only: false,
+            allow_nets: Vec::new(),
         });
 
         board.footprints.insert(

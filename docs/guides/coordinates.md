@@ -39,6 +39,12 @@ Each component carries one of four placement constraints:
 - `slide_segment`: Restricted to a line segment `(a_u, a_v) .. (b_u, b_v)` (such as sliding a USB-C connector along the top board edge); out-of-range moves trigger [edge-slide-violation](../rules/edge-slide-violation.md).
 - `region_box`: Restricted to `[u0, v0 .. u1, v1]`.
 
+## Keepout Zones (`keepout`)
+
+Keepout zones restrict placement, tracks, vias, or pours inside a polygon or rectangle (`--forbid footprints,tracks,vias,copperpour,all`). For routing guards such as protecting a crystal's `B.Cu` reference plane without triggering KiCad DRC errors against the protected circuit's own copper:
+- `--router-only`: Enforced inside Kinection (router, fanout, pours, placement) and omitted from `.kicad_pcb` export.
+- `--allow-nets "MCU.XIN,MCU.XOUT,GND"`: Exempts matching net names or glob patterns from track, via, and pour restrictions (also omitted from `.kicad_pcb` export because native KiCad keepouts cannot express net allowlists).
+
 ## Relocatable Blocks
 
 Subsystems with tightly coupled placement and critical copper (for example an MCU with QSPI flash, crystal, SMPS inductor, and decoupling capacitors) can be grouped with `place-block`:

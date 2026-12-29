@@ -60,6 +60,7 @@ pub(super) fn identify_nearby_blockers(
     }
     for kz in &board.keepouts {
         if (kz.forbid_tracks || kz.forbid_vias)
+            && !kz.allows_net(net_name)
             && Rect2D::from_points(&kz.polygon).is_some_and(|kb| kb.intersects(search_bb))
         {
             blockers.insert(format!("keepout:{}", kz.name));
@@ -352,6 +353,7 @@ pub(super) fn pad_blockers_within(
     }
     for kz in &board.keepouts {
         if (kz.forbid_tracks || kz.forbid_vias)
+            && !kz.allows_net(net_name)
             && Rect2D::from_points(&kz.polygon).is_some_and(|kb| kb.intersects(reach))
         {
             out.push((0.0, format!("keepout {}", kz.name)));

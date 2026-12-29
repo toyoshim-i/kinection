@@ -930,7 +930,7 @@ fn is_fanout_candidate_valid(
 
     // 2. Via keepouts across all copper layers
     for kz in &board.keepouts {
-        if keepout_forbids_via(kz, &board.stackup.copper_layers)
+        if keepout_forbids_via(kz, &board.stackup.copper_layers, net_name)
             && circle_hits_keepout(via_pt, via_r, &kz.polygon)
         {
             return false;

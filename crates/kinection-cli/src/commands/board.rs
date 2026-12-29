@@ -242,6 +242,8 @@ pub fn cmd_keepout(
     polygon: Option<&str>,
     layers: &[String],
     forbid: &[String],
+    router_only: bool,
+    allow_nets: &[String],
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
     if let Some(rm) = remove_name {
@@ -281,6 +283,8 @@ pub fn cmd_keepout(
             forbid_copperpour: forbid_tokens
                 .iter()
                 .any(|f| f == "copperpour" || f == "pours" || f == "all"),
+            router_only,
+            allow_nets: parse_csv_list(allow_nets),
         };
         board.keepouts.retain(|k| k.name != name);
         board.keepouts.push(kz);

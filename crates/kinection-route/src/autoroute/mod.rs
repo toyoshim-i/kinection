@@ -893,8 +893,18 @@ fn execute_negotiation_pass_with_ctx(
                 &conn.pad_clusters,
             );
 
-            let (mut base_cost, mut via_allowed, base_via_cost, h_min) =
-                precompute_job_costs(grid, bucket, net_id, &net_pads, corr, cfg.default_via_cost);
+            let (mut base_cost, mut via_allowed, base_via_cost, h_min) = precompute_job_costs(
+                board,
+                grid,
+                bucket,
+                net_name,
+                net_id,
+                cand_w,
+                via_diam_mm,
+                &net_pads,
+                corr,
+                cfg.default_via_cost,
+            );
             apply_pad_mouth_lanes(
                 grid,
                 mouth_lanes,
@@ -928,9 +938,13 @@ fn execute_negotiation_pass_with_ctx(
             // with only the core pad-mouth collar & track steering so reachability never regresses.
             if largest.len() < clusters.len() && !mouth_lanes.is_empty() {
                 let (mut fb_cost, mut fb_via, _, _) = precompute_job_costs(
+                    board,
                     grid,
                     bucket,
+                    net_name,
                     net_id,
+                    cand_w,
+                    via_diam_mm,
                     &net_pads,
                     corr,
                     cfg.default_via_cost,
