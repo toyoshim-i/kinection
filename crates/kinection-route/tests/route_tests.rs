@@ -817,3 +817,108 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
         .iter()
         .any(|t| t.net == "V5_IN" && t.width_mm >= 0.95));
 }
+
+#[test]
+fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
+    // Issue #3: one sealed-off pad must not make a multi-pad power net all-or-nothing, and the
+    // diagnostic must name that exact pad and its immediate blockers.
+    let mut board = BoardState::new("partial_power", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 24.0);
+    board
+        .footprints
+        .insert("FP:HDR1".into(), make_row_footprint("FP:HDR1", 1, 2.54, false));
+    let positions = [("P.J1", 5.0, 12.0), ("P.J2", 15.0, 12.0), ("P.J3", 25.0, 12.0), ("P.J4", 35.0, 12.0)];
+    let mut pads = Vec::new();
+    for (path, u, v) in positions {
+        board.components.push(ComponentInstance {
+            uuid: path.into(),
+            path: path.into(),
+            module_name: "Conn".into(),
+            refdes: path.trim_start_matches("P.").into(),
+            value: "TP".into(),
+            footprint_id: "FP:HDR1".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![ComponentPadBinding {
+                pad_number: "1".into(),
+                port_name: "1".into(),
+                etype: "passive".into(),
+                net: Some("V3_D".into()),
+            }],
+            placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        });
+        pads.push(PadRef {
+            component_path: path.into(),
+            component_ref: path.trim_start_matches("P.").into(),
+            pad_number: "1".into(),
+            port_name: "1".into(),
+            etype: "passive".into(),
+        });
+    }
+    board.nets.push(NetDef {
+        name: "V3_D".into(),
+        width_mm: None,
+        clearance_mm: None,
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Power,
+        pads,
+    });
+    // Seal P.J4 inside a box of four track/via keepouts.
+    for (i, r) in [
+        Rect2D::new(32.0, 9.0, 38.0, 9.6),
+        Rect2D::new(32.0, 14.4, 38.0, 15.0),
+        Rect2D::new(32.0, 9.0, 32.6, 15.0),
+        Rect2D::new(37.4, 9.0, 38.0, 15.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        board.keepouts.push(KeepoutZone {
+            name: format!("cage{i}"),
+            layers: vec!["*.Cu".into()],
+            polygon: r.to_polygon(),
+            forbid_footprints: false,
+            forbid_tracks: true,
+            forbid_vias: true,
+            forbid_copperpour: false,
+        });
+    }
+
+    let rep = auto_route(
+        &mut board,
+        &AutoRouteConfig {
+            net_patterns: vec!["V3_D".into()],
+            ..AutoRouteConfig::default()
+        },
+    )
+    .expect("auto_route");
+    assert_eq!(rep.status, RouteStatus::Partial, "{rep:#?}");
+    assert_eq!(rep.partial.len(), 1);
+    let info = &rep.partial[0];
+    assert_eq!(info.routed_clusters, 3);
+    assert_eq!(info.total_clusters, 4);
+    assert_eq!(info.unreachable_pads.len(), 1);
+    assert_eq!(info.unreachable_pads[0].pad, "P.J4.1");
+    assert!(info.unreachable_pads[0]
+        .blocked_by
+        .iter()
+        .any(|b| b.starts_with("keepout cage")));
+
+    // The three reachable pads are now connected with copper.
+    let conn = board.net_connectivity("V3_D");
+    assert_eq!(conn.pad_clusters.len(), 2, "J1..J3 merged, J4 isolated");
+    let diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == codes::ROUTE_INFEASIBLE)
+        .expect("route-infeasible diagnostic");
+    assert!(diag.message.contains("P.J4.1"), "{}", diag.message);
+    assert!(!diag.message.contains("P.J1.1"), "{}", diag.message);
+    assert!(diag.location.is_some());
+}

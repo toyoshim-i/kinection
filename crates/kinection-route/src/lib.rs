@@ -7,6 +7,7 @@ pub mod manual;
 pub mod tune;
 
 pub use autoroute::{
+    PartialNetInfo, UnreachablePad,
     AutoRouteConfig, AutoRouteReport, BottleneckInfo, NetRouteSummary, RouteStatus, auto_route,
 };
 pub use fanout::{FanoutConfig, FanoutReport, generate_fanout};

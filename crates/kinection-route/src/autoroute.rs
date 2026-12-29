@@ -88,6 +88,27 @@ pub struct AutoRouteReport {
     pub net_summaries: Vec<NetRouteSummary>,
     pub iterations_used: usize,
     pub diagnostics: Vec<Diagnostic>,
+    /// Multi-pad nets where every reachable terminal cluster was connected but some pads
+    /// could not be reached; those pads are listed explicitly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialNetInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnreachablePad {
+    /// `<component path>.<pad number>`
+    pub pad: String,
+    pub location: Point2D,
+    /// Copper / keepout items immediately around the pad that block its escape.
+    pub blocked_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartialNetInfo {
+    pub net: String,
+    pub routed_clusters: usize,
+    pub total_clusters: usize,
+    pub unreachable_pads: Vec<UnreachablePad>,
 }
 
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
@@ -349,6 +370,7 @@ pub fn auto_route(
             net_summaries: Vec::new(),
             iterations_used: 0,
             diagnostics: Vec::new(),
+            partial: Vec::new(),
         });
     }
 
@@ -472,14 +494,23 @@ fn filter_report_to_selected(
         net_summaries.push(NetRouteSummary {
             net: name.clone(),
             routed: is_routed,
-            status: st.to_string(),
+            status: if !is_routed && full.partial.iter().any(|p| &p.net == name) {
+                "partial".to_string()
+            } else {
+                st.to_string()
+            },
             length_mm: conn.total_routed_length_mm,
             via_count: conn.via_count,
         });
     }
+    let partial: Vec<PartialNetInfo> = full
+        .partial
+        .into_iter()
+        .filter(|p| sel.contains(p.net.as_str()))
+        .collect();
     let status = if unrouted.is_empty() {
         RouteStatus::Complete
-    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() {
+    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() && partial.is_empty() {
         RouteStatus::Infeasible
     } else {
         RouteStatus::Partial
@@ -494,6 +525,7 @@ fn filter_report_to_selected(
         net_summaries,
         iterations_used: full.iterations_used,
         diagnostics: full.diagnostics,
+        partial,
     }
 }
 
@@ -516,6 +548,8 @@ fn execute_negotiation_pass(
     let mut already_routed = Vec::new();
     let mut jobs: Vec<RouteJob> = Vec::new();
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
+    // net -> (routed cluster count, total clusters, unreachable pads)
+    let mut partial_jobs: HashMap<String, (usize, usize, Vec<WorldPad>)> = HashMap::new();
     let mut bucket_cache: HashMap<BucketKey, ObstacleBucket> = HashMap::new();
 
     // Baseline signal half-width & clearance so wide power nets do NOT inflate signal-to-signal pitch!
@@ -571,6 +605,8 @@ fn execute_negotiation_pass(
 
         type BuiltJobPrecomp = (f64, Vec<TerminalCluster>, Vec<f32>, Vec<bool>, f32, f32);
         let mut built_job: Option<BuiltJobPrecomp> = None;
+        // Best partial candidate: (reachable group, precomp) when no width connects every cluster.
+        let mut best_partial: Option<(Vec<usize>, BuiltJobPrecomp)> = None;
 
         for &cand_w in &candidate_widths {
             let key = BucketKey {
@@ -612,10 +648,6 @@ fn execute_negotiation_pass(
                 &conn.pad_clusters,
             );
 
-            if clusters.iter().any(|c| c.seeds.is_empty()) {
-                continue;
-            }
-
             let (base_cost, via_allowed, base_via_cost, h_min) = precompute_job_costs(
                 &grid,
                 bucket,
@@ -625,7 +657,9 @@ fn execute_negotiation_pass(
                 cfg.default_via_cost,
             );
 
-            if are_clusters_reachable(&grid, &base_cost, &via_allowed, &clusters) {
+            let groups = cluster_reachability_groups(&grid, &base_cost, &via_allowed, &clusters);
+            let largest = groups.iter().max_by_key(|g| g.len()).cloned().unwrap_or_default();
+            if largest.len() == clusters.len() {
                 built_job = Some((
                     cand_w,
                     clusters,
@@ -636,11 +670,44 @@ fn execute_negotiation_pass(
                 ));
                 break;
             }
+            if largest.len() >= 2
+                && best_partial
+                    .as_ref()
+                    .is_none_or(|(g, _)| largest.len() > g.len())
+            {
+                best_partial = Some((
+                    largest,
+                    (cand_w, clusters, base_cost, via_allowed, base_via_cost, h_min),
+                ));
+            }
+        }
+
+        // Partial routing: when some terminal pads are sealed off, still connect every cluster
+        // that is mutually reachable and report the isolated pads explicitly.
+        if built_job.is_none() {
+            if let Some((group, (w, clusters, bc, va, bvc, hm))) = best_partial.take() {
+                let in_group: BTreeSet<usize> = group.iter().copied().collect();
+                let mut unreachable = Vec::new();
+                for (ci, pads) in conn.pad_clusters.iter().enumerate() {
+                    if !in_group.contains(&ci) {
+                        unreachable.extend(pads.iter().cloned());
+                    }
+                }
+                let total = clusters.len();
+                let kept: Vec<TerminalCluster> = clusters
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(ci, _)| in_group.contains(ci))
+                    .map(|(_, c)| c)
+                    .collect();
+                partial_jobs.insert(net_name.clone(), (kept.len(), total, unreachable));
+                built_job = Some((w, kept, bc, va, bvc, hm));
+            }
         }
 
         let Some((width_mm, clusters, base_cost, via_allowed, base_via_cost, h_min)) = built_job
         else {
-            let blockers = identify_nearby_blockers(board, &all_pads, net_name);
+            let blockers = describe_unreachable_net(board, &all_pads, net_name);
             pre_infeasible.push((net_name.clone(), blockers));
             continue;
         };
@@ -908,13 +975,58 @@ fn execute_negotiation_pass(
     widen_committed_power_trunks(board, &outline, &all_pads, &net_clr_map, &jobs, &committed_indices);
 
     let mut routed = already_routed;
-    for &ji in &committed_indices {
-        routed.push(jobs[ji].net.clone());
-    }
-
     let mut infeasible = Vec::new();
     let mut timeout = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut partial: Vec<PartialNetInfo> = Vec::new();
+    for &ji in &committed_indices {
+        let net = &jobs[ji].net;
+        let Some((routed_clusters, total_clusters, pads)) = partial_jobs.get(net) else {
+            routed.push(net.clone());
+            continue;
+        };
+        let unreachable_pads: Vec<UnreachablePad> = pads
+            .iter()
+            .map(|p| UnreachablePad {
+                pad: format!("{}.{}", p.component_path, p.pad_number),
+                location: p.center.round4(),
+                blocked_by: identify_pad_blockers(board, &all_pads, p, net),
+            })
+            .collect();
+        let listing: Vec<String> = unreachable_pads
+            .iter()
+            .map(|u| {
+                if u.blocked_by.is_empty() {
+                    u.pad.clone()
+                } else {
+                    format!("{} (blocked by {})", u.pad, u.blocked_by.join(", "))
+                }
+            })
+            .collect();
+        let pts: Vec<Point2D> = unreachable_pads.iter().map(|u| u.location).collect();
+        let mut d = Diagnostic::error(
+            codes::ROUTE_INFEASIBLE,
+            format!(
+                "Net '{net}' partially routed: connected {routed_clusters}/{total_clusters} terminal clusters; unreachable pads: {}",
+                listing.join("; ")
+            ),
+        )
+        .with_nets([net.clone()])
+        .with_instances(pads.iter().map(|p| p.component_path.clone()));
+        if pts.len() == 1 {
+            d = d.with_location(pts[0]);
+        } else if let Some(r) = Rect2D::from_points(&pts) {
+            d = d.with_region(r.expand(0.5));
+        }
+        diagnostics.push(d);
+        infeasible.push(net.clone());
+        partial.push(PartialNetInfo {
+            net: net.clone(),
+            routed_clusters: *routed_clusters,
+            total_clusters: *total_clusters,
+            unreachable_pads,
+        });
+    }
     let mut solo_paths_for_timeout: Vec<(usize, RoutedSolution)> = Vec::new();
     let mut first_infeasible_blockers: Vec<String> = Vec::new();
     let mut first_infeasible_region: Option<Rect2D> = None;
@@ -933,11 +1045,11 @@ fn execute_negotiation_pass(
             Diagnostic::error(
                 codes::ROUTE_INFEASIBLE,
                 format!(
-                    "Net '{net}' has blocked or unplaced terminal pads (blocking items: {})",
+                    "Net '{net}' cannot connect any terminal clusters ({})",
                     if blockers.is_empty() {
-                        "fixed obstacles".to_string()
+                        "blocked by fixed obstacles".to_string()
                     } else {
-                        blockers.join(", ")
+                        blockers.join("; ")
                     }
                 ),
             )
@@ -1056,6 +1168,8 @@ fn execute_negotiation_pass(
         let conn = board.net_connectivity(name);
         let st = if is_routed {
             "routed"
+        } else if partial.iter().any(|p| &p.net == name) {
+            "partial"
         } else if infeasible.contains(name) {
             "infeasible"
         } else {
@@ -1072,7 +1186,7 @@ fn execute_negotiation_pass(
 
     let status = if unrouted.is_empty() {
         RouteStatus::Complete
-    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() {
+    } else if !infeasible.is_empty() && routed.is_empty() && timeout.is_empty() && partial.is_empty() {
         RouteStatus::Infeasible
     } else {
         RouteStatus::Partial
@@ -1088,6 +1202,7 @@ fn execute_negotiation_pass(
         net_summaries,
         iterations_used,
         diagnostics,
+        partial,
     })
 }
 
@@ -2719,71 +2834,193 @@ fn build_timeout_bottleneck(
     }
 }
 
-fn are_clusters_reachable(
+/// Partitions terminal clusters into groups that are mutually reachable through allowed grid
+/// cells (and vias). Clusters without any seed form singleton groups.
+fn cluster_reachability_groups(
     grid: &GridSpec,
     base_cost: &[f32],
     via_allowed: &[bool],
     clusters: &[TerminalCluster],
-) -> bool {
-    if clusters.len() < 2 {
-        return true;
-    }
+) -> Vec<Vec<usize>> {
     let l_count = grid.layers.len();
     let gw = grid.gw;
     let gh = grid.gh;
     let plane = gw * gh;
+    let mut assigned = vec![false; clusters.len()];
+    let mut groups = Vec::new();
     let mut visited = vec![false; l_count * plane];
     let mut queue = std::collections::VecDeque::with_capacity(2048);
 
-    for s in &clusters[0].seeds {
-        let idx = s.layer * plane + s.iy * gw + s.ix;
-        if base_cost[idx] >= 0.0 && !visited[idx] {
-            visited[idx] = true;
-            queue.push_back((s.layer, s.ix, s.iy));
+    for start in 0..clusters.len() {
+        if assigned[start] {
+            continue;
         }
-    }
-
-    while let Some((l, ix, iy)) = queue.pop_front() {
-        for nd in 0..8usize {
-            let nx_i = ix as i32 + DX[nd];
-            let ny_i = iy as i32 + DY[nd];
-            if nx_i < 0 || nx_i >= gw as i32 || ny_i < 0 || ny_i >= gh as i32 {
-                continue;
-            }
-            let nx = nx_i as usize;
-            let ny = ny_i as usize;
-            let n_idx = l * plane + ny * gw + nx;
-            if visited[n_idx] || base_cost[n_idx] < 0.0 {
-                continue;
-            }
-            if (nd & 1) == 1
-                && (base_cost[l * plane + iy * gw + nx] < 0.0
-                    || base_cost[l * plane + ny * gw + ix] < 0.0)
-            {
-                continue;
-            }
-            visited[n_idx] = true;
-            queue.push_back((l, nx, ny));
+        assigned[start] = true;
+        if clusters[start].seeds.is_empty() {
+            groups.push(vec![start]);
+            continue;
         }
-        let p_idx = iy * gw + ix;
-        if via_allowed[p_idx] {
-            for nl in 0..l_count {
-                if nl != l {
-                    let n_idx = nl * plane + p_idx;
-                    if !visited[n_idx] && base_cost[n_idx] >= 0.0 {
-                        visited[n_idx] = true;
-                        queue.push_back((nl, ix, iy));
+        visited.fill(false);
+        queue.clear();
+        for s in &clusters[start].seeds {
+            let idx = s.layer * plane + s.iy * gw + s.ix;
+            if base_cost[idx] >= 0.0 && !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((s.layer, s.ix, s.iy));
+            }
+        }
+        while let Some((l, ix, iy)) = queue.pop_front() {
+            for nd in 0..8usize {
+                let nx_i = ix as i32 + DX[nd];
+                let ny_i = iy as i32 + DY[nd];
+                if nx_i < 0 || nx_i >= gw as i32 || ny_i < 0 || ny_i >= gh as i32 {
+                    continue;
+                }
+                let nx = nx_i as usize;
+                let ny = ny_i as usize;
+                let n_idx = l * plane + ny * gw + nx;
+                if visited[n_idx] || base_cost[n_idx] < 0.0 {
+                    continue;
+                }
+                if (nd & 1) == 1
+                    && (base_cost[l * plane + iy * gw + nx] < 0.0
+                        || base_cost[l * plane + ny * gw + ix] < 0.0)
+                {
+                    continue;
+                }
+                visited[n_idx] = true;
+                queue.push_back((l, nx, ny));
+            }
+            let p_idx = iy * gw + ix;
+            if via_allowed[p_idx] {
+                for nl in 0..l_count {
+                    if nl != l {
+                        let n_idx = nl * plane + p_idx;
+                        if !visited[n_idx] && base_cost[n_idx] >= 0.0 {
+                            visited[n_idx] = true;
+                            queue.push_back((nl, ix, iy));
+                        }
                     }
                 }
             }
         }
+        let mut group = vec![start];
+        for (ci, cl) in clusters.iter().enumerate() {
+            if assigned[ci] {
+                continue;
+            }
+            if cl
+                .seeds
+                .iter()
+                .any(|s| visited[s.layer * plane + s.iy * gw + s.ix])
+            {
+                assigned[ci] = true;
+                group.push(ci);
+            }
+        }
+        groups.push(group);
     }
+    groups
+}
 
-    clusters[1..].iter().all(|cl| {
-        cl.seeds
-            .iter()
-            .any(|s| visited[s.layer * plane + s.iy * gw + s.ix])
-    })
+/// Copper and keepout items closest around `pad` (searching 1 / 2.5 / 5 mm rings) that
+/// belong to other nets, i.e. the concrete obstacles sealing the pad off.
+fn identify_pad_blockers(
+    board: &BoardState,
+    all_pads: &[WorldPad],
+    pad: &WorldPad,
+    net_name: &str,
+) -> Vec<String> {
+    // Grow the search ring until the closest enclosing obstacles are found.
+    for reach_mm in [1.0, 2.5, 5.0] {
+        let found = pad_blockers_within(board, all_pads, pad, net_name, reach_mm);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+fn pad_blockers_within(
+    board: &BoardState,
+    all_pads: &[WorldPad],
+    pad: &WorldPad,
+    net_name: &str,
+    reach_mm: f64,
+) -> Vec<String> {
+    let reach = pad.bbox().expand(reach_mm);
+    let mut out: Vec<(f64, String)> = Vec::new();
+    for other in all_pads {
+        if other.net.as_deref() == Some(net_name)
+            || (other.component_path == pad.component_path && other.pad_number == pad.pad_number)
+            || !other.copper_layers.iter().any(|l| pad.copper_layers.contains(l))
+        {
+            continue;
+        }
+        if reach.intersects(other.bbox()) {
+            out.push((
+                other.center.dist(pad.center),
+                format!(
+                    "pad {}.{}[{}]",
+                    other.component_path,
+                    other.pad_number,
+                    other.net.as_deref().unwrap_or("no-net")
+                ),
+            ));
+        }
+    }
+    for seg in &board.tracks {
+        if seg.net != net_name
+            && pad.copper_layers.contains(&seg.layer)
+            && reach.intersects_segment(seg.start, seg.end)
+        {
+            let d = point_to_segment_distance(pad.center, seg.start, seg.end);
+            out.push((d, format!("track {} on {}", seg.net, seg.layer)));
+        }
+    }
+    for via in &board.vias {
+        if via.net != net_name && reach.expand(via.diameter_mm * 0.5).contains(via.at) {
+            out.push((via.at.dist(pad.center), format!("via {}", via.net)));
+        }
+    }
+    for kz in &board.keepouts {
+        if (kz.forbid_tracks || kz.forbid_vias)
+            && Rect2D::from_points(&kz.polygon).is_some_and(|kb| kb.intersects(reach))
+        {
+            out.push((0.0, format!("keepout {}", kz.name)));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut seen = BTreeSet::new();
+    out.into_iter()
+        .filter(|(_, s)| seen.insert(s.clone()))
+        .map(|(_, s)| s)
+        .take(4)
+        .collect()
+}
+
+/// Describes why no terminal clusters of `net_name` can be connected, naming each pad with
+/// its immediate blockers (falling back to the coarse nearby-item scan).
+fn describe_unreachable_net(board: &BoardState, all_pads: &[WorldPad], net_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pad in all_pads.iter().filter(|p| p.net.as_deref() == Some(net_name)) {
+        let bl = identify_pad_blockers(board, all_pads, pad, net_name);
+        if !bl.is_empty() {
+            out.push(format!(
+                "{}.{} blocked by {}",
+                pad.component_path,
+                pad.pad_number,
+                bl.join(", ")
+            ));
+        }
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out = identify_nearby_blockers(board, all_pads, net_name);
+    }
+    out
 }
 
 fn nearest_components_to_rect(board: &BoardState, rect: Rect2D, count: usize) -> Vec<String> {

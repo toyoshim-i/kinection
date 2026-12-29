@@ -1330,12 +1330,13 @@ pub fn cmd_route_auto(
             let img = maybe_render_preview(&board, want_render, highlights, None);
 
             let mut msg = format!(
-                "Route status: {:?} ({} routed, {} unrouted [{} timeout, {} infeasible], {} iter) -> {}",
+                "Route status: {:?} ({} routed, {} unrouted [{} timeout, {} infeasible, {} partial], {} iter) -> {}",
                 rep.status,
                 rep.routed.len(),
                 rep.unrouted.len(),
                 rep.timeout.len(),
                 rep.infeasible.len(),
+                rep.partial.len(),
                 rep.iterations_used,
                 dst.display()
             );
