@@ -280,6 +280,7 @@ fn expand_kicad_uri(raw_uri: &str, table_path: &Path, cfg: &FootprintSearchConfi
         .project_dir
         .as_deref()
         .or_else(|| table_path.parent())
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
     let mut expanded = String::with_capacity(stripped.len());
@@ -952,5 +953,19 @@ mod tests {
         assert_eq!(fp.pads[1].drill_mm, Some(0.9));
         assert_eq!(fp.courtyards.len(), 1);
         assert_eq!(fp.courtyards[0].len(), 4);
+    }
+
+    #[test]
+    fn test_kiprjmod_expands_relative_to_cwd_for_bare_table_filename() {
+        // Issue #7: `Path::new("fp-lib-table").parent()` is `Some("")`, which must not anchor
+        // `${KIPRJMOD}` at the filesystem root.
+        let cfg = FootprintSearchConfig::default();
+        let p = expand_kicad_uri(
+            "${KIPRJMOD}/../lib.pretty",
+            Path::new("fp-lib-table"),
+            &cfg,
+        );
+        assert_eq!(p, PathBuf::from("./../lib.pretty"));
+        assert!(!p.starts_with("/"));
     }
 }
