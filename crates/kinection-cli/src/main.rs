@@ -14,7 +14,7 @@ const DEFAULT_BOARD_FILE: &str = "board.kinection.json";
     name = "kinection",
     version,
     about = "Headless, Agent-Native PCB Placement and Routing Engine",
-    after_help = "Learn more:\n  Run 'kinection guide' to browse physical layout workflows, coordinates, and routing guides.\n  Run 'kinection explain <CODE>' for diagnostic remediation.\n  Run 'kinection mcp' to launch as an MCP server for AI coding agents."
+    after_help = "Learn more:\n  Run 'kinection guide' to browse physical layout workflows, coordinates, and routing guides.\n  Run 'kinection explain <CODE>' for diagnostic remediation.\n  Run 'kinection mcp' to launch as an MCP server for AI coding agents.\n  Run 'kinection ui' to launch the live browser PCB viewer and CLI workflow UI."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -621,6 +621,21 @@ pub enum Commands {
     },
     /// Start Model Context Protocol (MCP) server over stdio
     Mcp,
+    /// Start local web frontend for live PCB observation, inspection, and CLI workflow control
+    Ui {
+        /// Path to board.kinection.json state file to watch and operate on
+        #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
+        board: PathBuf,
+        /// Bind address for the local HTTP/SSE server
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port for the local HTTP/SSE server (use 0 for an ephemeral OS-assigned port)
+        #[arg(short, long, default_value_t = 3210)]
+        port: u16,
+        /// Automatically open the web UI in the default browser on startup
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 fn execute_command(
@@ -1121,6 +1136,7 @@ fn execute_command(
             (res, false)
         }
         Commands::Mcp => unreachable!("Mcp subcommand is handled directly in main"),
+        Commands::Ui { .. } => unreachable!("Ui subcommand is handled directly in main"),
     }
 }
 
@@ -1129,7 +1145,7 @@ pub fn build_mcp_engine() -> Result<agent_man::DocEngine, String> {
     let cmd = Cli::command();
 
     engine
-        .register_clap_tools(cmd, &["guide", "explain", "mcp"], |_name, matches| {
+        .register_clap_tools(cmd, &["guide", "explain", "mcp", "ui"], |_name, matches| {
             let res = match Cli::from_arg_matches(&matches) {
                 Ok(cli) => execute_command(cli.command, Some(agent_man::RenderMode::Mcp)).0,
                 Err(e) => CommandResult::err(e.to_string()),
@@ -1175,16 +1191,45 @@ fn run_mcp() -> ExitCode {
     }
 }
 
+fn run_ui(board: PathBuf, host: String, port: u16, open: bool) -> ExitCode {
+    let explain_cb: kinection_ui::ExplainCallback = std::sync::Arc::new(|code: &str| {
+        let doc_engine = doc::build_doc_engine();
+        doc_engine
+            .explain(code, agent_man::RenderMode::Agent)
+            .map_err(|e| e.to_string())
+    });
+
+    let mut cfg = kinection_ui::UiServerConfig::new(board);
+    cfg.host = host;
+    cfg.port = port;
+    cfg.open_browser = open;
+    cfg.explain_fn = Some(explain_cb);
+
+    if let Err(e) = kinection_ui::run_ui_blocking(cfg) {
+        eprintln!("Error running Kinection Web UI: {e}");
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    if matches!(cli.command, Commands::Mcp) {
-        return run_mcp();
+    match cli.command {
+        Commands::Mcp => run_mcp(),
+        Commands::Ui {
+            board,
+            host,
+            port,
+            open,
+        } => run_ui(board, host, port, open),
+        other => {
+            let (result, json_flag) = execute_command(other, None);
+            result.print_cli(json_flag);
+            result.exit_code()
+        }
     }
-
-    let (result, json_flag) = execute_command(cli.command, None);
-    result.print_cli(json_flag);
-    result.exit_code()
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ Run `kinection guide` to browse available documentation and topics.
 - **mcp**: Running kinection as an MCP server with structured JSON diagnostics and inline PNG board previews. (`kinection guide mcp`)
 - **placement**: Auto-placement, manual refinement, decoupling checks, channel capacity scoring, and snapshot comparison. (`kinection guide placement`)
 - **routing**: Incremental bus routing, regional layer corridors, fanout, manual/serpentine traces, and bottleneck diagnostics. (`kinection guide routing`)
+- **ui**: Using `kinection ui` to interactively observe live board edits and trigger CLI auto-placement and routing workflows in a browser. (`kinection guide ui`)
 - **workflow**: Step-by-step workflow from Kinema IR synchronization through placement, routing, pours, and DRC sign-off. (`kinection guide workflow`)
 
 ### Diagnostics & Rules

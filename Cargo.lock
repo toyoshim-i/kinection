@@ -297,6 +297,7 @@ dependencies = [
  "kinection-model",
  "kinection-place",
  "kinection-route",
+ "kinection-ui",
  "serde",
  "serde_json",
  "tempfile",
@@ -356,6 +357,19 @@ name = "kinection-route"
 version = "0.1.0"
 dependencies = [
  "kinection-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "kinection-ui"
+version = "0.1.0"
+dependencies = [
+ "kinection-finish",
+ "kinection-model",
+ "kinection-place",
  "serde",
  "serde_json",
  "tempfile",

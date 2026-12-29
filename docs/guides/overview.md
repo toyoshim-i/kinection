@@ -25,3 +25,4 @@ See also:
 - [End-to-End Physical Layout Workflow](workflow.md)
 - [Board Coordinates, Blocks & Constraints](coordinates.md)
 - [MCP Server Setup & Multimodal Loop](mcp.md)
+- [Human Web UI & Live Co-Pilot Observation](ui.md)

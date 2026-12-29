@@ -9,6 +9,7 @@
 - [MCP Server Setup & Multimodal Loop](guides/mcp.md): Running kinection as an MCP server with structured JSON diagnostics and inline PNG board previews.
 - [Placement Exploration & Capacity Estimation](guides/placement.md): Auto-placement, manual refinement, decoupling checks, channel capacity scoring, and snapshot comparison.
 - [Steerable Incremental Routing & Autorouter](guides/routing.md): Incremental bus routing, regional layer corridors, fanout, manual/serpentine traces, and bottleneck diagnostics.
+- [Human Web UI & Live Co-Pilot Observation](guides/ui.md): Using `kinection ui` to interactively observe live board edits and trigger CLI auto-placement and routing workflows in a browser.
 - [End-to-End Physical Layout Workflow](guides/workflow.md): Step-by-step workflow from Kinema IR synchronization through placement, routing, pours, and DRC sign-off.
 
 ## Diagnostics & Rules

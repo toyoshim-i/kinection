@@ -5,6 +5,7 @@ members = [
     "crates/kinection-place",
     "crates/kinection-route",
     "crates/kinection-finish",
+    "crates/kinection-ui",
     "crates/kinection-cli",
 ]
 resolver = "2"
@@ -23,6 +24,7 @@ kinection-kicad = { path = "crates/kinection-kicad" }
 kinection-place = { path = "crates/kinection-place" }
 kinection-route = { path = "crates/kinection-route" }
 kinection-finish = { path = "crates/kinection-finish" }
+kinection-ui = { path = "crates/kinection-ui" }
 
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }

@@ -9,6 +9,7 @@
 - [MCP Server Setup & Multimodal Loop](guides/mcp.md)
 - [Placement Exploration & Capacity Estimation](guides/placement.md)
 - [Steerable Incremental Routing & Autorouter](guides/routing.md)
+- [Human Web UI & Live Co-Pilot Observation](guides/ui.md)
 - [End-to-End Physical Layout Workflow](guides/workflow.md)
 
 # Diagnostics & Rules

@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Kinection UI — Live PCB Placement &amp; Routing Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <p id="a11y-status" role="status" class="sr-only"></p>
+
+  <header class="topbar">
+    <div class="brand-cluster">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20">
+          <path d="M4 18 L10 12 L14 12 L20 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/>
+          <circle cx="4" cy="18" r="2.5" fill="#f43f5e"/>
+          <circle cx="20" cy="6" r="2.5" fill="#10b981"/>
+          <circle cx="12" cy="12" r="1.8" fill="#facc15"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          <strong>Kinection</strong>
+          <span id="project-name" class="project-pill">loading…</span>
+        </div>
+        <div class="board-path-line">
+          <code id="board-path-label">board.kinection.json</code>
+          <span id="revision-badge" class="rev-tag">r0</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpi-strip" aria-label="Board summary metrics">
+      <div class="kpi-item">
+        <span class="kpi-label">Placed</span>
+        <strong id="kpi-placed">0 / 0</strong>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-label">Routed Nets</span>
+        <strong id="kpi-routed">0 / 0</strong>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-label">Copper</span>
+        <strong id="kpi-copper">0.0 mm · 0 vias</strong>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-label">Bottlenecks</span>
+        <strong id="kpi-bottlenecks">0 cuts</strong>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-label">Diagnostics</span>
+        <strong id="kpi-diags">0</strong>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <div id="live-status-pill" class="status-pill" data-state="connecting">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="live-status-text">Connecting…</span>
+      </div>
+      <a href="/api/render.svg" target="_blank" rel="noopener" class="btn btn-subtle" title="Open clean vector SVG snapshot in a new tab">SVG</a>
+      <button type="button" id="theme-toggle-btn" class="btn btn-subtle" aria-label="Cycle color theme" title="Cycle color theme (Auto / Dark / Light)">Theme: Auto</button>
+    </div>
+  </header>
+
+  <div class="workbench">
+    <!-- Left Sidebar: CLI Workflow Controls -->
+    <aside class="panel workflow-panel" aria-label="CLI placement and routing workflows">
+      <div class="panel-header">
+        <h2>CLI Workflows</h2>
+        <button type="button" id="stop-job-btn" class="btn btn-danger btn-xs" hidden>Stop CLI</button>
+      </div>
+
+      <div class="panel-scroll">
+        <section class="pipeline-card">
+          <div class="pipeline-card-head">
+            <strong>Auto Layout Pipeline</strong>
+            <span class="muted-note">place-auto → fanout → route-auto → pour → cleanup → silk</span>
+          </div>
+          <button type="button" id="run-full-pipeline-btn" class="btn btn-primary btn-block">
+            Run Full Auto Pipeline
+          </button>
+        </section>
+
+        <details id="sec-setup" class="wf-section">
+          <summary>0. Setup &amp; Kinema Sync</summary>
+          <div class="wf-body">
+            <div class="field-grid-2">
+              <label>
+                <span>Project Name</span>
+                <input type="text" id="init-name" value="kinection_board">
+              </label>
+              <label>
+                <span>Layers</span>
+                <select id="init-layers">
+                  <option value="2">2 Layers</option>
+                  <option value="4">4 Layers</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-grid-2">
+              <label>
+                <span>Rule Preset</span>
+                <select id="init-preset">
+                  <option value="jlcpcb-2layer">jlcpcb-2layer</option>
+                  <option value="jlcpcb-4layer">jlcpcb-4layer</option>
+                  <option value="oshpark-2layer">oshpark-2layer</option>
+                  <option value="oshpark-4layer">oshpark-4layer</option>
+                </select>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="init-overwrite">
+                <span>Overwrite</span>
+              </label>
+            </div>
+            <button type="button" id="btn-run-init" class="btn btn-secondary btn-block">Init Board</button>
+
+            <hr class="wf-divider">
+
+            <div class="field-grid-2">
+              <label>
+                <span>Outline Rect (mm)</span>
+                <input type="text" id="outline-rect" value="80,60" placeholder="w,h or u0,v0,u1,v1">
+              </label>
+              <label>
+                <span>Corner Radius</span>
+                <input type="number" id="outline-radius" value="1.5" min="0" step="0.5">
+              </label>
+            </div>
+            <button type="button" id="btn-run-outline" class="btn btn-secondary btn-block">Set Outline</button>
+
+            <hr class="wf-divider">
+
+            <label>
+              <span>Kinema IR JSON (--ir)</span>
+              <input type="text" id="sync-ir" placeholder="ir.json">
+            </label>
+            <label>
+              <span>kinema.toml (--kinema-toml)</span>
+              <input type="text" id="sync-toml" placeholder="kinema.toml (optional)">
+            </label>
+            <label>
+              <span>Footprint Search Path (-I)</span>
+              <input type="text" id="sync-search" placeholder="footprints/ (optional)">
+            </label>
+            <button type="button" id="btn-run-sync" class="btn btn-secondary btn-block">Sync Netlist / IR</button>
+          </div>
+        </details>
+
+        <details id="sec-place" class="wf-section" open>
+          <summary>1. Auto-Placement &amp; Capacity</summary>
+          <div class="wf-body">
+            <div class="field-grid-2">
+              <label>
+                <span>PRNG Seed</span>
+                <input type="number" id="place-seed" value="42" min="0" step="1">
+              </label>
+              <label>
+                <span>SA Iterations</span>
+                <input type="number" id="place-iters" value="2500" min="50" step="250">
+              </label>
+            </div>
+            <div class="field-grid-2">
+              <label>
+                <span>Channel Margin (mm)</span>
+                <input type="number" id="place-margin" value="0.8" min="0" step="0.1">
+              </label>
+              <label>
+                <span>Component Scope</span>
+                <input type="text" id="place-patterns" value="*" placeholder="* or MCU.*">
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="place-only-unplaced">
+              <span>Only place currently unplaced components</span>
+            </label>
+            <div class="btn-row-2">
+              <button type="button" id="btn-run-place-auto" class="btn btn-primary">Auto-Place</button>
+              <button type="button" id="btn-run-estimate" class="btn btn-secondary">Estimate</button>
+            </div>
+          </div>
+        </details>
+
+        <details id="sec-route" class="wf-section" open>
+          <summary>2. Fanout &amp; Steerable Routing</summary>
+          <div class="wf-body">
+            <div class="field-grid-2">
+              <label>
+                <span>Fanout Stub (mm)</span>
+                <input type="number" id="fanout-width" value="0.30" min="0.1" step="0.05">
+              </label>
+              <label>
+                <span>Via Pitch (mm)</span>
+                <input type="number" id="fanout-pitch" value="0.85" min="0.4" step="0.05">
+              </label>
+            </div>
+            <button type="button" id="btn-run-fanout" class="btn btn-secondary btn-block">Generate GND/Pour Fanout</button>
+
+            <hr class="wf-divider">
+
+            <label>
+              <span>Target Nets (--nets)</span>
+              <input type="text" id="route-nets" value="*" placeholder="*, CHR[*], MCU.QSPI_*">
+            </label>
+            <div class="field-grid-3">
+              <label>
+                <span>Grid (mm)</span>
+                <input type="number" id="route-grid" value="0.10" min="0.05" step="0.05">
+              </label>
+              <label>
+                <span>Max Iters</span>
+                <input type="number" id="route-iters" value="40" min="1" step="5">
+              </label>
+              <label>
+                <span>Via Cost</span>
+                <input type="number" id="route-via-cost" value="12.0" min="1" step="1">
+              </label>
+            </div>
+            <div class="field-grid-2">
+              <label class="checkbox-row">
+                <input type="checkbox" id="route-ripup" checked>
+                <span>Rip-up unlocked</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="route-lock">
+                <span>Lock routed</span>
+              </label>
+            </div>
+            <div class="btn-row-2">
+              <button type="button" id="btn-run-route-auto" class="btn btn-primary">Auto-Route</button>
+              <button type="button" id="btn-run-route-clear" class="btn btn-subtle" title="Clear unlocked copper matching Target Nets">Clear Copper</button>
+            </div>
+
+            <hr class="wf-divider">
+
+            <div class="field-grid-2">
+              <label>
+                <span>Tune Nets / Group</span>
+                <input type="text" id="tune-target" placeholder="MCU.QSPI_SD*">
+              </label>
+              <label>
+                <span>Max Amp (mm)</span>
+                <input type="number" id="tune-amp" value="3.0" min="0.5" step="0.5">
+              </label>
+            </div>
+            <button type="button" id="btn-run-tune" class="btn btn-secondary btn-block">Length / Skew Tune</button>
+          </div>
+        </details>
+
+        <details id="sec-finish" class="wf-section" open>
+          <summary>3. Copper Pour, Silk &amp; KiCad DRC</summary>
+          <div class="wf-body">
+            <div class="field-grid-2">
+              <label>
+                <span>Pour Net</span>
+                <input type="text" id="pour-net" value="GND">
+              </label>
+              <label>
+                <span>Pour Layers</span>
+                <input type="text" id="pour-layers" value="F.Cu,B.Cu">
+              </label>
+            </div>
+            <div class="field-grid-2">
+              <label>
+                <span>Edge Inset (mm)</span>
+                <input type="number" id="pour-inset" value="0.35" min="0" step="0.05">
+              </label>
+              <label>
+                <span>Stitch Pitch (mm)</span>
+                <input type="number" id="pour-stitch" placeholder="auto" min="0" step="0.5">
+              </label>
+            </div>
+            <button type="button" id="btn-run-pour" class="btn btn-secondary btn-block">Apply Copper Pour</button>
+
+            <div class="btn-row-2">
+              <button type="button" id="btn-run-cleanup" class="btn btn-secondary">Cleanup Stubs</button>
+              <button type="button" id="btn-run-silk" class="btn btn-secondary">Auto Silkscreen</button>
+            </div>
+
+            <hr class="wf-divider">
+
+            <label>
+              <span>KiCad PCB Output</span>
+              <input type="text" id="kicad-output" value="board.kicad_pcb">
+            </label>
+            <div class="btn-row-2">
+              <button type="button" id="btn-run-export" class="btn btn-secondary">Export KiCad</button>
+              <button type="button" id="btn-run-drc" class="btn btn-primary">Run KiCad DRC</button>
+            </div>
+          </div>
+        </details>
+
+        <details id="sec-snapshots" class="wf-section">
+          <summary>4. Snapshots</summary>
+          <div class="wf-body">
+            <label>
+              <span>Snapshot Name</span>
+              <input type="text" id="snapshot-name" value="checkpoint_1">
+            </label>
+            <div class="btn-row-2">
+              <button type="button" id="btn-snap-save" class="btn btn-secondary">Save</button>
+              <button type="button" id="btn-snap-restore" class="btn btn-subtle">Restore</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <!-- Center: Interactive PCB Canvas + Bottom CLI Command Console -->
+    <main class="center-stage">
+      <div
+        role="toolbar"
+        focusgroup="toolbar wrap"
+        aria-label="PCB viewport controls"
+        aria-controls="pcb-canvas"
+        class="canvas-toolbar"
+        id="canvas-toolbar"
+      >
+        <div role="group" aria-label="Zoom controls" class="tb-group">
+          <button type="button" id="tb-fit" title="Fit board to viewport (F)">Fit</button>
+          <button type="button" id="tb-zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+          <button type="button" id="tb-zoom-out" aria-label="Zoom out" title="Zoom out (-)">−</button>
+          <button type="button" id="tb-clear-sel" title="Clear active net/component highlight (Esc)">Clear Focus</button>
+        </div>
+
+        <span role="separator" aria-orientation="vertical" class="tb-sep"></span>
+
+        <div role="group" aria-label="Copper layers" class="tb-group" id="layer-toggles">
+          <button type="button" data-layer="F.Cu" aria-pressed="true" class="layer-chip layer-fcu" title="Toggle Front Copper (F.Cu)">F.Cu</button>
+          <button type="button" data-layer="In1.Cu" aria-pressed="true" class="layer-chip layer-in1" title="Toggle Inner Copper 1 (In1.Cu)">In1.Cu</button>
+          <button type="button" data-layer="In2.Cu" aria-pressed="true" class="layer-chip layer-in2" title="Toggle Inner Copper 2 (In2.Cu)">In2.Cu</button>
+          <button type="button" data-layer="B.Cu" aria-pressed="true" class="layer-chip layer-bcu" title="Toggle Back Copper (B.Cu)">B.Cu</button>
+        </div>
+
+        <span role="separator" aria-orientation="vertical" class="tb-sep"></span>
+
+        <div role="group" aria-label="Visual overlays" class="tb-group">
+          <button type="button" data-overlay="zones" aria-pressed="true" title="Toggle copper pour zones">Pours</button>
+          <button type="button" data-overlay="tracks" aria-pressed="true" title="Toggle routed copper tracks">Tracks</button>
+          <button type="button" data-overlay="pads" aria-pressed="true" title="Toggle component pads and drills">Pads</button>
+          <button type="button" data-overlay="vias" aria-pressed="true" title="Toggle through vias and stitch vias">Vias</button>
+          <button type="button" data-overlay="courtyards" aria-pressed="true" title="Toggle component courtyards">Courtyards</button>
+          <button type="button" data-overlay="ratsnest" aria-pressed="true" title="Toggle unrouted ratsnest lines">Ratsnest</button>
+          <button type="button" data-overlay="pourRatsnest" aria-pressed="false" title="Include GND/Pour nets in ratsnest">GND Rats</button>
+          <button type="button" data-overlay="bottlenecks" aria-pressed="true" title="Toggle channel capacity cuts and diagnostic regions">Diagnostics</button>
+          <button type="button" data-overlay="corridors" aria-pressed="true" title="Toggle keepout zones and routing corridors">Zones/Corridors</button>
+          <button type="button" data-overlay="labels" aria-pressed="true" title="Toggle RefDes and pad labels">Labels</button>
+          <button type="button" data-overlay="grid" aria-pressed="true" title="Toggle (u, v) millimeter grid and rulers">Grid</button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="pcb-canvas" tabindex="0" aria-label="Interactive 2D PCB layout canvas in (u, v) millimeters"></canvas>
+
+        <div id="empty-board-banner" class="canvas-overlay-card" hidden>
+          <h3 id="empty-board-title">Waiting for board.kinection.json</h3>
+          <p id="empty-board-desc">
+            Initialize a board from the left panel or run <code>kinection init</code> / MCP tools in your agent session. This view updates automatically the moment the file is created or modified.
+          </p>
+        </div>
+
+        <div class="canvas-hud">
+          <span id="hud-coords">u = 0.00 mm, v = 0.00 mm</span>
+          <span class="hud-sep">|</span>
+          <span id="hud-kicad">KiCad (100.00, 170.00)</span>
+          <span class="hud-sep">|</span>
+          <span id="hud-zoom">100%</span>
+          <span class="hud-sep">|</span>
+          <span id="hud-hover">Hover board items to inspect; click to lock focus</span>
+        </div>
+      </div>
+
+      <!-- Reproducible CLI Command Log Drawer -->
+      <section class="console-drawer" id="console-drawer" aria-label="Executed CLI commands and output">
+        <div class="console-header">
+          <div class="console-title-group">
+            <strong>CLI Command Log</strong>
+            <span id="console-count" class="badge">0 runs</span>
+          </div>
+          <div class="console-actions">
+            <button type="button" id="toggle-console-btn" class="btn btn-subtle btn-xs" aria-expanded="true">Collapse</button>
+          </div>
+        </div>
+        <div id="console-list" class="console-list">
+          <div class="console-empty">
+            No CLI jobs triggered from this UI session yet. Trigger any workflow on the left to execute and log reproducible <code>kinection …</code> commands, or edit <code>board.kinection.json</code> from an external agent/terminal to observe live updates.
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Sidebar: Inspector, Diagnostics, Nets, Components -->
+    <aside class="panel inspector-panel" aria-label="Board inspector and diagnostics">
+      <div class="inspector-tabs" role="tablist" aria-label="Inspector views">
+        <button type="button" role="tab" data-tab="diagnostics" aria-selected="true" class="insp-tab">
+          Alerts <span id="tab-count-diags" class="tab-badge">0</span>
+        </button>
+        <button type="button" role="tab" data-tab="nets" aria-selected="false" class="insp-tab">
+          Nets <span id="tab-count-nets" class="tab-badge">0</span>
+        </button>
+        <button type="button" role="tab" data-tab="components" aria-selected="false" class="insp-tab">
+          Parts <span id="tab-count-comps" class="tab-badge">0</span>
+        </button>
+        <button type="button" role="tab" data-tab="selection" aria-selected="false" class="insp-tab">
+          Focus
+        </button>
+      </div>
+
+      <div class="inspector-filter-bar">
+        <input type="search" id="inspector-search" placeholder="Filter nets, RefDes, paths, codes…" aria-label="Filter inspector list">
+      </div>
+
+      <div id="inspector-content" class="panel-scroll inspector-content"></div>
+    </aside>
+  </div>
+
+  <!-- Native Modal Dialog for Diagnostic Rule Explanation -->
+  <dialog id="explain-dialog" closedby="any" aria-labelledby="explain-title">
+    <div class="dialog-head">
+      <h1 id="explain-title">Diagnostic Explanation</h1>
+      <form method="dialog">
+        <button value="close" class="btn btn-subtle btn-xs" autofocus>Close</button>
+      </form>
+    </div>
+    <pre id="explain-body" class="dialog-pre">Loading…</pre>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
