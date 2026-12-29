@@ -46,7 +46,7 @@ impl RouteError {
     pub fn net_not_found(pattern: impl Into<String>) -> Self {
         let pat = pattern.into();
         let msg = format!("Net or selector '{pat}' matched zero nets in BoardState");
-        let diag = Diagnostic::error(codes::NET_NOT_FOUND, msg.clone()).with_nets([pat]);
+        let diag = Diagnostic::error(codes::NET_NOT_FOUND, msg).with_nets([pat]);
         Self::with_diagnostic(diag)
     }
 

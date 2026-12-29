@@ -1055,7 +1055,7 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
 
             let prefix: String = refdes
                 .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
+                .take_while(char::is_ascii_alphabetic)
                 .collect();
 
             let idx = components.len();

@@ -206,7 +206,7 @@ impl Rect2D {
     }
 
     pub fn overlap_area(self, other: Self) -> f64 {
-        self.overlap_rect(other).map_or(0.0, |r| r.area())
+        self.overlap_rect(other).map_or(0.0, Rect2D::area)
     }
 
     pub fn dist_to_point(self, pt: Point2D) -> f64 {

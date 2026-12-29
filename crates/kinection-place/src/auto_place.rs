@@ -978,7 +978,7 @@ fn build_solver_ctx(
             }
         }
         let center = Rect2D::from_points(&fixed_pts)
-            .map_or(Point2D::new(span * 0.5, span * 0.5), |r| r.center());
+            .map_or_else(|| Point2D::new(span * 0.5, span * 0.5), Rect2D::center);
         let bbox = Rect2D::new(
             center.u - span * 0.5,
             center.v - span * 0.5,

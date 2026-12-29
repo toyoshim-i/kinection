@@ -71,7 +71,13 @@ pub fn summarize_metrics(state: &BoardState) -> BoardMetrics {
         }
     }
 
-    let total_track_length_mm = round4(state.tracks.iter().map(|t| t.length_mm()).sum());
+    let total_track_length_mm = round4(
+        state
+            .tracks
+            .iter()
+            .map(super::board::TrackSegment::length_mm)
+            .sum(),
+    );
     BoardMetrics {
         total_components,
         placed_components,

@@ -511,28 +511,20 @@ fn filter_report_to_selected(
         .filter(|n| board.net_connectivity(n).is_fully_routed())
         .cloned()
         .collect();
-    let infeasible: Vec<String> = full
-        .infeasible
-        .into_iter()
-        .filter(|n| sel.contains(n.as_str()))
-        .collect();
-    let timeout: Vec<String> = full
-        .timeout
-        .into_iter()
-        .filter(|n| sel.contains(n.as_str()))
-        .collect();
     let unrouted: Vec<String> = selected
         .iter()
         .filter(|n| !routed.contains(n))
         .cloned()
         .collect();
-    let infeasible: Vec<String> = infeasible
+    let infeasible: Vec<String> = full
+        .infeasible
         .into_iter()
-        .filter(|n| unrouted.contains(n))
+        .filter(|n| sel.contains(n.as_str()) && unrouted.contains(n))
         .collect();
-    let timeout: Vec<String> = timeout
+    let timeout: Vec<String> = full
+        .timeout
         .into_iter()
-        .filter(|n| unrouted.contains(n))
+        .filter(|n| sel.contains(n.as_str()) && unrouted.contains(n))
         .collect();
     let mut net_summaries = Vec::with_capacity(selected.len());
     for name in selected {
@@ -1025,7 +1017,7 @@ fn execute_negotiation_pass(
             let len: f64 = committed
                 .iter()
                 .filter_map(|&ji| solutions[ji].as_ref())
-                .flat_map(|sol| sol.tracks.iter().map(|t| t.length_mm()))
+                .flat_map(|sol| sol.tracks.iter().map(TrackSegment::length_mm))
                 .sum();
             let better = best_snapshot.as_ref().is_none_or(|(cnt, blen, _)| {
                 committed.len() > *cnt || (committed.len() == *cnt && len + 1e-6 < *blen)
@@ -1047,7 +1039,7 @@ fn execute_negotiation_pass(
             break;
         }
 
-        if !any_conflict && solutions.iter().all(|s| s.is_some()) {
+        if !any_conflict && solutions.iter().all(Option::is_some) {
             let mut cont_conflict = false;
             'outer: for i in 0..jobs.len() {
                 for j in (i + 1)..jobs.len() {

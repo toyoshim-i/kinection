@@ -88,7 +88,7 @@ pub fn move_component(
                 if !force_unlock {
                     return Err(PlaceError::anchor_locked(
                         &comp.path,
-                        cur_pl.map(|p| p.position()),
+                        cur_pl.map(Placement::position),
                     ));
                 }
             }
@@ -177,7 +177,7 @@ pub fn nudge_component(
     if is_locked && !force_unlock {
         return Err(PlaceError::anchor_locked(
             &comp_path,
-            cur_pl.map(|p| p.position()),
+            cur_pl.map(Placement::position),
         ));
     }
 

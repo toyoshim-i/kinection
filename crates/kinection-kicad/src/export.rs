@@ -879,16 +879,14 @@ fn transform_raw_kicad_mod(
                         .child_str("layer")
                         .map(str::to_string)
                         .unwrap_or_else(|| pl.map_layer("F.SilkS"));
-                    let (mut cx, mut cy, mut ang) = extract_at_xya(&node);
-                    let mut hidden = orig_hidden;
-                    if let Some(silk) = comp.silk {
+                    let (cx, cy, ang, hidden) = if let Some(silk) = comp.silk {
                         let (sx, sy, sa) =
                             silk_override_in_pcb_local(pl, silk.du, silk.dv, silk.rot_deg);
-                        cx = sx;
-                        cy = sy;
-                        ang = sa;
-                        hidden = silk.hidden;
-                    }
+                        (sx, sy, sa, silk.hidden)
+                    } else {
+                        let (cx, cy, ang) = extract_at_xya(&node);
+                        (cx, cy, ang, orig_hidden)
+                    };
                     extra_props.push(make_property_node(
                         "Reference",
                         &comp.refdes,

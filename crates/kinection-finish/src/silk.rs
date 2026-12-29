@@ -427,6 +427,8 @@ fn fallback_courtyard_for_component(
         }
         return rect.expand(0.25).to_polygon();
     }
-    let pos = comp.placement.map_or(Point2D::default(), |p| p.position());
+    let pos = comp
+        .placement
+        .map_or_else(Point2D::default, kinection_model::Placement::position);
     Rect2D::new(pos.u - 0.5, pos.v - 0.5, pos.u + 0.5, pos.v + 0.5).to_polygon()
 }

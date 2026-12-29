@@ -1058,7 +1058,7 @@ fn build_layer_flood_grid(
     // Exclude other-net (or unconnected / NPTH) pads on this layer.
     for pad in all_pads {
         if pad.kind == PadKind::NpThruHole {
-            let r = pad.drill_mm.unwrap_or(pad.size_w.max(pad.size_h)) * 0.5 + edge_clr;
+            let r = pad.drill_mm.unwrap_or_else(|| pad.size_w.max(pad.size_h)) * 0.5 + edge_clr;
             stamp_circle_exclusion(&mut valid, grid_bbox, pitch, cols, rows, pad.center, r);
             continue;
         }

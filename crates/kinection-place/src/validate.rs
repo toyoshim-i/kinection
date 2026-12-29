@@ -535,10 +535,10 @@ pub fn validate_placement(board: &BoardState) -> PlacementValidation {
                 } else {
                     let hp = hub_cands
                         .first()
-                        .map_or(hub_pl.position(), |p| p.center);
+                        .map_or_else(|| hub_pl.position(), |p| p.center);
                     let cp = cap_cands
                         .first()
-                        .map_or(cap_pl.position(), |p| p.center);
+                        .map_or_else(|| cap_pl.position(), |p| p.center);
                     (hp, cp, hp.dist(cp))
                 };
 

@@ -187,7 +187,7 @@ pub fn cmd_place_move(
         let Some(cur) = board
             .find_component(target)
             .and_then(|c| c.placement)
-            .map(|p| p.position())
+            .map(Placement::position)
         else {
             return CommandResult::err(format!("Component '{target}' is not yet placed"));
         };

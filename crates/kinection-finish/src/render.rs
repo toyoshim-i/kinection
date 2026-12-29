@@ -125,7 +125,8 @@ fn layer_color(layer: &str) -> Rgba {
 }
 
 fn parse_hex_color(s: &str) -> Option<Rgba> {
-    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    let trimmed = s.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
