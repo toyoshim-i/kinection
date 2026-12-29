@@ -21,6 +21,7 @@ use self::grid::{
 };
 use crate::geom_util::{build_net_clearance_map, copper_sets_conflict, CachedOutline};
 use crate::RouteError;
+use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{
     codes, BoardState, Diagnostic, NetRole, Point2D, Provenance, Rect2D, TrackSegment, Via,
     WorldPad,
@@ -270,7 +271,14 @@ pub fn auto_route(
     };
 
     if cfg.ripup_unlocked && !result.unrouted.is_empty() {
-        let repair_neighbors = find_repair_neighbor_nets(board, &result.unrouted, &selected_set);
+        let mut exclude = selected_set.clone();
+        for n in &coupled_dp_nets {
+            if !result.unrouted.contains(n) {
+                exclude.insert(n.clone());
+            }
+        }
+        let repair_neighbors =
+            find_repair_neighbor_nets(board, &result.unrouted, &result.partial, None, &exclude, 16);
         if !repair_neighbors.is_empty() {
             let mut backup_board = board.clone();
             let mut combined = repair_neighbors;
@@ -357,11 +365,23 @@ fn seeded_sequential_then_negotiate(
         return Ok(filter_report_to_selected(board, merged, selected));
     }
 
-    // Joint rip-up-and-reroute: failed nets plus this run's nets whose copper surrounds them.
+    // Joint rip-up-and-reroute: failed nets plus this run's unlocked nets whose copper
+    // directly blocks their pads (prioritized over general bounding-box neighbors).
     let selected_set: BTreeSet<String> = selected.iter().cloned().collect();
+    let mut exclude: BTreeSet<String> = coupled_dp_nets.clone();
+    for n in &seq_unrouted {
+        exclude.insert(n.clone());
+    }
     let mut joint: Vec<String> = seq_unrouted.clone();
-    for n in find_repair_neighbor_nets(board, &seq_unrouted, &BTreeSet::new()) {
-        if selected_set.contains(&n) && !joint.contains(&n) && !coupled_dp_nets.contains(&n) {
+    for n in find_repair_neighbor_nets(
+        board,
+        &seq_unrouted,
+        &merged.partial,
+        Some(&selected_set),
+        &exclude,
+        16,
+    ) {
+        if !joint.contains(&n) {
             joint.push(n);
         }
     }
@@ -475,32 +495,108 @@ fn refine_nets_individually(
 fn find_repair_neighbor_nets(
     board: &BoardState,
     failed_nets: &[String],
-    already_selected: &BTreeSet<String>,
+    partials: &[PartialNetInfo],
+    allow_only: Option<&BTreeSet<String>>,
+    exclude: &BTreeSet<String>,
+    limit: usize,
 ) -> Vec<String> {
     let all_pads = board.world_pads();
+    let failed_set: BTreeSet<&str> = failed_nets.iter().map(String::as_str).collect();
+    let eligible = |net: &str| -> bool {
+        !exclude.contains(net)
+            && !failed_set.contains(net)
+            && allow_only.is_none_or(|allowed| allowed.contains(net))
+    };
+
+    // Prioritize exact unreachable pads of partial nets, and all pads of fully unrouted nets.
+    let mut priority_pads: Vec<&WorldPad> = Vec::new();
     let mut windows: Vec<Rect2D> = Vec::new();
     for net in failed_nets {
-        let pts: Vec<Point2D> = all_pads
+        let net_pads: Vec<&WorldPad> = all_pads
             .iter()
             .filter(|p| p.net.as_deref() == Some(net.as_str()))
-            .map(|p| p.center)
             .collect();
+        if let Some(partial) = partials.iter().find(|p| &p.net == net) {
+            let unreach: BTreeSet<&str> = partial
+                .unreachable_pads
+                .iter()
+                .map(|u| u.pad.as_str())
+                .collect();
+            for p in &net_pads {
+                let key = format!("{}.{}", p.component_path, p.pad_number);
+                if unreach.contains(key.as_str()) {
+                    priority_pads.push(p);
+                }
+            }
+        } else {
+            priority_pads.extend(net_pads.iter().copied());
+        }
+        let pts: Vec<Point2D> = net_pads.iter().map(|p| p.center).collect();
         if let Some(bb) = Rect2D::from_points(&pts) {
             windows.push(bb.expand(5.0));
         }
     }
+
+    // 1. Immediate pad blockers (tracks/vias closest to the blocked pads), sorted by distance.
+    let mut pad_blocker_dist: HashMap<String, f64> = HashMap::new();
+    for pad in &priority_pads {
+        let reach = pad.bbox().expand(2.0);
+        for seg in &board.tracks {
+            if seg.locked
+                || !seg.provenance.is_auto()
+                || !eligible(&seg.net)
+                || !pad.copper_layers.contains(&seg.layer)
+                || !reach.intersects_segment(seg.start, seg.end)
+            {
+                continue;
+            }
+            let d = point_to_segment_distance(pad.center, seg.start, seg.end);
+            pad_blocker_dist
+                .entry(seg.net.clone())
+                .and_modify(|cur| *cur = cur.min(d))
+                .or_insert(d);
+        }
+        for via in &board.vias {
+            if via.locked
+                || !via.provenance.is_auto()
+                || !eligible(&via.net)
+                || !reach.expand(via.diameter_mm * 0.5).contains(via.at)
+            {
+                continue;
+            }
+            let d = via.at.dist(pad.center);
+            pad_blocker_dist
+                .entry(via.net.clone())
+                .and_modify(|cur| *cur = cur.min(d))
+                .or_insert(d);
+        }
+    }
+    let mut sorted_blockers: Vec<(f64, String)> =
+        pad_blocker_dist.into_iter().map(|(n, d)| (d, n)).collect();
+    sorted_blockers.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
     let mut neighbors = BTreeSet::new();
-    for seg in &board.tracks {
-        if !seg.locked
-            && seg.provenance.is_auto()
-            && !already_selected.contains(&seg.net)
-            && windows
-                .iter()
-                .any(|w| w.intersects_segment(seg.start, seg.end))
-        {
-            neighbors.insert(seg.net.clone());
-            if neighbors.len() >= 14 {
-                break;
+    for (_, net) in sorted_blockers {
+        if neighbors.len() >= limit {
+            break;
+        }
+        neighbors.insert(net);
+    }
+
+    // 2. Fill remaining budget with eligible unlocked auto nets in the failed nets' bboxes.
+    if neighbors.len() < limit {
+        for seg in &board.tracks {
+            if !seg.locked
+                && seg.provenance.is_auto()
+                && eligible(&seg.net)
+                && windows
+                    .iter()
+                    .any(|w| w.intersects_segment(seg.start, seg.end))
+            {
+                neighbors.insert(seg.net.clone());
+                if neighbors.len() >= limit {
+                    break;
+                }
             }
         }
     }
@@ -1329,4 +1425,137 @@ fn execute_negotiation_pass(
         diagnostics,
         partial,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinection_model::{
+        ComponentInstance, ComponentPadBinding, ComponentSide, Contour, DesignRules, FootprintDef,
+        LayerStackup, NetDef, PadDef, PadKind, PadRef, PadShape, Placement, PlacementConstraint,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn test_find_repair_neighbor_nets_prioritizes_selected_pad_blockers() {
+        // Issue #11: >14 unrelated unlocked auto tracks inside the 5 mm bbox must not crowd out
+        // the current batch's immediate pad-blocking nets before filtering to `selected_set`.
+        let mut board = BoardState::new(
+            "blocker_pick",
+            LayerStackup::two_layer(1.6),
+            DesignRules::jlcpcb_2layer(),
+        );
+        board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+        board.footprints.insert(
+            "FP:P".into(),
+            FootprintDef {
+                footprint_id: "FP:P".into(),
+                pads: vec![PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.0,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.4,
+                    size_h: 0.4,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                }],
+                courtyards: vec![vec![(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)]],
+                silk_lines: Vec::new(),
+                fab_lines: Vec::new(),
+                raw_kicad_mod: None,
+            },
+        );
+        for (path, u) in [("A", 10.0), ("B", 20.0)] {
+            board.components.push(ComponentInstance {
+                uuid: path.into(),
+                path: path.into(),
+                module_name: "TP".into(),
+                refdes: path.into(),
+                value: "TP".into(),
+                footprint_id: "FP:P".into(),
+                mpn: None,
+                dnp: false,
+                properties: BTreeMap::new(),
+                pads: vec![ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("G[26]".into()),
+                }],
+                placement: Some(Placement::new(u, 10.0, 0.0, ComponentSide::Front)),
+                constraint: PlacementConstraint::Locked,
+                block_id: None,
+                silk: None,
+            });
+        }
+        board.nets.push(NetDef {
+            name: "G[26]".into(),
+            width_mm: None,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: ["A", "B"]
+                .into_iter()
+                .map(|c| PadRef {
+                    component_path: c.into(),
+                    component_ref: c.into(),
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                })
+                .collect(),
+        });
+
+        let auto_prov = Provenance::Auto {
+            group: "auto".into(),
+            phase: 1,
+        };
+        // 18 unrelated unlocked auto tracks crossing the bbox (outside selected_set).
+        for k in 0..18 {
+            board.tracks.push(TrackSegment {
+                id: format!("other_{k}"),
+                net: format!("OTHER[{k}]"),
+                layer: "F.Cu".into(),
+                width_mm: 0.2,
+                start: Point2D::new(10.0 + k as f64 * 0.2, 6.0),
+                end: Point2D::new(10.0 + k as f64 * 0.2, 14.0),
+                provenance: auto_prov.clone(),
+                locked: false,
+            });
+        }
+        // Two immediate pad-blocking tracks from the current batch right beside pad A.
+        for (idx, net) in ["G[25]", "G[27]"].into_iter().enumerate() {
+            let v = if idx == 0 { 9.55 } else { 10.45 };
+            board.tracks.push(TrackSegment {
+                id: format!("blk_{idx}"),
+                net: net.into(),
+                layer: "F.Cu".into(),
+                width_mm: 0.2,
+                start: Point2D::new(9.0, v),
+                end: Point2D::new(12.0, v),
+                provenance: auto_prov.clone(),
+                locked: false,
+            });
+        }
+
+        let selected: BTreeSet<String> = ["G[25]", "G[26]", "G[27]"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let exclude: BTreeSet<String> = ["G[26]".to_string()].into_iter().collect();
+        let picked = find_repair_neighbor_nets(
+            &board,
+            &["G[26]".to_string()],
+            &[],
+            Some(&selected),
+            &exclude,
+            16,
+        );
+        assert_eq!(picked, vec!["G[25]".to_string(), "G[27]".to_string()]);
+    }
 }
