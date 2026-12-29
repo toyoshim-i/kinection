@@ -517,9 +517,19 @@ pub fn apply_kinema_toml(
     if let Some(rules) = parsed.rules_override {
         board.rules = rules;
     }
+    let known_dps: Vec<IrDiffPair> = board
+        .rules
+        .diffpairs
+        .iter()
+        .map(|d| IrDiffPair {
+            name: d.name.clone(),
+            positive_net: d.pos_net.clone(),
+            negative_net: d.neg_net.clone(),
+        })
+        .collect();
     apply_pending_toml_rules(
         &board.nets,
-        &[],
+        &known_dps,
         &parsed.pending_lengths,
         &parsed.pending_skews,
         &parsed.pending_diffpairs,
@@ -2080,6 +2090,41 @@ fn seed_diffpairs_from_ir(ir_dps: &[IrDiffPair], nets: &[NetDef], rules: &mut De
     }
 }
 
+/// Strip a differential polarity suffix (`_P`, `_N`, `P`, `N`, `+`, `-`) from a net name.
+fn diffpair_net_stem(net: &str) -> &str {
+    for suf in ["_P", "_N", "_p", "_n", "+", "-"] {
+        if let Some(s) = net.strip_suffix(suf) {
+            return s;
+        }
+    }
+    net
+}
+
+/// Returns true when a `kinema.toml` `pair`/`pairs` selector (possibly hierarchically scoped,
+/// e.g. `MCU.RP_USB_D`) refers to the diffpair `name` whose nets are `pos_net`/`neg_net`.
+///
+/// Kinema IR emits unscoped diffpair names (`RP_USB_D`) with scoped nets (`MCU.RP_USB_D_P`),
+/// while `kinema.toml` may scope the selector by module path, so match in both directions and
+/// against the scoped net stem.
+fn diffpair_matches_selector(name: &str, pos_net: &str, neg_net: &str, sel: &str) -> bool {
+    let sel = sel.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    if name == sel || name.ends_with(&format!(".{sel}")) {
+        return true;
+    }
+    if let Some(scope) = sel.strip_suffix(&format!(".{name}")) {
+        let prefix = format!("{scope}.");
+        if pos_net.starts_with(&prefix) || neg_net.starts_with(&prefix) {
+            return true;
+        }
+    }
+    let pos_stem = diffpair_net_stem(pos_net);
+    let neg_stem = diffpair_net_stem(neg_net);
+    pos_stem == sel || (neg_stem == sel && pos_stem == neg_stem)
+}
+
 fn apply_pending_toml_rules(
     nets: &[NetDef],
     ir_dps: &[IrDiffPair],
@@ -2153,12 +2198,11 @@ fn apply_pending_toml_rules(
         };
         for pair_sel in target_pairs {
             // Find matching DiffPairConstraint by name, IR diffpair name, or stem match
-            let ir_match = ir_dps
-                .iter()
-                .find(|d| d.name == pair_sel || d.name.ends_with(&format!(".{pair_sel}")));
+            let ir_match = ir_dps.iter().find(|d| {
+                diffpair_matches_selector(&d.name, &d.positive_net, &d.negative_net, &pair_sel)
+            });
             let mut idx_opt = rules.diffpairs.iter().position(|dp| {
-                dp.name == pair_sel
-                    || dp.name.ends_with(&format!(".{pair_sel}"))
+                diffpair_matches_selector(&dp.name, &dp.pos_net, &dp.neg_net, &pair_sel)
                     || ir_match.is_some_and(|im| {
                         dp.pos_net == im.positive_net && dp.neg_net == im.negative_net
                     })
@@ -2233,6 +2277,59 @@ fn apply_pending_toml_rules(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_scoped_diffpair_selector_matches_unscoped_ir_name() {
+        // Issue #8: kinema.toml `pair = "MCU.RP_USB_D"` vs IR name "RP_USB_D" with scoped nets.
+        assert!(diffpair_matches_selector(
+            "RP_USB_D",
+            "MCU.RP_USB_D_P",
+            "MCU.RP_USB_D_N",
+            "MCU.RP_USB_D"
+        ));
+        assert!(diffpair_matches_selector(
+            "RP_USB_D",
+            "MCU.RP_USB_D_P",
+            "MCU.RP_USB_D_N",
+            "RP_USB_D"
+        ));
+        assert!(diffpair_matches_selector(
+            "MCU.RP_USB_D",
+            "MCU.RP_USB_D_P",
+            "MCU.RP_USB_D_N",
+            "RP_USB_D"
+        ));
+        // Wrong scope must not match.
+        assert!(!diffpair_matches_selector(
+            "RP_USB_D",
+            "MCU.RP_USB_D_P",
+            "MCU.RP_USB_D_N",
+            "HUB.RP_USB_D"
+        ));
+
+        let nets: Vec<NetDef> = Vec::new();
+        let ir = vec![IrDiffPair {
+            name: "RP_USB_D".into(),
+            positive_net: "MCU.RP_USB_D_P".into(),
+            negative_net: "MCU.RP_USB_D_N".into(),
+        }];
+        let mut rules = DesignRules::jlcpcb_2layer();
+        seed_diffpairs_from_ir(&ir, &nets, &mut rules);
+        let pending = vec![PendingDiffPairRule {
+            name: "usb".into(),
+            pairs: vec!["MCU.RP_USB_D".into()],
+            min_width_mm: None,
+            max_width_mm: None,
+            min_gap_mm: Some(0.17),
+            max_gap_mm: None,
+            max_skew_mm: Some(0.1),
+            pad_escape_mm: None,
+            max_uncoupled_mm: None,
+        }];
+        apply_pending_toml_rules(&nets, &ir, &[], &[], &pending, &mut rules);
+        assert_eq!(rules.diffpairs.len(), 1);
+        assert!((rules.diffpairs[0].max_skew_mm - 0.1).abs() < 1e-9);
+        assert_eq!(rules.diffpairs[0].min_gap_mm, Some(0.17));
+    }
     #[test]
     fn test_parse_unit_mm_conversions() {
         assert_eq!(parse_unit_mm("0.15mm").unwrap(), 0.15);
