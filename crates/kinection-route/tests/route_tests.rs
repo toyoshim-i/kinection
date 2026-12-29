@@ -922,3 +922,93 @@ fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
     assert!(!diag.message.contains("P.J1.1"), "{}", diag.message);
     assert!(diag.location.is_some());
 }
+
+fn build_converging_bus_board() -> BoardState {
+    let mut board = build_bus_board(8, 2);
+    // Source: horizontal fine-pitch row (pins exit south); destination: vertical row far away,
+    // so every net's shortest path converges onto the same diagonal.
+    board
+        .footprints
+        .insert("Test:SRC".into(), make_row_footprint("Test:SRC", 8, 0.65, false));
+    {
+        let src = board.find_component_mut("U_SRC").unwrap();
+        src.footprint_id = "Test:SRC".into();
+        src.placement = Some(Placement::new(10.0, 24.0, 0.0, ComponentSide::Front));
+    }
+    board.find_component_mut("U_DST").unwrap().placement =
+        Some(Placement::new(33.0, 7.0, 0.0, ComponentSide::Front));
+    // Corridor: B.Cu transit band, F.Cu only near the two connectors (fanout boxes).
+    let mut lc = BTreeMap::new();
+    lc.insert("F.Cu".into(), -1.0);
+    lc.insert("B.Cu".into(), 1.0);
+    board.corridors.insert(
+        "bus".into(),
+        RoutingCorridor {
+            name: "bus".into(),
+            net_patterns: vec!["CHR[*]".into()],
+            layer_costs: lc,
+            via_cost: 12.0,
+            regions: vec![
+                LayerRegionCost {
+                    layer: "F.Cu".into(),
+                    rect: Rect2D::new(6.0, 19.0, 14.0, 26.0),
+                    cost: 1.0,
+                },
+                LayerRegionCost {
+                    layer: "F.Cu".into(),
+                    rect: Rect2D::new(29.0, 2.0, 36.0, 12.0),
+                    cost: 1.0,
+                },
+            ],
+            via_regions: Vec::new(),
+        },
+    );
+
+    board
+}
+
+#[test]
+fn test_multi_net_bus_converges_without_detours_or_via_hopscotch() {
+    // Issue #1: routing an 8-net planar bus at once must pack parallel lanes like sequential
+    // routing does, instead of diverging into perimeter detours with stacked vias.
+    let mut board = build_converging_bus_board();
+    let t0 = std::time::Instant::now();
+    let rep = auto_route(
+        &mut board,
+        &AutoRouteConfig {
+            net_patterns: vec!["CHR[*]".into()],
+            max_iters: 30,
+            ..AutoRouteConfig::default()
+        },
+    )
+    .expect("auto_route bus");
+    let pads = board.world_pads();
+    let mut stats = Vec::new();
+    for i in 0..8 {
+        let net = format!("CHR[{i}]");
+        let conn = board.net_connectivity(&net);
+        let ends: Vec<Point2D> = pads
+            .iter()
+            .filter(|p| p.net.as_deref() == Some(net.as_str()))
+            .map(|p| p.center)
+            .collect();
+        let direct = ends[0].dist(ends[1]);
+        stats.push((net, conn.is_fully_routed(), conn.track_length_mm, conn.via_count, direct));
+    }
+    eprintln!("bus stats: {stats:?}\nreport: {:?} elapsed {:?}", rep.status, t0.elapsed());
+    // Sequential one-net-at-a-time routing on this board connects 6/8 nets with 2 vias each;
+    // routing them together must be at least as good.
+    let routed_count = stats.iter().filter(|s| s.1).count();
+    assert!(routed_count >= 6, "only {routed_count}/8 routed: {rep:#?}");
+    for (net, routed, len, vias, direct) in &stats {
+        if !*routed {
+            assert!(
+                rep.timeout.contains(net) || rep.infeasible.contains(net),
+                "{net} unrouted without classification"
+            );
+            continue;
+        }
+        assert!(*vias <= 2, "{net} used {vias} vias (via hopscotch)");
+        assert!(*len <= direct * 1.35, "{net} detoured: {len:.1} mm vs direct {direct:.1} mm");
+    }
+}

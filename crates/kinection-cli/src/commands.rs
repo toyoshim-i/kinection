@@ -1305,6 +1305,7 @@ pub fn cmd_route_auto(
         default_via_cost: via_cost,
         ripup_unlocked,
         lock_routed: lock,
+        progress: !mcp_mode,
         ..Default::default()
     };
     match auto_route(&mut board, &cfg) {

@@ -56,6 +56,9 @@ pub struct AutoRouteConfig {
     pub default_via_cost: f64,
     pub ripup_unlocked: bool,
     pub lock_routed: bool,
+    /// Print lightweight progress lines to stderr.
+    #[serde(default)]
+    pub progress: bool,
 }
 
 impl Default for AutoRouteConfig {
@@ -72,6 +75,7 @@ impl Default for AutoRouteConfig {
             default_via_cost: 12.0,
             ripup_unlocked: false,
             lock_routed: false,
+            progress: false,
         }
     }
 }
@@ -114,6 +118,7 @@ pub struct PartialNetInfo {
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
 const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
 const SQRT_2: f32 = std::f32::consts::SQRT_2;
+const INITIAL_PASS_PRESSURE: f32 = 30.0;
 
 #[derive(Debug, Clone)]
 struct GridSpec {
@@ -384,7 +389,11 @@ pub fn auto_route(
 
     let coupled_dp_nets = route_coupled_diffpairs(board, &selected_set, cfg);
 
-    let mut result = execute_negotiation_pass(board, &selected, cfg, false)?;
+    let mut result = if selected.len() > 1 {
+        seeded_sequential_then_negotiate(board, &selected, &coupled_dp_nets, cfg)?
+    } else {
+        execute_negotiation_pass(board, &selected, cfg, false)?
+    };
 
     if cfg.ripup_unlocked && !result.unrouted.is_empty() {
         let repair_neighbors = find_repair_neighbor_nets(board, &result.unrouted, &selected_set);
@@ -417,6 +426,134 @@ pub fn auto_route(
     }
 
     Ok(result)
+}
+
+/// Multi-net strategy: route each net in selection order against the copper already committed
+/// (clean, parallel lanes like hand-driven sequential routing), then run a joint PathFinder
+/// negotiation only for nets that remain unrouted together with the nearby nets from this run
+/// that block them, keeping whichever copper connects more nets.
+fn seeded_sequential_then_negotiate(
+    board: &mut BoardState,
+    selected: &[String],
+    coupled_dp_nets: &BTreeSet<String>,
+    cfg: &AutoRouteConfig,
+) -> Result<AutoRouteReport, RouteError> {
+    let seq_cfg = AutoRouteConfig {
+        max_iters: cfg.max_iters.min(6),
+        ..cfg.clone()
+    };
+    let mut merged = AutoRouteReport {
+        status: RouteStatus::Complete,
+        routed: Vec::new(),
+        unrouted: Vec::new(),
+        infeasible: Vec::new(),
+        timeout: Vec::new(),
+        bottleneck: None,
+        net_summaries: Vec::new(),
+        iterations_used: 0,
+        diagnostics: Vec::new(),
+        partial: Vec::new(),
+    };
+    for (i, net) in selected.iter().enumerate() {
+        if cfg.progress {
+            eprintln!("route-auto: sequential seed {}/{}: {net}", i + 1, selected.len());
+        }
+        let r = execute_negotiation_pass(board, std::slice::from_ref(net), &seq_cfg, false)?;
+        merged.iterations_used = merged.iterations_used.max(r.iterations_used);
+        merged.routed.extend(r.routed);
+        merged.unrouted.extend(r.unrouted);
+        merged.infeasible.extend(r.infeasible);
+        merged.timeout.extend(r.timeout);
+        merged.diagnostics.extend(r.diagnostics);
+        merged.partial.extend(r.partial);
+        if merged.bottleneck.is_none() {
+            merged.bottleneck = r.bottleneck;
+        }
+    }
+    let seq_unrouted: Vec<String> = selected
+        .iter()
+        .filter(|n| !board.net_connectivity(n).is_fully_routed())
+        .cloned()
+        .collect();
+    if seq_unrouted.is_empty() {
+        return Ok(filter_report_to_selected(board, merged, selected));
+    }
+
+    // Joint rip-up-and-reroute: failed nets plus this run's nets whose copper surrounds them.
+    let selected_set: BTreeSet<String> = selected.iter().cloned().collect();
+    let mut joint: Vec<String> = seq_unrouted.clone();
+    for n in find_repair_neighbor_nets(board, &seq_unrouted, &BTreeSet::new()) {
+        if selected_set.contains(&n) && !joint.contains(&n) && !coupled_dp_nets.contains(&n) {
+            joint.push(n);
+        }
+    }
+    // Keep the caller's ordering.
+    joint.sort_by_key(|n| selected.iter().position(|s| s == n).unwrap_or(usize::MAX));
+    if cfg.progress {
+        eprintln!(
+            "route-auto: {} net(s) unrouted after sequential seed; negotiating {} net(s) jointly",
+            seq_unrouted.len(),
+            joint.len()
+        );
+    }
+    let joint_set: BTreeSet<String> = joint.iter().cloned().collect();
+    let mut trial = board.clone();
+    trial
+        .tracks
+        .retain(|t| !(joint_set.contains(&t.net) && !t.locked && t.provenance.is_auto()));
+    trial
+        .vias
+        .retain(|v| !(joint_set.contains(&v.net) && !v.locked && v.provenance.is_auto()));
+    let joint_rep = execute_negotiation_pass(&mut trial, &joint, cfg, false)?;
+    let trial_unrouted = selected
+        .iter()
+        .filter(|n| !trial.net_connectivity(n).is_fully_routed())
+        .count();
+
+    if trial_unrouted < seq_unrouted.len() {
+        *board = trial;
+        // Nets outside the joint set keep their sequential outcome.
+        merged.routed.retain(|n| !joint_set.contains(n));
+        merged.infeasible.retain(|n| !joint_set.contains(n));
+        merged.timeout.retain(|n| !joint_set.contains(n));
+        merged.partial.retain(|p| !joint_set.contains(&p.net));
+        merged
+            .diagnostics
+            .retain(|d| !d.nets.iter().any(|n| joint_set.contains(n)));
+        merged.routed.extend(joint_rep.routed);
+        merged.infeasible.extend(joint_rep.infeasible);
+        merged.timeout.extend(joint_rep.timeout);
+        merged.partial.extend(joint_rep.partial);
+        merged.diagnostics.extend(joint_rep.diagnostics);
+        merged.bottleneck = joint_rep.bottleneck.or(merged.bottleneck);
+    } else {
+        // Keep the sequential copper, but the joint attempt explains the remaining failures
+        // better (capacity bottleneck vs. "blocked by the previous net").
+        let still: BTreeSet<&String> = seq_unrouted.iter().collect();
+        merged.infeasible.retain(|n| !still.contains(n));
+        merged.timeout.retain(|n| !still.contains(n));
+        merged.partial.retain(|p| !still.contains(&p.net) || joint_rep.partial.is_empty());
+        merged
+            .diagnostics
+            .retain(|d| !d.nets.iter().any(|n| still.contains(n)));
+        merged
+            .infeasible
+            .extend(joint_rep.infeasible.into_iter().filter(|n| still.contains(n)));
+        merged
+            .timeout
+            .extend(joint_rep.timeout.into_iter().filter(|n| still.contains(n)));
+        for n in seq_unrouted.iter() {
+            if !merged.infeasible.contains(n) && !merged.timeout.contains(n) {
+                merged.timeout.push(n.clone());
+            }
+        }
+        merged.diagnostics.extend(joint_rep.diagnostics);
+        if joint_rep.bottleneck.is_some() {
+            merged.bottleneck = joint_rep.bottleneck;
+        }
+    }
+    merged.iterations_used = merged.iterations_used.max(joint_rep.iterations_used);
+    Ok(filter_report_to_selected(board, merged, selected))
 }
 
 fn find_repair_neighbor_nets(
@@ -460,10 +597,11 @@ fn filter_report_to_selected(
     selected: &[String],
 ) -> AutoRouteReport {
     let sel: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
-    let routed: Vec<String> = full
-        .routed
-        .into_iter()
-        .filter(|n| sel.contains(n.as_str()))
+    // Routed / unrouted are derived from the board's actual copper connectivity.
+    let routed: Vec<String> = selected
+        .iter()
+        .filter(|n| board.net_connectivity(n).is_fully_routed())
+        .cloned()
         .collect();
     let infeasible: Vec<String> = full
         .infeasible
@@ -475,10 +613,18 @@ fn filter_report_to_selected(
         .into_iter()
         .filter(|n| sel.contains(n.as_str()))
         .collect();
-    let unrouted: Vec<String> = full
-        .unrouted
+    let unrouted: Vec<String> = selected
+        .iter()
+        .filter(|n| !routed.contains(n))
+        .cloned()
+        .collect();
+    let infeasible: Vec<String> = infeasible
         .into_iter()
-        .filter(|n| sel.contains(n.as_str()))
+        .filter(|n| unrouted.contains(n))
+        .collect();
+    let timeout: Vec<String> = timeout
+        .into_iter()
+        .filter(|n| unrouted.contains(n))
         .collect();
     let mut net_summaries = Vec::with_capacity(selected.len());
     for name in selected {
@@ -756,6 +902,8 @@ fn execute_negotiation_pass(
         });
     }
 
+    // Wide nets first; within a width class keep the caller's selection order (bus-index order
+    // for `BUS[*]` selectors) so the near-sequential first pass packs lanes side by side.
     jobs.sort_by(|a, b| b.width_mm.total_cmp(&a.width_mm));
 
     let mut halo_track_count: Vec<u16> = vec![0; total_cells];
@@ -776,9 +924,17 @@ fn execute_negotiation_pass(
         phase: cfg.phase,
     };
 
+    let mut best_snapshot: Option<(usize, f64, Vec<Option<RoutedSolution>>)> = None;
     for iter in 0..max_iters {
         iterations_used = iter + 1;
-        let pressure = 1.8_f32 * (1.30_f32).powi(iter as i32).min(64.0);
+        // Iteration 0 routes jobs one after another against the halos of already-placed peers
+        // with a high penalty, mimicking clean sequential routing; later iterations negotiate
+        // only the remaining conflicts with a ramping penalty.
+        let pressure = if iter == 0 {
+            INITIAL_PASS_PRESSURE
+        } else {
+            1.8_f32 * (1.30_f32).powi(iter as i32).min(64.0)
+        };
 
         let mut need_reroute = vec![false; jobs.len()];
         if iter == 0 {
@@ -910,6 +1066,24 @@ fn execute_negotiation_pass(
             }
         }
 
+        // Remember the best conflict-free subset seen so far: later negotiation rounds can
+        // degrade an excellent near-sequential first pass, and the final commit must never be
+        // worse than the best intermediate state.
+        {
+            let committed = greedy_conflict_free_subset(board, &jobs, &solutions);
+            let len: f64 = committed
+                .iter()
+                .filter_map(|&ji| solutions[ji].as_ref())
+                .flat_map(|sol| sol.tracks.iter().map(|t| t.length_mm()))
+                .sum();
+            let better = best_snapshot.as_ref().is_none_or(|(cnt, blen, _)| {
+                committed.len() > *cnt || (committed.len() == *cnt && len + 1e-6 < *blen)
+            });
+            if better {
+                best_snapshot = Some((committed.len(), len, solutions.clone()));
+            }
+        }
+
         if !any_conflict && !any_solution_changed {
             break;
         }
@@ -940,26 +1114,12 @@ fn execute_negotiation_pass(
         }
     }
 
-    // Commit maximal conflict-free subset
-    let mut committed_indices: Vec<usize> = Vec::new();
-    for ji in 0..jobs.len() {
-        let Some(cand) = &solutions[ji] else {
-            continue;
-        };
-        let conflicts = committed_indices.iter().any(|&ci| {
-            let prev = solutions[ci].as_ref().unwrap();
-            copper_sets_conflict(
-                board,
-                &cand.tracks,
-                &cand.vias,
-                jobs[ji].clearance_mm,
-                &prev.tracks,
-                &prev.vias,
-                jobs[ci].clearance_mm,
-            )
-        });
-        if !conflicts {
-            committed_indices.push(ji);
+    // Commit maximal conflict-free subset (from the final state or the best snapshot).
+    let mut committed_indices = greedy_conflict_free_subset(board, &jobs, &solutions);
+    if let Some((cnt, _, snap)) = best_snapshot {
+        if cnt > committed_indices.len() {
+            solutions = snap;
+            committed_indices = greedy_conflict_free_subset(board, &jobs, &solutions);
         }
     }
 
@@ -1204,6 +1364,35 @@ fn execute_negotiation_pass(
         diagnostics,
         partial,
     })
+}
+
+fn greedy_conflict_free_subset(
+    board: &BoardState,
+    jobs: &[RouteJob],
+    solutions: &[Option<RoutedSolution>],
+) -> Vec<usize> {
+    let mut committed: Vec<usize> = Vec::new();
+    for ji in 0..jobs.len() {
+        let Some(cand) = &solutions[ji] else {
+            continue;
+        };
+        let conflicts = committed.iter().any(|&ci| {
+            let prev = solutions[ci].as_ref().unwrap();
+            copper_sets_conflict(
+                board,
+                &cand.tracks,
+                &cand.vias,
+                jobs[ji].clearance_mm,
+                &prev.tracks,
+                &prev.vias,
+                jobs[ci].clearance_mm,
+            )
+        });
+        if !conflicts {
+            committed.push(ji);
+        }
+    }
+    committed
 }
 
 fn precompute_job_costs(
@@ -1959,6 +2148,9 @@ fn route_single_job(
             })?
         };
 
+        let mut sp = sp;
+        prune_redundant_via_pairs(grid, job, &mut sp, halo_track_count, history_track);
+
         for &(li, ix, iy) in &sp.nodes {
             let pt = grid.grid_to_point(ix, iy);
             tree_bbox = tree_bbox.union(Rect2D::new(pt.u, pt.v, pt.u, pt.v));
@@ -1988,6 +2180,99 @@ fn route_single_job(
         tracks: Vec::new(),
         vias: Vec::new(),
     })
+}
+
+/// Octilinear grid walk from `(x0, y0)` to `(x1, y1)` (diagonal run first, then straight),
+/// excluding the start cell.
+fn octilinear_cell_walk(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let (mut x, mut y) = (x0 as i64, y0 as i64);
+    let (tx, ty) = (x1 as i64, y1 as i64);
+    while (x, y) != (tx, ty) {
+        let sx = (tx - x).signum();
+        let sy = (ty - y).signum();
+        x += sx;
+        y += sy;
+        out.push((x as usize, y as usize));
+    }
+    out
+}
+
+/// Removes `A -> via -> B ... B -> via -> A` detours when a direct octilinear run on layer `A`
+/// between the two via sites is free of fixed obstacles and peer halos and costs less than the
+/// detour plus both vias (so corridor layer preferences are still honoured).
+fn prune_redundant_via_pairs(
+    grid: &GridSpec,
+    job: &RouteJob,
+    sp: &mut SubPath,
+    halo_track_count: &[u16],
+    history_track: &[f32],
+) {
+    let plane = grid.gw * grid.gh;
+    let cell_cost = |l: usize, ix: usize, iy: usize| -> f32 {
+        let idx = l * plane + iy * grid.gw + ix;
+        job.base_cost[idx] + history_track[idx]
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let nodes = &sp.nodes;
+        let via_idx: Vec<usize> = (1..nodes.len())
+            .filter(|&k| nodes[k].0 != nodes[k - 1].0)
+            .collect();
+        for w in via_idx.windows(2) {
+            let (k1, k2) = (w[0], w[1]);
+            let layer_a = nodes[k1 - 1].0;
+            if nodes[k2].0 != layer_a {
+                continue;
+            }
+            let (_, px, py) = nodes[k1 - 1];
+            let (_, qx, qy) = nodes[k2];
+            // Original detour cost: cells strictly after the first via up to the second via
+            // site, plus both via transitions.
+            let mut old_cost = 2.0 * job.base_via_cost;
+            for k in k1..k2 {
+                let (l, ix, iy) = nodes[k];
+                let (_, ax, ay) = nodes[k - 1];
+                let step = if ax != ix && ay != iy { SQRT_2 } else { 1.0 };
+                if (ax, ay) != (ix, iy) {
+                    old_cost += step * cell_cost(l, ix, iy);
+                }
+            }
+            let walk = octilinear_cell_walk(px, py, qx, qy);
+            let mut ok = true;
+            let mut new_cost = 0.0_f32;
+            let (mut cx, mut cy) = (px, py);
+            for &(nx, ny) in &walk {
+                let idx = layer_a * plane + ny * grid.gw + nx;
+                if job.base_cost[idx] < 0.0 || halo_track_count[idx] > 0 {
+                    ok = false;
+                    break;
+                }
+                if nx != cx && ny != cy {
+                    let c1 = layer_a * plane + cy * grid.gw + nx;
+                    let c2 = layer_a * plane + ny * grid.gw + cx;
+                    if job.base_cost[c1] < 0.0 || job.base_cost[c2] < 0.0 {
+                        ok = false;
+                        break;
+                    }
+                    new_cost += SQRT_2 * cell_cost(layer_a, nx, ny);
+                } else {
+                    new_cost += cell_cost(layer_a, nx, ny);
+                }
+                cx = nx;
+                cy = ny;
+            }
+            if ok && new_cost + 1e-3 < old_cost {
+                let mut replaced: Vec<(usize, usize, usize)> = nodes[..k1].to_vec();
+                replaced.extend(walk.iter().map(|&(x, y)| (layer_a, x, y)));
+                replaced.extend_from_slice(&nodes[k2 + 1..]);
+                sp.nodes = replaced;
+                changed = true;
+                break;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2186,11 +2471,13 @@ fn astar_connect(
             }
         }
 
-        // 2. Through-hole via transitions
-        if via_allowed[p_idx] {
-            let v_cost =
+        // 2. Through-hole via transitions. A state that was itself reached through a via may
+        //    not drop another via (no stacked F->B->F hopscotch), and the destination layer's
+        //    track history/halo is charged so layer hopping cannot undercut congestion cost.
+        let arrived_by_via = dir == 8 && scratch.parent[s] != u32::MAX;
+        if via_allowed[p_idx] && !arrived_by_via {
+            let v_base =
                 (base_via_cost + history_via[p_idx]) * (1.0 + (halo_via_count[p_idx] as f32) * pressure);
-            let ng = gs + v_cost;
             for nl in 0..l_count {
                 if nl == l {
                     continue;
@@ -2199,6 +2486,17 @@ fn astar_connect(
                 if base_cost[n_cell] < 0.0 {
                     continue;
                 }
+                let dest_hc = probe_halo_at(
+                    grid,
+                    halo_track_count,
+                    n_cell,
+                    job.extra_probe_max_d,
+                    job.extra_probe_rad_sq_cells,
+                );
+                let ng = gs
+                    + v_base
+                    + history_track[n_cell] * (1.0 + (dest_hc as f32) * pressure)
+                    + (dest_hc as f32) * pressure;
                 if scratch.best_cell_gen[n_cell] == run_gen {
                     if ng > scratch.best_cell_g[n_cell] + max_turn_slack {
                         continue;
