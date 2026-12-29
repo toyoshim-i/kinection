@@ -434,6 +434,7 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
             target_length_mm: None,
             max_amplitude_mm: 3.5,
             pitch_mm: 0.8,
+            ..TuneConfig::default()
         },
     )
     .unwrap();
@@ -1168,4 +1169,233 @@ fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
             );
         }
     }
+}
+
+#[test]
+fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
+    // Issue #6: verify 45-degree-only chamfers (zero 90° corners), >= 3W opposing-leg gap,
+    // skew_group tolerance band (untouched in-band net + --exact mode), multi-tooth low-aspect
+    // spreading, and explicit warning when all candidate tracks are locked.
+    use kinection_model::geom::segment_to_segment_distance;
+    use kinection_model::Severity;
+
+    let mut board = BoardState::new("qspi_tune", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    board.outline.outer = Contour::rect(0.0, 0.0, 44.0, 32.0);
+    board
+        .footprints
+        .insert("FP:P1".into(), make_row_footprint("FP:P1", 1, 1.0, false));
+
+    let specs = [
+        ("QSPI_SD2", 26.0, 26.0, false), // longest (~24.0 mm)
+        ("QSPI_SD3", 20.0, 25.3, false), // within 1.0 mm band (~23.3 mm) -> must NOT be meandered
+        ("QSPI_SD1", 12.0, 22.0, false), // short (~20.0 mm) -> tune into band with gentle waves
+        ("QSPI_LOCKED", 4.0, 22.0, true), // locked -> must emit locked warning
+    ];
+
+    for (net, v, end_u, locked) in specs {
+        let a_path = format!("{net}_A");
+        let b_path = format!("{net}_B");
+        for (path, u) in [(&a_path, 2.0), (&b_path, end_u)] {
+            board.components.push(ComponentInstance {
+                uuid: path.clone(),
+                path: path.clone(),
+                module_name: "TP".into(),
+                refdes: path.clone(),
+                value: "TP".into(),
+                footprint_id: "FP:P1".into(),
+                mpn: None,
+                dnp: false,
+                properties: BTreeMap::new(),
+                pads: vec![ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some(net.into()),
+                }],
+                placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
+                constraint: PlacementConstraint::Locked,
+                block_id: None,
+                silk: None,
+            });
+        }
+        board.nets.push(NetDef {
+            name: net.into(),
+            width_mm: Some(0.20),
+            clearance_mm: Some(0.15),
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: vec![
+                PadRef {
+                    component_path: a_path.clone(),
+                    component_ref: a_path,
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                },
+                PadRef {
+                    component_path: b_path.clone(),
+                    component_ref: b_path,
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                },
+            ],
+        });
+        add_manual_route(
+            &mut board,
+            &ManualRouteSpec {
+                net: net.into(),
+                layer: "F.Cu".into(),
+                width_mm: Some(0.20),
+                waypoints: vec![Point2D::new(2.0, v), Point2D::new(end_u, v)],
+                vias: Vec::new(),
+                provenance: Provenance::Manual,
+                locked,
+            },
+        )
+        .unwrap();
+    }
+
+    board.rules.skew_groups.push(SkewGroupConstraint {
+        name: "qspi_data".into(),
+        nets: vec!["QSPI_SD2".into(), "QSPI_SD3".into(), "QSPI_SD1".into()],
+        max_skew_mm: 1.0,
+    });
+
+    // 1. Default skew-band tune on qspi_data
+    let rep = tune_lengths(
+        &mut board,
+        &TuneConfig {
+            skew_group: Some("qspi_data".into()),
+            max_amplitude_mm: 3.0,
+            pitch_mm: 0.8,
+            ..TuneConfig::default()
+        },
+    )
+    .expect("tune qspi_data");
+
+    assert!(rep.max_skew_after_mm <= 1.0, "skew exceeded 1.0 mm: {rep:#?}");
+    let sd3 = rep.entries.iter().find(|e| e.net == "QSPI_SD3").unwrap();
+    assert!(
+        (sd3.after_mm - sd3.before_mm).abs() < 1e-4,
+        "in-band QSPI_SD3 should remain untouched: {sd3:?}"
+    );
+    let sd1 = rep.entries.iter().find(|e| e.net == "QSPI_SD1").unwrap();
+    assert!(
+        sd1.after_mm >= 23.0 && sd1.after_mm <= 23.7,
+        "QSPI_SD1 should tune to mid-band (~23.5 mm), got {sd1:?}"
+    );
+
+    // Check geometry of tuned QSPI_SD1 tracks:
+    let sd1_segs: Vec<&kinection_model::TrackSegment> = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "QSPI_SD1")
+        .collect();
+    assert!(
+        sd1_segs.len() >= 10,
+        "expected multi-tooth low-aspect meander, got {} segments",
+        sd1_segs.len()
+    );
+    // Max lateral protrusion must stay modest (not a single tall 3.0 mm hairpin)
+    let max_dev = sd1_segs
+        .iter()
+        .flat_map(|s| [(s.start.v - 12.0).abs(), (s.end.v - 12.0).abs()])
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_dev <= 1.6,
+        "expected low-amplitude multi-tooth spread (<= 1.6 mm), got {max_dev:.3} mm"
+    );
+
+    // Zero 90-degree corners between any two touching segments
+    for i in 0..sd1_segs.len() {
+        for j in (i + 1)..sd1_segs.len() {
+            let a = sd1_segs[i];
+            let b = sd1_segs[j];
+            let (va, vb) = if a.end.dist(b.start) < 1e-3 {
+                ((a.end.u - a.start.u, a.end.v - a.start.v), (b.end.u - b.start.u, b.end.v - b.start.v))
+            } else if a.end.dist(b.end) < 1e-3 {
+                ((a.end.u - a.start.u, a.end.v - a.start.v), (b.start.u - b.end.u, b.start.v - b.end.v))
+            } else if a.start.dist(b.start) < 1e-3 {
+                ((a.start.u - a.end.u, a.start.v - a.end.v), (b.end.u - b.start.u, b.end.v - b.start.v))
+            } else if a.start.dist(b.end) < 1e-3 {
+                ((a.start.u - a.end.u, a.start.v - a.end.v), (b.start.u - b.end.u, b.start.v - b.end.v))
+            } else {
+                continue;
+            };
+            let la = va.0.hypot(va.1);
+            let lb = vb.0.hypot(vb.1);
+            if la > 1e-4 && lb > 1e-4 {
+                let cos_turn = (va.0 * vb.0 + va.1 * vb.1) / (la * lb);
+                assert!(
+                    cos_turn >= 0.5,
+                    "90-degree (or sharper) bend detected between {:?} and {:?} (cos={cos_turn:.3})",
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    // Opposing vertical legs must have >= 3W (0.60 mm) copper edge-to-edge gap
+    for i in 0..sd1_segs.len() {
+        for j in (i + 1)..sd1_segs.len() {
+            let a = sd1_segs[i];
+            let b = sd1_segs[j];
+            let da = (a.end.u - a.start.u, a.end.v - a.start.v);
+            let db = (b.end.u - b.start.u, b.end.v - b.start.v);
+            let la = da.0.hypot(da.1);
+            let lb = db.0.hypot(db.1);
+            if la < 0.05 || lb < 0.05 {
+                continue;
+            }
+            // Two vertical legs perpendicular to the horizontal trunk
+            if da.0.abs() < 1e-3 && db.0.abs() < 1e-3 {
+                let gap = segment_to_segment_distance(a.start, a.end, b.start, b.end) - 0.20;
+                assert!(
+                    gap >= 0.60 - 0.01,
+                    "opposing meander legs violate 3W gap (0.60 mm): got {gap:.3} mm"
+                );
+            }
+        }
+    }
+
+    // 2. --exact mode matches all nets tightly to longest net (~24.0 mm)
+    let exact_rep = tune_lengths(
+        &mut board,
+        &TuneConfig {
+            skew_group: Some("qspi_data".into()),
+            max_amplitude_mm: 3.0,
+            pitch_mm: 0.8,
+            exact: true,
+            ..TuneConfig::default()
+        },
+    )
+    .expect("exact tune");
+    assert!(
+        exact_rep.max_skew_after_mm <= 0.02,
+        "expected <= 0.02 mm skew in --exact mode, got {}",
+        exact_rep.max_skew_after_mm
+    );
+
+    // 3. All-locked net emits explicit warning diagnostic
+    let lock_rep = tune_lengths(
+        &mut board,
+        &TuneConfig {
+            net_patterns: vec!["QSPI_LOCKED".into()],
+            target_length_mm: Some(24.0),
+            ..TuneConfig::default()
+        },
+    )
+    .expect("locked tune");
+    assert!(
+        lock_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning && d.message.contains("locked")),
+        "expected warning explaining locked tracks, got {:?}",
+        lock_rep.diagnostics
+    );
 }

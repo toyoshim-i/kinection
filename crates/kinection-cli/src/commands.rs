@@ -1234,7 +1234,10 @@ pub fn cmd_route_tune(
     target_length: Option<f64>,
     max_amplitude: f64,
     pitch: f64,
+    min_gap_factor: f64,
+    exact: bool,
     want_render: bool,
+    mcp_mode: bool,
 ) -> CommandResult {
     let mut board = match BoardState::load_from_path(board_path) {
         Ok(b) => b,
@@ -1246,6 +1249,8 @@ pub fn cmd_route_tune(
         target_length_mm: target_length,
         max_amplitude_mm: max_amplitude,
         pitch_mm: pitch,
+        min_gap_factor,
+        exact,
     };
     match tune_lengths(&mut board, &cfg) {
         Ok(rep) => {
@@ -1253,12 +1258,17 @@ pub fn cmd_route_tune(
                 return CommandResult::err(e.to_string());
             }
             let img = maybe_render_preview(&board, want_render, Vec::new(), None);
+            let mut msg = format!(
+                "Tuned {} net(s) (max skew after: {:.3} mm)",
+                rep.entries.len(),
+                rep.max_skew_after_mm
+            );
+            for d in &rep.diagnostics {
+                msg.push('\n');
+                msg.push_str(&d.format_agent_line(mcp_mode));
+            }
             CommandResult::ok(
-                format!(
-                    "Tuned {} net(s) (max skew after: {:.3} mm)",
-                    rep.entries.len(),
-                    rep.max_skew_after_mm
-                ),
+                msg,
                 serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null),
             )
             .with_image(img)

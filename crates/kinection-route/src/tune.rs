@@ -1,6 +1,6 @@
 use crate::RouteError;
 use crate::geom_util::{CachedOutline, build_net_clearance_map, is_track_segment_clean};
-use kinection_model::geom::segment_to_segment_distance;
+use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
 use kinection_model::{
     BoardState, Diagnostic, Point2D, TrackSegment, WorldPad, codes, deterministic_uuid,
     is_octilinear, round4,
@@ -17,7 +17,21 @@ pub struct TuneConfig {
     pub target_length_mm: Option<f64>,
     pub max_amplitude_mm: f64,
     pub pitch_mm: f64,
+    /// Minimum edge-to-edge gap between opposing meander legs, in multiples of track width
+    /// (3W by default to limit self-coupling).
+    #[serde(default = "default_min_gap_factor")]
+    pub min_gap_factor: f64,
+    /// Match every net to the target exactly instead of stopping inside the skew band.
+    #[serde(default)]
+    pub exact: bool,
 }
+
+fn default_min_gap_factor() -> f64 {
+    3.0
+}
+
+/// Maximum tooth height-to-width ratio before the required delay is spread over more teeth.
+const MAX_TOOTH_ASPECT: f64 = 1.0;
 
 impl Default for TuneConfig {
     fn default() -> Self {
@@ -27,6 +41,8 @@ impl Default for TuneConfig {
             target_length_mm: None,
             max_amplitude_mm: 3.0,
             pitch_mm: 0.60,
+            min_gap_factor: default_min_gap_factor(),
+            exact: false,
         }
     }
 }
@@ -88,7 +104,26 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
         .collect();
 
     let max_before = before_lengths.iter().copied().fold(0.0_f64, f64::max);
-    let target_mm = round4(cfg.target_length_mm.unwrap_or(max_before));
+
+    // Skew tolerance band: unless `exact`, nets already within the governing skew group's
+    // `max_skew_mm` of the longest net are left untouched, and short nets are tuned only to the
+    // middle of the band rather than all the way to the longest net.
+    let band_skew = if cfg.exact || cfg.target_length_mm.is_some() {
+        None
+    } else {
+        governing_skew_mm(board, &target_nets, cfg.skew_group.as_deref())
+    };
+    let (target_mm, accept_from_mm) = match band_skew {
+        Some(skew) if skew > 0.0 => (
+            round4(max_before - 0.5 * skew),
+            round4(max_before - 0.85 * skew),
+        ),
+        _ => {
+            let t = round4(cfg.target_length_mm.unwrap_or(max_before));
+            (t, t - 0.005)
+        }
+    };
+    let mut diagnostics_extra: Vec<Diagnostic> = Vec::new();
 
     let outline = CachedOutline::from_board_outline(&board.outline);
     let all_pads = board.world_pads();
@@ -97,7 +132,7 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
     let tol = 0.005;
     for (ni, net_name) in target_nets.iter().enumerate() {
         let mut current_len = before_lengths[ni];
-        if current_len >= target_mm - tol {
+        if current_len >= accept_from_mm {
             continue;
         }
         let Some(net_def) = board.find_net(net_name).cloned() else {
@@ -130,6 +165,19 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
                 .map(|(idx, _)| idx);
 
             let Some(seg_idx) = candidate_idx else {
+                let locked_any = board.tracks.iter().any(|t| t.net == *net_name && t.locked);
+                let unlocked_any = board.tracks.iter().any(|t| t.net == *net_name && !t.locked);
+                if locked_any && !unlocked_any {
+                    diagnostics_extra.push(
+                        Diagnostic::warning(
+                            codes::LENGTH_LIMIT_EXCEEDED,
+                            format!(
+                                "Net '{net_name}' could not be tuned: all of its track segments are locked (run 'route-unlock' first); length {current_len:.3} mm vs target {target_mm:.3} mm"
+                            ),
+                        )
+                        .with_nets([net_name.clone()]),
+                    );
+                }
                 break;
             };
             let orig_seg = board.tracks[seg_idx].clone();
@@ -146,6 +194,7 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
                 needed,
                 cfg.max_amplitude_mm,
                 cfg.pitch_mm,
+                cfg.min_gap_factor,
             ) {
                 let new_segs = points_to_meander_segments(&orig_seg, &replacement_pts);
                 for ns in &new_segs {
@@ -182,13 +231,37 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
         0.0
     };
 
-    let diagnostics = collect_length_and_skew_diagnostics(board, &target_nets, cfg);
+    let mut diagnostics = collect_length_and_skew_diagnostics(board, &target_nets, cfg);
+    diagnostics.extend(diagnostics_extra);
 
     Ok(TuneReport {
         entries,
         max_skew_after_mm,
         diagnostics,
     })
+}
+
+/// `max_skew_mm` of the skew group governing `nets`: the explicitly requested group, or the
+/// single board skew group that contains every target net.
+fn governing_skew_mm(board: &BoardState, nets: &[String], explicit: Option<&str>) -> Option<f64> {
+    if let Some(name) = explicit {
+        return board
+            .rules
+            .skew_groups
+            .iter()
+            .find(|g| g.name == name)
+            .map(|g| g.max_skew_mm);
+    }
+    board
+        .rules
+        .skew_groups
+        .iter()
+        .filter(|g| {
+            let members = board.select_nets(&g.nets);
+            nets.iter().all(|n| members.contains(n))
+        })
+        .map(|g| g.max_skew_mm)
+        .reduce(f64::min)
 }
 
 fn coalesce_unlocked_net_segments(board: &mut BoardState, net_name: &str) {
@@ -266,6 +339,7 @@ fn build_clean_meander_for_segment(
     needed_delta: f64,
     max_amplitude_mm: f64,
     pitch_cfg_mm: f64,
+    min_gap_factor: f64,
 ) -> Option<Vec<Point2D>> {
     let total_len = seg.length_mm();
     let base_margin = if total_len > 6.0 {
@@ -291,24 +365,32 @@ fn build_clean_meander_for_segment(
         )
     };
 
-    // Minimum centerline separation between adjacent vertical meander legs
-    let min_leg_sep = seg.width_mm + net_clr + 0.04;
+    // Minimum centerline separation between opposing meander legs: at least `min_gap_factor`
+    // track widths of copper-to-copper gap (3W default) to limit self-coupling.
+    let min_leg_sep = (seg.width_mm * (1.0 + min_gap_factor.max(0.0)))
+        .max(seg.width_mm + net_clr + 0.04);
     let tooth_half_pitch = pitch_cfg_mm.max(min_leg_sep);
 
     // Probe both lateral sides (+1.0 and -1.0) and also try smaller amplitudes to pick the cleanest fit
     let mut best_pts: Option<(f64, Vec<Point2D>)> = None;
 
     for side in [1.0_f64, -1.0_f64] {
-        // Case 1: Tiny delta -> single 45-degree V-jog `(s0, 0) -> (s0 + h, side*h) -> (s0 + 2h, 0)`
-        // Added length of V-jog is `2 * (SQRT_2 - 1) * h`.
+        // Case 1: Small delta -> single 45-degree trapezoid bump
+        // `(s0, 0) -> (s0 + h, side*h) -> (s0 + h + f, side*h) -> (s0 + 2h + f, 0)`.
+        // Every corner turns 45 degrees (no 90-degree apex); added length is `2 * (SQRT_2 - 1) * h`.
         let h_vjog = needed_delta / (2.0 * (SQRT_2 - 1.0));
-        if h_vjog > 0.002 && h_vjog <= max_amplitude_mm && 2.0 * h_vjog <= usable_span {
-            let s0 = end_margin + (usable_span - 2.0 * h_vjog) * 0.5;
+        let flat = min_leg_sep;
+        if h_vjog > 0.002
+            && h_vjog <= max_amplitude_mm.min(1.5)
+            && 2.0 * h_vjog + flat <= usable_span
+        {
+            let s0 = end_margin + (usable_span - 2.0 * h_vjog - flat) * 0.5;
             let pts = vec![
                 seg.start.round4(),
                 to_world(s0, 0.0),
                 to_world(s0 + h_vjog, side * h_vjog),
-                to_world(s0 + 2.0 * h_vjog, 0.0),
+                to_world(s0 + h_vjog + flat, side * h_vjog),
+                to_world(s0 + 2.0 * h_vjog + flat, 0.0),
                 seg.end.round4(),
             ];
             if validate_meander_polyline(
@@ -331,8 +413,9 @@ fn build_clean_meander_for_segment(
         // Tooth geometry:
         // Chamfer `c`, tooth axial width `w_tooth = max(tooth_half_pitch, min_leg_sep + 2*c, 4*c)`,
         // gap between teeth `g_sep = max(tooth_half_pitch, min_leg_sep - 2*c)`.
-        let c_nom = (0.15_f64).min(min_leg_sep * 0.35);
-        for &c in &[c_nom, 0.0] {
+        // 45-degree chamfered teeth only: unchamfered 90-degree hairpins are never generated.
+        let c_nom = (0.15_f64).min(min_leg_sep * 0.35).max(seg.width_mm * 0.5);
+        for &c in &[c_nom] {
             let w_tooth = tooth_half_pitch.max(min_leg_sep + 2.0 * c).max(4.0 * c + 0.05);
             let g_sep = (min_leg_sep - 2.0 * c).max(0.08).max(tooth_half_pitch - 2.0 * c);
             let k_max = ((usable_span + g_sep) / (w_tooth + g_sep)).floor() as usize;
@@ -385,8 +468,19 @@ fn build_clean_meander_for_segment(
                 continue;
             }
 
-            // Pick smallest tooth count `k <= k_max` that can supply `needed_delta` (or `k_max` if capped)
-            let k_needed = ((needed_delta / max_per_tooth).ceil() as usize).clamp(1, k_max);
+            // Pick the smallest tooth count that supplies `needed_delta` while keeping each tooth's
+            // height within MAX_TOOTH_ASPECT x its width, spreading delay over gentler waves.
+            let k_min = ((needed_delta / max_per_tooth).ceil() as usize).clamp(1, k_max);
+            let h_cap = (MAX_TOOTH_ASPECT * w_tooth).max(2.0 * c + 0.05);
+            let mut k_needed = k_max;
+            for k in k_min..=k_max {
+                let dpt = needed_delta / (k as f64);
+                let h = (dpt + 4.0 * (2.0 - SQRT_2) * c) * 0.5;
+                if h <= h_cap {
+                    k_needed = k;
+                    break;
+                }
+            }
             let delta_per_tooth = (needed_delta / (k_needed as f64)).min(max_per_tooth);
             let h_exact = (delta_per_tooth + 4.0 * (2.0 - SQRT_2) * c) * 0.5;
             if h_exact < 2.0 * c + 0.005 {
@@ -546,20 +640,22 @@ fn validate_meander_polyline(
             }
         }
 
-        // Avoid folding over OTHER existing segments of the same net (except touching at orig endpoints)
-        for (idx, other) in board.tracks.iter().enumerate() {
-            if idx == orig_seg_idx || other.net != orig_seg.net || other.layer != orig_seg.layer {
-                continue;
-            }
-            let touches_orig_end = (i == 0 && (a.dist(other.start) < 1e-3 || a.dist(other.end) < 1e-3))
-                || (i + 2 == pts.len() && (b.dist(other.start) < 1e-3 || b.dist(other.end) < 1e-3));
-            if touches_orig_end {
-                continue;
-            }
-            if segment_to_segment_distance(a, b, other.start, other.end)
-                < (orig_seg.width_mm + other.width_mm) * 0.5 + net_clr - 1e-4
-            {
-                return false;
+        // Avoid folding newly displaced meander legs over OTHER existing segments of the same net.
+        // Sub-segments lying strictly on `orig_seg` itself (the unchanged lead-in/lead-out tails)
+        // cannot introduce any new proximity to existing same-net corners/chamfers.
+        let on_orig_seg = point_to_segment_distance(a, orig_seg.start, orig_seg.end) < 1e-4
+            && point_to_segment_distance(b, orig_seg.start, orig_seg.end) < 1e-4;
+        if !on_orig_seg {
+            for (idx, other) in board.tracks.iter().enumerate() {
+                if idx == orig_seg_idx || other.net != orig_seg.net || other.layer != orig_seg.layer
+                {
+                    continue;
+                }
+                if segment_to_segment_distance(a, b, other.start, other.end)
+                    < (orig_seg.width_mm + other.width_mm) * 0.5 + net_clr - 1e-4
+                {
+                    return false;
+                }
             }
         }
     }

@@ -385,6 +385,12 @@ pub enum Commands {
         /// Meander tooth pitch in mm
         #[arg(long, default_value_t = 0.8)]
         pitch: f64,
+        /// Minimum copper gap between opposing meander legs in multiples of track width
+        #[arg(long, default_value_t = 3.0)]
+        min_gap_factor: f64,
+        /// Match every net to the target length exactly instead of stopping within max_skew
+        #[arg(long)]
+        exact: bool,
         #[arg(long)]
         render: bool,
         #[arg(long)]
@@ -933,6 +939,8 @@ fn execute_command(
             target_length,
             max_amplitude,
             pitch,
+            min_gap_factor,
+            exact,
             render,
             json,
         } => (
@@ -943,7 +951,10 @@ fn execute_command(
                 target_length,
                 max_amplitude,
                 pitch,
+                min_gap_factor,
+                exact,
                 render,
+                mcp_mode,
             ),
             json,
         ),
