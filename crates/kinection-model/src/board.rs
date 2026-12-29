@@ -1,6 +1,7 @@
 use crate::geom::{
     is_octilinear, normalize_angle_deg, oriented_rect_polygon, point_in_polygon,
-    point_to_segment_distance, round4, BoardFrame, Contour, Point2D, Rect2D,
+    point_to_segment_distance, polygon_to_polygon_distance, round4, BoardFrame, Contour, Point2D,
+    Rect2D,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -841,6 +842,35 @@ impl WorldPad {
             _ => dx <= self.size_w * 0.5 + extra_tol && dy <= self.size_h * 0.5 + extra_tol,
         }
     }
+
+    pub fn overlaps_copper(&self, other: &Self) -> bool {
+        let Some(layer) = self
+            .copper_layers
+            .iter()
+            .find(|l| other.copper_layers.contains(l))
+        else {
+            return false;
+        };
+        if self.bbox().dist_to_rect(other.bbox()) > 1e-3 {
+            return false;
+        }
+        match (self.shape, other.shape) {
+            (PadShape::Circle, PadShape::Circle) => {
+                let r1 = self.size_w.min(self.size_h) * 0.5;
+                let r2 = other.size_w.min(other.size_h) * 0.5;
+                self.center.dist(other.center) <= r1 + r2 + 1e-3
+            }
+            (PadShape::Circle, _) => {
+                let r1 = self.size_w.min(self.size_h) * 0.5;
+                other.touches_point_on_layer(self.center, layer, r1 + 1e-3)
+            }
+            (_, PadShape::Circle) => {
+                let r2 = other.size_w.min(other.size_h) * 0.5;
+                self.touches_point_on_layer(other.center, layer, r2 + 1e-3)
+            }
+            _ => polygon_to_polygon_distance(&self.polygon(), &other.polygon()) <= 1e-3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1110,7 +1140,15 @@ impl BoardState {
             let mapped_layers: Vec<String> =
                 pad.layers.iter().map(|l| pl.map_layer(l)).collect();
             let copper_layers = self.stackup.expand_pad_layers(&mapped_layers);
-            let net = comp.net_for_pad(&pad.number).map(str::to_string);
+            // Exclude non-copper, non-drilled apertures (e.g. `F.Paste` split stencil pads on QFN EP).
+            if copper_layers.is_empty() && pad.drill_mm.is_none() {
+                continue;
+            }
+            let net = if copper_layers.is_empty() {
+                None
+            } else {
+                comp.net_for_pad(&pad.number).map(str::to_string)
+            };
             out.push(WorldPad {
                 component_path: comp.path.clone(),
                 component_ref: comp.refdes.clone(),
@@ -1172,8 +1210,50 @@ impl BoardState {
                 }
             }
         }
-        let total_pads = net_def.pads.len();
         let placed_pads = net_pads.len();
+        let mut total_pads = 0usize;
+        let mut seen_pad_refs: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for pr in &net_def.pads {
+            if !seen_pad_refs.insert((pr.component_path.as_str(), pr.pad_number.as_str())) {
+                continue;
+            }
+            let comp_opt = self
+                .find_component(&pr.component_path)
+                .or_else(|| self.find_component(&pr.component_ref));
+            match comp_opt {
+                Some(comp) if comp.placement.is_some() => {
+                    let count = net_pads
+                        .iter()
+                        .filter(|wp| {
+                            wp.component_path == comp.path && wp.pad_number == pr.pad_number
+                        })
+                        .count();
+                    total_pads += count.max(1);
+                }
+                Some(comp) => {
+                    let fp_copper_count = self
+                        .footprints
+                        .get(&comp.footprint_id)
+                        .map(|fp| {
+                            fp.pads
+                                .iter()
+                                .filter(|p| {
+                                    p.number == pr.pad_number
+                                        && p.layers
+                                            .iter()
+                                            .any(|l| l == "*.Cu" || l.ends_with(".Cu"))
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    total_pads += fp_copper_count.max(1);
+                }
+                None => {
+                    total_pads += 1;
+                }
+            }
+        }
+        total_pads = total_pads.max(placed_pads);
 
         let segs: Vec<&TrackSegment> = self.tracks.iter().filter(|s| s.net == net_name).collect();
         let vias: Vec<&Via> = self.vias.iter().filter(|v| v.net == net_name).collect();
@@ -1192,6 +1272,15 @@ impl BoardState {
         let mut uf = DisjointSet::new(total_nodes);
 
         let touch_tol = 0.05;
+
+        // 0. Pads <-> Pads (direct physical copper overlap, e.g. QFN exposed pad + embedded thermal vias)
+        for i in 0..p_len {
+            for j in (i + 1)..p_len {
+                if net_pads[i].overlaps_copper(&net_pads[j]) {
+                    uf.union(i, j);
+                }
+            }
+        }
 
         // 1. Pads <-> Segments
         for (pi, pad) in net_pads.iter().enumerate() {

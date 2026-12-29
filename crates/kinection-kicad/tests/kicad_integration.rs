@@ -982,3 +982,219 @@ fn test_sync_from_kicad_netlist_end_to_end() {
     assert_eq!(board.find_net("GND").unwrap().role, NetRole::Pour);
     assert_eq!(board.find_net("VDD").unwrap().role, NetRole::Power);
 }
+
+#[test]
+fn test_rp2350b_multipad_paste_usb_c_null_value_and_lowercase_mpn() {
+    let tmp = TempDir::new().unwrap();
+    let pretty_dir = tmp.path().join("Custom.pretty");
+    fs::create_dir_all(&pretty_dir).unwrap();
+
+    // 1. RP2350B-like QFN with uppercase `(property "MPN" "")`, 1 signal pad "1",
+    //    1 exposed copper pad "81", 2 `F.Paste`-only split pads "81", and 2 embedded `*.Cu` thermal via pads "81".
+    let qfn_mod = r#"(footprint "RP2350B_QFN_Mock"
+        (version 20241229)
+        (generator "pcbnew")
+        (layer "F.Cu")
+        (property "Reference" "REF**" (at 0 -4 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+        (property "Value" "RP2350B_QFN_Mock" (at 0 4 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+        (property "MPN" "OLD_MPN" (at 0 0 0) (layer "F.Fab") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+        (attr smd)
+        (fp_rect (start -3 -3) (end 3 3) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (pad "1" smd rect (at -2.5 0) (size 0.8 0.3) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "81" smd rect (at 0 0) (size 3.4 3.4) (layers "F.Cu" "F.Mask"))
+        (pad "81" smd rect (at -0.8 -0.8) (size 1.1 1.1) (layers "F.Paste"))
+        (pad "81" smd rect (at 0.8 0.8) (size 1.1 1.1) (layers "F.Paste"))
+        (pad "81" thru_hole circle (at -0.8 0.8) (size 0.5 0.5) (drill 0.2) (layers "*.Cu" "*.Mask"))
+        (pad "81" thru_hole circle (at 0.8 -0.8) (size 0.5 0.5) (drill 0.2) (layers "*.Cu" "*.Mask"))
+    )"#;
+    fs::write(pretty_dir.join("RP2350B_QFN_Mock.kicad_mod"), qfn_mod).unwrap();
+
+    // 2. USB-C-like connector with two separated `F.Cu` pads sharing number "A4",
+    //    two separated `*.Cu` shield pads sharing number "S1", and an unplated `np_thru_hole` alignment pin.
+    let usbc_mod = r#"(footprint "USBC_Mock"
+        (version 20241229)
+        (generator "pcbnew")
+        (layer "F.Cu")
+        (property "Reference" "REF**" (at 0 -4 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+        (property "Value" "USBC_Mock" (at 0 4 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+        (attr smd)
+        (fp_rect (start -4 -3) (end 4 3) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (pad "" np_thru_hole circle (at 0 -1.5) (size 0.65 0.65) (drill 0.65) (layers "*.Mask"))
+        (pad "A4" smd rect (at -1.5 1.0) (size 0.6 1.0) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "A4" smd rect (at 1.5 1.0) (size 0.6 1.0) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "S1" thru_hole circle (at -3.0 0.0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu" "*.Mask"))
+        (pad "S1" thru_hole circle (at 3.0 0.0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu" "*.Mask"))
+    )"#;
+    fs::write(pretty_dir.join("USBC_Mock.kicad_mod"), usbc_mod).unwrap();
+
+    fs::write(
+        tmp.path().join("fp-lib-table"),
+        "(fp_lib_table\n  (lib (name \"Custom\")(type \"KiCad\")(uri \"${KIPRJMOD}/Custom.pretty\")(options \"\")(descr \"\"))\n)\n",
+    )
+    .unwrap();
+
+    let search = FootprintSearchConfig {
+        project_dir: Some(tmp.path().to_path_buf()),
+        fp_lib_table: Some(tmp.path().join("fp-lib-table")),
+        ..Default::default()
+    };
+
+    // IR uses `"value": null` (exact `kinema ir --json` output when `value` is omitted)
+    let ir = serde_json::json!({
+        "top_module": "TscCompat",
+        "components": [
+            {
+                "path": "MCU.U1",
+                "module_name": "RP2350B",
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "refdes": "U1",
+                "footprint": "Custom:RP2350B_QFN_Mock",
+                "mpn": "RP2350B",
+                "value": null
+            },
+            {
+                "path": "USB.J1",
+                "module_name": "USB_C_Receptacle",
+                "uuid": "22222222-2222-4222-8222-222222222222",
+                "refdes": "J1",
+                "footprint": "Custom:USBC_Mock",
+                "mpn": "TYPE-C-31-M-12",
+                "value": null
+            }
+        ],
+        "nets": [
+            {
+                "name": "VBUS_SIG",
+                "pads": [
+                    { "component_path": "MCU.U1", "component_ref": "U1", "pad_number": "1" },
+                    { "component_path": "USB.J1", "component_ref": "J1", "pad_number": "A4" }
+                ]
+            },
+            {
+                "name": "GND",
+                "pads": [
+                    { "component_path": "MCU.U1", "component_ref": "U1", "pad_number": "81" },
+                    { "component_path": "USB.J1", "component_ref": "J1", "pad_number": "S1" }
+                ]
+            }
+        ]
+    });
+
+    let mut board = BoardState::new(
+        "tsc_compat",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline = BoardOutline {
+        outer: Contour::rect(0.0, 0.0, 40.0, 25.0),
+        cutouts: Vec::new(),
+    };
+
+    sync_board_from_ir(&mut board, &ir.to_string(), None, &search).expect("sync null-value IR");
+    assert_eq!(board.find_component("MCU.U1").unwrap().value, "RP2350B");
+    assert_eq!(
+        board.find_component("USB.J1").unwrap().value,
+        "TYPE-C-31-M-12"
+    );
+
+    // Before placement: GND has 3 copper pads on U1.81 + 2 copper pads on J1.S1 = 5 total copper pads
+    let gnd_unplaced = board.net_connectivity("GND");
+    assert_eq!(gnd_unplaced.total_pads, 5);
+    assert_eq!(gnd_unplaced.placed_pads, 0);
+    assert!(!gnd_unplaced.is_fully_routed());
+
+    // Place U1 at (12, 12) and J1 at (28, 12)
+    board.find_component_mut("MCU.U1").unwrap().placement =
+        Some(Placement::new(12.0, 12.0, 0.0, ComponentSide::Front));
+    board.find_component_mut("USB.J1").unwrap().placement =
+        Some(Placement::new(28.0, 12.0, 0.0, ComponentSide::Front));
+
+    // Verify F.Paste-only pads are excluded from WorldPads, while overlapping EP + thermal vias coalesce into 1 cluster!
+    let u1_wps = board.component_world_pads(board.find_component("MCU.U1").unwrap());
+    assert_eq!(
+        u1_wps.len(),
+        4,
+        "expected 1 sig + 1 EP + 2 thermal vias (excluding 2 F.Paste pads)"
+    );
+    let gnd_placed = board.net_connectivity("GND");
+    assert_eq!(gnd_placed.total_pads, 5);
+    assert_eq!(gnd_placed.placed_pads, 5);
+    // U1.81's 3 overlapping pads form 1 cluster, plus J1.S1's 2 separated pads = 3 clusters!
+    assert_eq!(gnd_placed.pad_clusters.len(), 3);
+    assert!(!gnd_placed.is_fully_routed());
+
+    // VBUS_SIG has U1.1 (9.5, 12.0) and J1.A4 x 2 at (26.5, 11.0) and (29.5, 11.0)
+    let vbus_placed = board.net_connectivity("VBUS_SIG");
+    assert_eq!(vbus_placed.total_pads, 3);
+    assert_eq!(vbus_placed.placed_pads, 3);
+    assert_eq!(vbus_placed.pad_clusters.len(), 3);
+    assert!(!vbus_placed.is_fully_routed());
+
+    // Route VBUS_SIG across U1.1 -> J1.A4(left) -> J1.A4(right) on F.Cu
+    for (id, a, b) in [
+        ("v1", Point2D::new(9.5, 12.0), Point2D::new(9.5, 16.0)),
+        ("v2", Point2D::new(9.5, 16.0), Point2D::new(26.5, 16.0)),
+        ("v3", Point2D::new(26.5, 16.0), Point2D::new(26.5, 11.0)),
+        ("v4", Point2D::new(26.5, 11.0), Point2D::new(29.5, 11.0)),
+    ] {
+        board.tracks.push(TrackSegment {
+            id: id.into(),
+            net: "VBUS_SIG".into(),
+            layer: "F.Cu".into(),
+            width_mm: 0.25,
+            start: a,
+            end: b,
+            provenance: Provenance::Manual,
+            locked: false,
+        });
+    }
+
+    // Pour GND on B.Cu so U1.81's thru-hole thermal vias and both J1.S1 thru-hole shield pads connect cleanly!
+    board.zones.push(CopperZone {
+        id: "gnd_b".into(),
+        name: "GND_B".into(),
+        net: "GND".into(),
+        layer: "B.Cu".into(),
+        priority: 0,
+        clearance_mm: 0.25,
+        min_thickness_mm: 0.2,
+        thermal_gap_mm: 0.3,
+        thermal_bridge_width_mm: 0.3,
+        polygon: Rect2D::new(1.0, 1.0, 39.0, 24.0).to_polygon(),
+    });
+
+    assert!(board.net_connectivity("VBUS_SIG").is_fully_routed());
+    assert!(board.net_connectivity("GND").is_fully_routed());
+
+    let pcb_text = export_kicad_pcb(&board).expect("export pcb");
+    // Must export lowercase `(property "mpn" "RP2350B"` and `(property "mpn" "TYPE-C-31-M-12"`
+    assert!(
+        pcb_text.contains("(property \"mpn\" \"RP2350B\""),
+        "missing lowercase mpn for RP2350B in:\n{pcb_text}"
+    );
+    assert!(
+        pcb_text.contains("(property \"mpn\" \"TYPE-C-31-M-12\""),
+        "missing lowercase mpn for USB-C in:\n{pcb_text}"
+    );
+    assert!(
+        !pcb_text.contains("(property \"MPN\""),
+        "uppercase MPN property leaked into PCB export"
+    );
+
+    // Run real `kicad-cli pcb drc --refill-zones`: if F.Paste split pads had `(net ...)` attached,
+    // or if multi-pads weren't connected, KiCad DRC would fail with unconnected items!
+    let pcb_path = tmp.path().join("tsc_compat.kicad_pcb");
+    let (pro_json, dru_text) = export_kicad_pro_and_dru(&board).unwrap();
+    fs::write(tmp.path().join("tsc_compat.kicad_pro"), pro_json).unwrap();
+    fs::write(tmp.path().join("tsc_compat.kicad_dru"), dru_text).unwrap();
+    write_kicad_pcb(&board, &pcb_path).unwrap();
+
+    let drc = run_kicad_drc(&board, &pcb_path, true).expect("run real kicad-cli pcb drc");
+    assert!(
+        drc.passed,
+        "expected 0 KiCad DRC violations on multi-pad + F.Paste board, got: {:#?}",
+        drc.diagnostics
+    );
+    assert_eq!(drc.violation_count, 0);
+    assert_eq!(drc.unconnected_count, 0);
+}

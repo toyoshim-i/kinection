@@ -51,14 +51,30 @@ pub struct FlatComponent {
     pub footprint: String,
     #[serde(default)]
     pub mpn: Option<String>,
-    #[serde(default)]
-    pub value: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_num")]
+    pub value: Option<String>,
     #[serde(default)]
     pub dnp: bool,
     #[serde(default, deserialize_with = "deserialize_string_map")]
     pub properties: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_component_pads")]
     pub pads: Vec<FlatComponentPad>,
+}
+
+impl FlatComponent {
+    /// Resolve display/equivalence value matching Kinema's `value.or(mpn).unwrap_or(module_name)`.
+    pub fn resolved_value(&self) -> String {
+        self.value
+            .clone()
+            .or_else(|| self.mpn.clone())
+            .unwrap_or_else(|| {
+                if !self.module_name.is_empty() {
+                    self.module_name.clone()
+                } else {
+                    self.refdes.clone()
+                }
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,8 +764,9 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
             };
             let value = comp_node
                 .child_str("value")
-                .unwrap_or("")
-                .to_string();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let footprint = comp_node
                 .child_str("footprint")
                 .unwrap_or("")
@@ -1221,6 +1238,7 @@ fn sync_board_with_parsed_ir(
             flat_comp.uuid.trim().to_string()
         };
         let fp_id = flat_comp.footprint.trim().to_string();
+        let resolved_val = flat_comp.resolved_value();
         let pads: Vec<ComponentPadBinding> = comp_pads_map
             .remove(&flat_comp.path)
             .map(|m| m.into_values().collect())
@@ -1238,7 +1256,7 @@ fn sync_board_with_parsed_ir(
             let metadata_changed = old_comp.path != flat_comp.path
                 || old_comp.module_name != flat_comp.module_name
                 || old_comp.refdes != flat_comp.refdes
-                || old_comp.value != flat_comp.value
+                || old_comp.value != resolved_val
                 || fp_changed
                 || old_comp.mpn != flat_comp.mpn
                 || old_comp.dnp != flat_comp.dnp
@@ -1317,7 +1335,7 @@ fn sync_board_with_parsed_ir(
                 path: flat_comp.path.clone(),
                 module_name: flat_comp.module_name.clone(),
                 refdes: flat_comp.refdes.clone(),
-                value: flat_comp.value.clone(),
+                value: resolved_val,
                 footprint_id: fp_id,
                 mpn: flat_comp.mpn.clone(),
                 dnp: flat_comp.dnp,
@@ -1335,7 +1353,7 @@ fn sync_board_with_parsed_ir(
                 path: flat_comp.path.clone(),
                 module_name: flat_comp.module_name.clone(),
                 refdes: flat_comp.refdes.clone(),
-                value: flat_comp.value.clone(),
+                value: resolved_val,
                 footprint_id: fp_id,
                 mpn: flat_comp.mpn.clone(),
                 dnp: flat_comp.dnp,

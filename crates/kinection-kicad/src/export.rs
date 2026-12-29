@@ -823,6 +823,7 @@ fn transform_raw_kicad_mod(
                     }
                     k if k.eq_ignore_ascii_case("MPN") => {
                         seen_mpn = true;
+                        set_first_arg_str(&mut node, "mpn");
                         if let Some(mpn) = &comp.mpn {
                             set_second_arg_str(&mut node, mpn);
                         }
@@ -953,11 +954,13 @@ fn transform_raw_kicad_mod(
             &deterministic_uuid(&["fp-prop", &comp.uuid, "Footprint"]),
         ));
     }
+    let mut emitted_mpn = seen_mpn;
     if !seen_mpn {
         if let Some(mpn) = &comp.mpn {
             if !mpn.is_empty() {
+                emitted_mpn = true;
                 extra_props.push(make_property_node(
-                    "MPN",
+                    "mpn",
                     mpn,
                     0.0,
                     0.0,
@@ -965,18 +968,25 @@ fn transform_raw_kicad_mod(
                     &fab_layer,
                     true,
                     is_back,
-                    &deterministic_uuid(&["fp-prop", &comp.uuid, "MPN"]),
+                    &deterministic_uuid(&["fp-prop", &comp.uuid, "mpn"]),
                 ));
             }
         }
     }
     for (k, v) in &comp.properties {
+        let is_mpn_key = k.eq_ignore_ascii_case("mpn");
         let skip = matches!(k.as_str(), "Reference" | "Value" | "Footprint")
             || seen_custom_props.contains(k)
-            || (k.eq_ignore_ascii_case("MPN") && seen_mpn);
+            || (is_mpn_key && emitted_mpn);
         if !skip {
+            let prop_key = if is_mpn_key {
+                emitted_mpn = true;
+                "mpn"
+            } else {
+                k.as_str()
+            };
             extra_props.push(make_property_node(
-                k,
+                prop_key,
                 v,
                 0.0,
                 0.0,
@@ -984,7 +994,7 @@ fn transform_raw_kicad_mod(
                 &fab_layer,
                 true,
                 is_back,
-                &deterministic_uuid(&["fp-prop", &comp.uuid, "custom", k]),
+                &deterministic_uuid(&["fp-prop", &comp.uuid, "custom", prop_key]),
             ));
         }
     }
@@ -1095,10 +1105,12 @@ fn synthesize_footprint_node(
         &deterministic_uuid(&["synth-prop", &comp.uuid, "Footprint"]),
     ));
 
+    let mut emitted_mpn = false;
     if let Some(mpn) = &comp.mpn {
         if !mpn.is_empty() {
+            emitted_mpn = true;
             items.push(make_property_node(
-                "MPN",
+                "mpn",
                 mpn,
                 0.0,
                 0.0,
@@ -1106,14 +1118,23 @@ fn synthesize_footprint_node(
                 &fab_layer,
                 true,
                 is_back,
-                &deterministic_uuid(&["synth-prop", &comp.uuid, "MPN"]),
+                &deterministic_uuid(&["synth-prop", &comp.uuid, "mpn"]),
             ));
         }
     }
     for (k, v) in &comp.properties {
-        if !matches!(k.as_str(), "Reference" | "Value" | "Footprint") {
+        let is_mpn_key = k.eq_ignore_ascii_case("mpn");
+        let skip = matches!(k.as_str(), "Reference" | "Value" | "Footprint")
+            || (is_mpn_key && emitted_mpn);
+        if !skip {
+            let prop_key = if is_mpn_key {
+                emitted_mpn = true;
+                "mpn"
+            } else {
+                k.as_str()
+            };
             items.push(make_property_node(
-                k,
+                prop_key,
                 v,
                 0.0,
                 0.0,
@@ -1121,7 +1142,7 @@ fn synthesize_footprint_node(
                 &fab_layer,
                 true,
                 is_back,
-                &deterministic_uuid(&["synth-prop", &comp.uuid, "custom", k]),
+                &deterministic_uuid(&["synth-prop", &comp.uuid, "custom", prop_key]),
             ));
         }
     }
@@ -1268,8 +1289,11 @@ fn synthesize_pad_node(
             PadKind::Smd => {
                 mapped_layers.push(pl.side.primary_copper_layer().to_string());
             }
-            PadKind::ThruHole | PadKind::NpThruHole => {
+            PadKind::ThruHole => {
                 mapped_layers.push("*.Cu".to_string());
+            }
+            PadKind::NpThruHole => {
+                mapped_layers.push("*.Mask".to_string());
             }
         }
     }
@@ -1306,7 +1330,10 @@ fn synthesize_pad_node(
         ]));
     }
 
-    if !pad.number.is_empty() {
+    let has_copper = mapped_layers
+        .iter()
+        .any(|l| l == "*.Cu" || l.ends_with(".Cu"));
+    if has_copper && !pad.number.is_empty() {
         if let Some(net_name) = comp.net_for_pad(&pad.number) {
             if let Some(&code) = net_codes.get(net_name) {
                 pad_items.push(Sexpr::list(vec![
@@ -1448,15 +1475,29 @@ fn transform_pad_node(
     is_back: bool,
     net_codes: &BTreeMap<String, usize>,
 ) {
-    // Update `(layers ...)`
+    // Update `(layers ...)` and check whether this pad actually carries copper
+    let mut has_copper = false;
+    let mut had_layers_node = false;
     if let Some(layers_node) = node.find_child_mut("layers") {
+        had_layers_node = true;
         if let Some(l_items) = layers_node.as_list_mut() {
             for tok in l_items.iter_mut().skip(1) {
                 if let Sexpr::Atom { value, .. } = tok {
                     *value = pl.map_layer(value);
+                    if value == "*.Cu" || value.ends_with(".Cu") {
+                        has_copper = true;
+                    }
                 }
             }
         }
+    }
+    if !had_layers_node {
+        let pad_kind = node
+            .as_list()
+            .and_then(|l| l.get(2))
+            .and_then(Sexpr::as_atom)
+            .unwrap_or("");
+        has_copper = pad_kind != "np_thru_hole";
     }
 
     // Transform `(at lx ly [angle])` -> mirrored `ly` + absolute world angle
@@ -1492,10 +1533,10 @@ fn transform_pad_node(
         }
     }
 
-    // Remove any existing `(net ...)` and attach connected net if any
+    // Remove any existing `(net ...)` and attach connected net only to copper-bearing pads
     if let Some(items) = node.as_list_mut() {
         items.retain(|c| !c.is_tagged("net"));
-        if !pad_num.is_empty() {
+        if has_copper && !pad_num.is_empty() {
             if let Some(net_name) = comp.net_for_pad(pad_num) {
                 if let Some(&code) = net_codes.get(net_name) {
                     items.push(Sexpr::list(vec![
@@ -1552,6 +1593,14 @@ fn remap_child_layer(node: &mut Sexpr, pl: Placement) {
             if let Some(Sexpr::Atom { value, .. }) = items.get_mut(1) {
                 *value = pl.map_layer(value);
             }
+        }
+    }
+}
+
+fn set_first_arg_str(node: &mut Sexpr, val: &str) {
+    if let Some(items) = node.as_list_mut() {
+        if items.len() > 1 {
+            items[1] = Sexpr::str(val);
         }
     }
 }

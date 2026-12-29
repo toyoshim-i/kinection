@@ -1565,7 +1565,11 @@ pub fn cmd_inspect(board_path: &Path) -> CommandResult {
     let mut net_lengths = Vec::new();
     for net in &board.nets {
         let conn = board.net_connectivity(&net.name);
-        if conn.track_length_mm > 0.0 || conn.via_count > 0 || net.pads.len() >= 2 {
+        if conn.track_length_mm > 0.0
+            || conn.via_count > 0
+            || net.pads.len() >= 2
+            || conn.total_pads >= 2
+        {
             net_lengths.push(serde_json::json!({
                 "net": net.name,
                 "role": net.role,

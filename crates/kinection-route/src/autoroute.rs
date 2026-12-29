@@ -307,7 +307,10 @@ pub fn auto_route(
         board
             .nets
             .iter()
-            .filter(|n| n.role != NetRole::Pour && n.pads.len() >= 2)
+            .filter(|n| {
+                n.role != NetRole::Pour
+                    && (n.pads.len() >= 2 || board.net_connectivity(&n.name).total_pads >= 2)
+            })
             .map(|n| n.name.clone())
             .collect::<Vec<_>>()
     } else {
@@ -320,7 +323,8 @@ pub fn auto_route(
             .filter(|name| {
                 board.find_net(name).is_some_and(|n| {
                     let exact = cfg.net_patterns.iter().any(|p| p.trim() == name);
-                    n.pads.len() >= 2 && (exact || n.role != NetRole::Pour)
+                    (n.pads.len() >= 2 || board.net_connectivity(&n.name).total_pads >= 2)
+                        && (exact || n.role != NetRole::Pour)
                 })
             })
             .collect()

@@ -49,11 +49,21 @@ pub fn summarize_metrics(state: &BoardState) -> BoardMetrics {
     let mut fully_routed_nets = 0usize;
     let mut unrouted_nets = Vec::new();
     for net in &state.nets {
-        if net.pads.len() < 2 || net.role == NetRole::Pour {
+        if net.role == NetRole::Pour {
+            continue;
+        }
+        let conn = state.net_connectivity(&net.name);
+        if net.pads.len() < 2 && conn.total_pads < 2 {
+            continue;
+        }
+        if net.pads.len() < 2
+            && conn.is_fully_routed()
+            && conn.track_length_mm == 0.0
+            && conn.via_count == 0
+        {
             continue;
         }
         signal_power_nets += 1;
-        let conn = state.net_connectivity(&net.name);
         if conn.is_fully_routed() {
             fully_routed_nets += 1;
         } else {

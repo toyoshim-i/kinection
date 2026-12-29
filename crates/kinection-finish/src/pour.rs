@@ -395,8 +395,13 @@ pub fn apply_copper_pour(
         }
     }
 
-    // 2. Link discrete same-net copper items (pads <-> tracks, pads <-> vias, tracks <-> tracks, tracks <-> vias, vias <-> vias).
+    // 2. Link discrete same-net copper items (pads <-> pads, pads <-> tracks, pads <-> vias, tracks <-> tracks, tracks <-> vias, vias <-> vias).
     for (pi, pad) in net_pads.iter().enumerate() {
+        for (pj, other_pad) in net_pads.iter().enumerate().skip(pi + 1) {
+            if pad.overlaps_copper(other_pad) {
+                uf.union(pad_base + pi, pad_base + pj);
+            }
+        }
         for (si, seg) in net_segs.iter().enumerate() {
             if pad.touches_point_on_layer(seg.start, &seg.layer, seg.width_mm * 0.5 + TOUCH_TOL_MM)
                 || pad.touches_point_on_layer(

@@ -395,6 +395,14 @@ fn cluster_component_pads(
 
     for i in 0..n {
         for j in (i + 1)..n {
+            if pads[i].overlaps_copper(&pads[j]) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+                continue;
+            }
             if pads[i].center.dist(pads[j].center) >= 1.4 {
                 continue;
             }
