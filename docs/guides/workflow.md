@@ -64,7 +64,21 @@ kinection export-kicad -o board.kicad_pcb
 kinection drc --kicad-pcb board.kicad_pcb
 ```
 
-Finally, run `kinema check --strict` to confirm pad-partition equivalence and zero DRC errors.
+Finally, run `kinection audit --json` to verify decoupling return-path loops, differential-pair reference-plane integrity, active pour islands, and 90-degree corners, then run `kinema check --strict` to confirm pad-partition equivalence and zero DRC errors.
+
+## Dense 2-Layer PCB Recipe
+
+For dense 2-layer designs (split `AGND`/`GND` pours, crystals, USB differential pairs, and 0.40 mm QFN packages):
+
+1. **Recommended Sequence**:
+   - Place and `--lock` mechanical anchors and critical clusters first (MCU decoupling ring, crystal, USB/power block).
+   - Route high-priority nets first (differential pairs, crystal, power spines/rings) and lock them; then use `fanout --component <IC> --stagger` if needed, route bus channels with `corridor`, and finish remaining signals.
+   - Apply copper pours with explicit priority (for example, `AGND` at priority `1` over `GND` at priority `0`), run `cleanup` and `silk --auto` (optionally `--hide-unresolved` for dense 0402 clusters), run `audit --json`, then export.
+2. **Ground-Plane Hygiene**:
+   - Avoid routing `B.Cu` signal traces diagonally under QFN exposed pads or crystal areas where they slice decoupling return loops.
+   - Guard sensitive reference-plane regions declaratively with `keepout --router-only` and/or `--allow-nets "MCU.XIN,MCU.XOUT,GND"`; these guards are enforced by the router, fanout, and pours without causing KiCad DRC errors on the protected circuit's own copper.
+3. **Zone Refill Note**:
+   - `export-kicad` automatically runs `kicad-cli pcb drc --refill-zones --save-board` and removes leftover `~*.lck` files when `kicad-cli` is available. If you pass `--no-refill-zones` (or run offline without `kicad-cli`), refill zones manually before Gerber export, DRC, or `kinema check --strict`.
 
 See also:
 - [Placement Exploration & Capacity Estimation](placement.md)
