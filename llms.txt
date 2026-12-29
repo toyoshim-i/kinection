@@ -1,0 +1,31 @@
+# kinection
+
+## Getting Started & Migration
+- [Kinection Overview & Core Principles](guides/overview.md): How Kinection pairs with Kinema to drive headless, agent-native PCB placement and routing.
+
+## Guides & Best Practices
+- [Board Coordinates, Blocks & Constraints](guides/coordinates.md): Board-frame (u, v) conventions, footprint local transforms, placement constraints, and relocatable blocks.
+- [Copper Pours, Silkscreen & KiCad Export](guides/finishing.md): Zone pours, isolated island detection and stitching vias, stub cleanup, silkscreen layout, and KiCad DRC export.
+- [MCP Server Setup & Multimodal Loop](guides/mcp.md): Running kinection as an MCP server with structured JSON diagnostics and inline PNG board previews.
+- [Placement Exploration & Capacity Estimation](guides/placement.md): Auto-placement, manual refinement, decoupling checks, channel capacity scoring, and snapshot comparison.
+- [Steerable Incremental Routing & Autorouter](guides/routing.md): Incremental bus routing, regional layer corridors, fanout, manual/serpentine traces, and bottleneck diagnostics.
+- [End-to-End Physical Layout Workflow](guides/workflow.md): Step-by-step workflow from Kinema IR synchronization through placement, routing, pours, and DRC sign-off.
+
+## Diagnostics & Rules
+- [Attempted to Move Locked Anchor Component](rules/anchor-locked.md): Placement modification targeted a component whose constraint is locked.
+- [Routing Channel Capacity Below Requested Track Demand](rules/channel-capacity-deficit.md): Geometric gap between adjacent obstacles cannot fit the number of ratsnest nets crossing it.
+- [Component Courtyard Overlap](rules/courtyard-overlap.md): Two components on the same board side have intersecting courtyards.
+- [Decoupling Capacitor Exceeds Maximum Supply Pad Distance](rules/decouple-distance-exceeded.md): Bypass capacitor pad is farther than max_distance_mm from its target IC supply pad.
+- [Differential Pair Length Skew or Coupling Violation](rules/diffpair-skew-exceeded.md): Routed differential pair P/N length difference or spacing exceeds its declared tolerance.
+- [Placement Violates Slide or Region Constraint](rules/edge-slide-violation.md): Requested placement lies outside the component's allowed SlideSegment or RegionBox.
+- [Footprint Library or Definition Not Found](rules/footprint-not-found.md): Referenced KiCad footprint Library:Name could not be resolved in fp-lib-table or search paths.
+- [Component Instance Not Found](rules/instance-not-found.md): Referenced Kinema hierarchical instance path or RefDes does not exist in BoardState.
+- [Physical Item Violates Keepout Zone](rules/keepout-violation.md): Footprint, track, via, or pour intrudes into a keepout zone forbidding that item type.
+- [Downstream KiCad DRC Violation](rules/kicad-drc-violation.md): kicad-cli pcb drc reported a physical design rule or connectivity error on the exported board.
+- [Routed Net Length or Matched Group Skew Exceeded](rules/length-limit-exceeded.md): Routed trace length (including via barrel thickness) violates a max_length or skew_group rule.
+- [Net Name or Pattern Matched Nothing](rules/net-not-found.md): Referenced net name or bus selector matched zero nets in BoardState.
+- [Item Extends Outside Board Outline or Into Cutout](rules/out-of-outline.md): Courtyard, pad, track, or via violates the board outer contour or internal cutout clearance.
+- [Isolated Copper Pour Island or Unconnected Pour Pad](rules/pour-island-isolated.md): A copper pour zone is split by signal tracks into disconnected islands or cannot reach a pour pad.
+- [Net Topologically Unreachable Against Fixed Obstacles](rules/route-infeasible.md): No valid path exists between net endpoints even when ignoring negotiable peer nets.
+- [Negotiated Routing Reached Iteration Limit With Congestion](rules/route-timeout.md): Individual nets are reachable, but PathFinder negotiation did not resolve channel contention within iteration budget.
+
