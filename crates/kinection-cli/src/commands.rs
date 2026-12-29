@@ -900,6 +900,7 @@ pub fn cmd_place_auto(
     patterns: &[String],
     iterations: usize,
     channel_margin: f64,
+    max_seconds: Option<f64>,
     out_path: Option<&Path>,
     want_render: bool,
     mcp_mode: bool,
@@ -922,6 +923,8 @@ pub fn cmd_place_auto(
         component_patterns: pats,
         iterations,
         channel_margin_mm: channel_margin,
+        max_seconds,
+        progress: !mcp_mode,
     };
     match auto_place(&mut board, &cfg) {
         Ok(report) => {

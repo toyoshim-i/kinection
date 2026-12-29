@@ -261,6 +261,9 @@ pub enum Commands {
         /// Extra routing channel margin around multi-pin ICs in mm
         #[arg(long, default_value_t = 0.8)]
         channel_margin: f64,
+        /// Optional wall-clock budget in seconds (keeps the best placement found so far)
+        #[arg(long)]
+        max_seconds: Option<f64>,
         /// Write candidate board to a separate path without overwriting --board
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -828,6 +831,7 @@ fn execute_command(
             patterns,
             iters,
             channel_margin,
+            max_seconds,
             out,
             render,
             json,
@@ -839,6 +843,7 @@ fn execute_command(
                 &patterns,
                 iters,
                 channel_margin,
+                max_seconds,
                 out.as_deref(),
                 render,
                 mcp_mode,

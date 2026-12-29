@@ -9,6 +9,7 @@ use kinection_model::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoPlaceConfig {
@@ -17,6 +18,12 @@ pub struct AutoPlaceConfig {
     pub component_patterns: Vec<String>,
     pub iterations: usize,
     pub channel_margin_mm: f64,
+    /// Optional wall-clock budget; annealing and polish stop early (keeping the best state).
+    #[serde(default)]
+    pub max_seconds: Option<f64>,
+    /// Print lightweight progress lines to stderr.
+    #[serde(default)]
+    pub progress: bool,
 }
 
 impl Default for AutoPlaceConfig {
@@ -27,6 +34,8 @@ impl Default for AutoPlaceConfig {
             component_patterns: vec!["*".into()],
             iterations: 2500,
             channel_margin_mm: 0.8,
+            max_seconds: None,
+            progress: false,
         }
     }
 }
@@ -464,6 +473,161 @@ impl SolverCtx {
 
         cost
     }
+
+    /// Builds per-component reverse indices so single/dual-component moves can be scored with
+    /// [`SolverCtx::local_cost`] instead of an `O(N^2)` [`SolverCtx::total_cost`] recompute.
+    fn build_comp_index(&self) -> CompIndex {
+        let n = self.comps.len();
+        let mut nets = vec![Vec::new(); n];
+        for (ni, net) in self.nets.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            for &(ci, _) in &net.pads {
+                if seen.insert(ci) {
+                    nets[ci].push(ni);
+                }
+            }
+        }
+        let mut groups = vec![Vec::new(); n];
+        for (gi, g) in self.module_groups.iter().enumerate() {
+            for &ci in g {
+                groups[ci].push(gi);
+            }
+        }
+        let mut decouples = vec![Vec::new(); n];
+        for (di, d) in self.decouples.iter().enumerate() {
+            decouples[d.hub_idx].push(di);
+            if d.cap_idx != d.hub_idx {
+                decouples[d.cap_idx].push(di);
+            }
+        }
+        CompIndex {
+            nets,
+            groups,
+            decouples,
+        }
+    }
+
+    fn net_hpwl(&self, ni: usize, poses: &[CompPose], geoms: &[CompGeomCache]) -> f64 {
+        let net = &self.nets[ni];
+        let mut u0 = f64::INFINITY;
+        let mut v0 = f64::INFINITY;
+        let mut u1 = f64::NEG_INFINITY;
+        let mut v1 = f64::NEG_INFINITY;
+        let mut cnt = 0usize;
+        for &(ci, pi) in &net.pads {
+            if !poses[ci].placed {
+                continue;
+            }
+            let pt = geoms[ci]
+                .pad_centers
+                .get(pi)
+                .copied()
+                .unwrap_or_else(|| Point2D::new(poses[ci].u, poses[ci].v));
+            u0 = u0.min(pt.u);
+            v0 = v0.min(pt.v);
+            u1 = u1.max(pt.u);
+            v1 = v1.max(pt.v);
+            cnt += 1;
+        }
+        if cnt >= 2 {
+            (u1 - u0) + (v1 - v0)
+        } else {
+            0.0
+        }
+    }
+
+    fn group_pull(&self, gi: usize, poses: &[CompPose]) -> f64 {
+        let group = &self.module_groups[gi];
+        let mut su = 0.0;
+        let mut sv = 0.0;
+        let mut cnt = 0usize;
+        for &idx in group {
+            if poses[idx].placed {
+                su += poses[idx].u;
+                sv += poses[idx].v;
+                cnt += 1;
+            }
+        }
+        if cnt < 2 {
+            return 0.0;
+        }
+        let cu = su / (cnt as f64);
+        let cv = sv / (cnt as f64);
+        group
+            .iter()
+            .filter(|&&idx| poses[idx].placed)
+            .map(|&idx| 0.12 * (poses[idx].u - cu).hypot(poses[idx].v - cv))
+            .sum()
+    }
+
+    fn decouple_cost(&self, di: usize, poses: &[CompPose], geoms: &[CompGeomCache]) -> f64 {
+        let spec = &self.decouples[di];
+        let Some((dist, _, _)) = self.decouple_distance(spec, poses, geoms) else {
+            return 0.0;
+        };
+        let mut cost = 2.0 * dist;
+        let safe_limit = (spec.limit_mm - 0.05).max(0.1);
+        if dist > safe_limit {
+            let excess = dist - safe_limit;
+            cost += 14_000.0 + 6_000.0 * excess + 1_500.0 * excess * excess;
+        }
+        cost
+    }
+
+    /// Sum of every [`SolverCtx::total_cost`] term that depends on any component in `set`.
+    /// For a move that only changes components in `set`, `total_new - total_old ==
+    /// local_cost(set, new) - local_cost(set, old)` exactly.
+    fn local_cost(
+        &self,
+        index: &CompIndex,
+        set: &[usize],
+        poses: &[CompPose],
+        geoms: &[CompGeomCache],
+    ) -> f64 {
+        let mut nets = BTreeSet::new();
+        let mut groups = BTreeSet::new();
+        let mut decs = BTreeSet::new();
+        for &i in set {
+            nets.extend(index.nets[i].iter().copied());
+            groups.extend(index.groups[i].iter().copied());
+            decs.extend(index.decouples[i].iter().copied());
+        }
+        let mut cost = 0.0;
+        for ni in nets {
+            cost += self.net_hpwl(ni, poses, geoms);
+        }
+        for gi in groups {
+            cost += self.group_pull(gi, poses);
+        }
+        for di in decs {
+            cost += self.decouple_cost(di, poses, geoms);
+        }
+        for (k, &i) in set.iter().enumerate() {
+            if !poses[i].placed {
+                continue;
+            }
+            cost += self.single_comp_boundary_penalty(i, poses[i], &geoms[i]);
+            for j in 0..self.comps.len() {
+                if j == i || !poses[j].placed {
+                    continue;
+                }
+                // Count a pair with both ends in `set` only once.
+                if let Some(pos_j) = set.iter().position(|&s| s == j) {
+                    if pos_j < k {
+                        continue;
+                    }
+                }
+                cost += self.pair_overlap_penalty(i, poses[i], &geoms[i], j, poses[j], &geoms[j]);
+            }
+        }
+        cost
+    }
+}
+
+struct CompIndex {
+    nets: Vec<Vec<usize>>,
+    groups: Vec<Vec<usize>>,
+    decouples: Vec<Vec<usize>>,
 }
 
 fn expand_poly(poly: &[Point2D], margin: f64) -> Vec<Point2D> {
@@ -1285,10 +1449,26 @@ fn constructive_stage1(
     }
 }
 
-fn greedy_zero_temp_polish(
+fn probe_pose(
     ctx: &SolverCtx,
+    index: &CompIndex,
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
+    idx: usize,
+    cand: CompPose,
+) -> f64 {
+    poses[idx] = cand;
+    geoms[idx] = ctx.compute_geom(idx, cand);
+    ctx.local_cost(index, &[idx], poses, geoms)
+}
+
+fn greedy_zero_temp_polish(
+    ctx: &SolverCtx,
+    index: &CompIndex,
+    poses: &mut [CompPose],
+    geoms: &mut [CompGeomCache],
+    deadline: Option<Instant>,
+    progress: bool,
 ) {
     let cardinal_rots = [0.0, 90.0, 180.0, 270.0];
     let step_radii = [3.0, 1.5, 0.8, 0.4, 0.2];
@@ -1304,54 +1484,68 @@ fn greedy_zero_temp_polish(
         (-d45, -d45),
     ];
 
-    let mut cur_cost = ctx.total_cost(poses, geoms);
-
     for pass in 0..8 {
-        let mut improved_any = false;
-        let has_hard_violation = cur_cost >= 10_000.0;
-        if pass >= 3 && !has_hard_violation {
+        // Only violations a movable component can fix drive extra passes; a hard violation
+        // between locked parts must not trigger exhaustive polishing of the whole board.
+        let violating: usize = ctx
+            .movable_indices
+            .iter()
+            .filter(|&&i| ctx.local_cost(index, &[i], poses, geoms) >= 10_000.0)
+            .count();
+        if pass >= 3 && violating == 0 {
             break;
         }
+        if progress {
+            eprintln!("place-auto: polish pass {}/8 ({} movable part(s) in violation)", pass + 1, violating);
+        }
+        let mut improved_any = false;
 
         for &idx in &ctx.movable_indices {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return;
+            }
             let orig_pose = poses[idx];
-            let orig_geom = geoms[idx].clone();
             let mut best_pose = orig_pose;
-            let mut best_geom = orig_geom.clone();
+            let mut best_geom = geoms[idx].clone();
+            let mut best_local = ctx.local_cost(index, &[idx], poses, geoms);
+            let comp_violation = best_local >= 10_000.0;
+
+            macro_rules! consider {
+                ($cand:expr) => {{
+                    let cand = $cand;
+                    let c = probe_pose(ctx, index, poses, geoms, idx, cand);
+                    if c + 1e-6 < best_local {
+                        best_local = c;
+                        best_pose = cand;
+                        best_geom = geoms[idx].clone();
+                        improved_any = true;
+                    }
+                }};
+            }
 
             match &ctx.comps[idx].constraint {
                 PlacementConstraint::SlideSegment { rot_deg, .. } => {
                     for dt in [-0.20, -0.10, -0.05, -0.02, 0.02, 0.05, 0.10, 0.20] {
-                        let cand = ctx.clamp_pose(
+                        consider!(ctx.clamp_pose(
                             idx,
                             CompPose {
                                 slide_t: orig_pose.slide_t + dt,
                                 rot_deg: rot_deg.unwrap_or(orig_pose.rot_deg),
                                 ..orig_pose
                             },
-                        );
-                        poses[idx] = cand;
-                        geoms[idx] = ctx.compute_geom(idx, cand);
-                        let c = ctx.total_cost(poses, geoms);
-                        if c + 1e-6 < cur_cost {
-                            cur_cost = c;
-                            best_pose = cand;
-                            best_geom = geoms[idx].clone();
-                            improved_any = true;
-                        }
+                        ));
                     }
                 }
                 _ => {
                     // If this is a decoupling cap in violation, also probe tight orbit around its hub supply pad
                     if let Some(spec) = ctx.decouples.iter().find(|d| d.cap_idx == idx) {
                         if let Some((dist, hp, _)) = ctx.decouple_distance(spec, poses, geoms) {
-                            if dist > spec.limit_mm - 0.1 || has_hard_violation {
+                            if dist > spec.limit_mm - 0.1 || comp_violation {
                                 for r in [0.7, 1.0, 1.3, 1.6, 2.0, 2.5] {
                                     for s in 0..12 {
-                                        let ang =
-                                            (s as f64) * std::f64::consts::TAU / 12.0;
+                                        let ang = (s as f64) * std::f64::consts::TAU / 12.0;
                                         for &rot in &cardinal_rots {
-                                            let cand = ctx.clamp_pose(
+                                            consider!(ctx.clamp_pose(
                                                 idx,
                                                 CompPose {
                                                     u: hp.u + r * ang.cos(),
@@ -1359,16 +1553,7 @@ fn greedy_zero_temp_polish(
                                                     rot_deg: rot,
                                                     ..orig_pose
                                                 },
-                                            );
-                                            poses[idx] = cand;
-                                            geoms[idx] = ctx.compute_geom(idx, cand);
-                                            let c = ctx.total_cost(poses, geoms);
-                                            if c + 1e-6 < cur_cost {
-                                                cur_cost = c;
-                                                best_pose = cand;
-                                                best_geom = geoms[idx].clone();
-                                                improved_any = true;
-                                            }
+                                            ));
                                         }
                                     }
                                 }
@@ -1377,27 +1562,18 @@ fn greedy_zero_temp_polish(
                     }
 
                     for &r in &step_radii {
-                        if !has_hard_violation && r > 0.8 {
+                        if !comp_violation && r > 0.8 {
                             continue;
                         }
                         for &(du, dv) in &dirs {
-                            let cand = ctx.clamp_pose(
+                            consider!(ctx.clamp_pose(
                                 idx,
                                 CompPose {
                                     u: best_pose.u + du * r,
                                     v: best_pose.v + dv * r,
                                     ..best_pose
                                 },
-                            );
-                            poses[idx] = cand;
-                            geoms[idx] = ctx.compute_geom(idx, cand);
-                            let c = ctx.total_cost(poses, geoms);
-                            if c + 1e-6 < cur_cost {
-                                cur_cost = c;
-                                best_pose = cand;
-                                best_geom = geoms[idx].clone();
-                                improved_any = true;
-                            }
+                            ));
                         }
                     }
 
@@ -1405,22 +1581,13 @@ fn greedy_zero_temp_polish(
                         if (rot - best_pose.rot_deg).abs() < 1e-3 {
                             continue;
                         }
-                        let cand = ctx.clamp_pose(
+                        consider!(ctx.clamp_pose(
                             idx,
                             CompPose {
                                 rot_deg: rot,
                                 ..best_pose
                             },
-                        );
-                        poses[idx] = cand;
-                        geoms[idx] = ctx.compute_geom(idx, cand);
-                        let c = ctx.total_cost(poses, geoms);
-                        if c + 1e-6 < cur_cost {
-                            cur_cost = c;
-                            best_pose = cand;
-                            best_geom = geoms[idx].clone();
-                            improved_any = true;
-                        }
+                        ));
                     }
                 }
             }
@@ -1442,6 +1609,12 @@ pub fn auto_place(
 ) -> Result<AutoPlaceReport, PlaceError> {
     let (ctx, mut poses) = build_solver_ctx(board, cfg)?;
     let movable_count = ctx.movable_indices.len();
+    let index = ctx.build_comp_index();
+    let started = Instant::now();
+    let deadline = cfg
+        .max_seconds
+        .filter(|s| *s > 0.0)
+        .map(|s| started + Duration::from_secs_f64(s));
 
     let mut geoms: Vec<CompGeomCache> = (0..ctx.comps.len())
         .map(|i| ctx.compute_geom(i, poses[i]))
@@ -1513,7 +1686,23 @@ pub fn auto_place(
     let t_start = 80.0_f64;
     let t_end = 0.08_f64;
 
+    let report_every = (total_iters / 10).max(1);
     for iter in 0..total_iters {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            if cfg.progress {
+                eprintln!("place-auto: time budget reached at SA iteration {iter}/{total_iters}");
+            }
+            break;
+        }
+        if iter % 256 == 0 {
+            // Resynchronise the incrementally tracked cost to avoid floating-point drift.
+            cur_cost = ctx.total_cost(&poses, &geoms);
+        }
+        if cfg.progress && iter % report_every == 0 {
+            eprintln!(
+                "place-auto: SA iteration {iter}/{total_iters}, cost {cur_cost:.1} (best {best_cost:.1})"
+            );
+        }
         let progress = (iter as f64) / (total_iters.max(1) as f64);
         let temp = t_start * (t_end / t_start).powf(progress);
         let step_sigma = (board_span * 0.30 * (1.0 - progress).powi(2)).max(0.18);
@@ -1525,6 +1714,7 @@ pub fn auto_place(
         if let PlacementConstraint::SlideSegment { rot_deg, .. } = &ctx.comps[pick].constraint {
             let old_pose = poses[pick];
             let old_geom = geoms[pick].clone();
+            let old_local = ctx.local_cost(&index, &[pick], &poses, &geoms);
             let mut next_pose = old_pose;
             if rot_deg.is_none() && rng.next_f64() < 0.25 {
                 next_pose.rot_deg =
@@ -1537,7 +1727,7 @@ pub fn auto_place(
             poses[pick] = next_pose;
             geoms[pick] = ctx.compute_geom(pick, next_pose);
 
-            let new_cost = ctx.total_cost(&poses, &geoms);
+            let new_cost = cur_cost + ctx.local_cost(&index, &[pick], &poses, &geoms) - old_local;
             let delta = new_cost - cur_cost;
             if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
                 cur_cost = new_cost;
@@ -1564,6 +1754,7 @@ pub fn auto_place(
                     if poses[spec.hub_idx].placed {
                         let old_pose = poses[cap_idx];
                         let old_geom = geoms[cap_idx].clone();
+                        let old_local = ctx.local_cost(&index, &[cap_idx], &poses, &geoms);
                         let hp = spec
                             .hub_pads
                             .get(rng.range_usize(spec.hub_pads.len().max(1)))
@@ -1587,7 +1778,9 @@ pub fn auto_place(
                         poses[cap_idx] = next_pose;
                         geoms[cap_idx] = ctx.compute_geom(cap_idx, next_pose);
 
-                        let new_cost = ctx.total_cost(&poses, &geoms);
+                        let new_cost = cur_cost
+                            + ctx.local_cost(&index, &[cap_idx], &poses, &geoms)
+                            - old_local;
                         let delta = new_cost - cur_cost;
                         if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
                             cur_cost = new_cost;
@@ -1627,6 +1820,7 @@ pub fn auto_place(
                 let old_b = poses[b];
                 let old_ga = geoms[a].clone();
                 let old_gb = geoms[b].clone();
+                let old_local = ctx.local_cost(&index, &[a, b], &poses, &geoms);
 
                 let next_a = ctx.clamp_pose(
                     a,
@@ -1649,7 +1843,7 @@ pub fn auto_place(
                 geoms[a] = ctx.compute_geom(a, next_a);
                 geoms[b] = ctx.compute_geom(b, next_b);
 
-                let new_cost = ctx.total_cost(&poses, &geoms);
+                let new_cost = cur_cost + ctx.local_cost(&index, &[a, b], &poses, &geoms) - old_local;
                 let delta = new_cost - cur_cost;
                 if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
                     cur_cost = new_cost;
@@ -1671,6 +1865,7 @@ pub fn auto_place(
         // Operator 4: 90-degree rotation (~20%) or Operator 5: Gaussian translation (~52%)
         let old_pose = poses[pick];
         let old_geom = geoms[pick].clone();
+        let old_local = ctx.local_cost(&index, &[pick], &poses, &geoms);
         let next_pose = if op_roll < 0.48 {
             let step_90 = (1 + rng.range_usize(3)) as f64 * 90.0;
             ctx.clamp_pose(
@@ -1696,7 +1891,7 @@ pub fn auto_place(
         poses[pick] = next_pose;
         geoms[pick] = ctx.compute_geom(pick, next_pose);
 
-        let new_cost = ctx.total_cost(&poses, &geoms);
+        let new_cost = cur_cost + ctx.local_cost(&index, &[pick], &poses, &geoms) - old_local;
         let delta = new_cost - cur_cost;
         if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
             cur_cost = new_cost;
@@ -1714,7 +1909,10 @@ pub fn auto_place(
     // Restore best SA state and perform deterministic zero-temperature overlap-clearing polish
     poses = best_poses;
     geoms = best_geoms;
-    greedy_zero_temp_polish(&ctx, &mut poses, &mut geoms);
+    greedy_zero_temp_polish(&ctx, &index, &mut poses, &mut geoms, deadline, cfg.progress);
+    if cfg.progress {
+        eprintln!("place-auto: finished in {:.1}s", started.elapsed().as_secs_f64());
+    }
 
     // Round placements and write back to `board.components`
     for &idx in &ctx.movable_indices {
@@ -1741,4 +1939,132 @@ pub fn auto_place(
         hpwl_mm,
         validation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinection_model::{
+        ComponentInstance, ComponentPadBinding, Contour, DesignRules, FootprintDef, LayerStackup,
+        NetDef, PadDef, PadKind, PadRef, PadShape,
+    };
+
+    #[test]
+    fn test_local_cost_delta_matches_total_cost_delta() {
+        let mut board = BoardState::new("delta", LayerStackup::two_layer(1.6), DesignRules::default());
+        board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+        let pad = |n: &str, x: f64| PadDef {
+            number: n.into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect,
+            local_x: x,
+            local_y: 0.0,
+            local_angle_deg: 0.0,
+            size_w: 0.5,
+            size_h: 0.6,
+            drill_mm: None,
+            layers: vec!["F.Cu".into()],
+        };
+        board.footprints.insert(
+            "R".into(),
+            FootprintDef {
+                footprint_id: "R".into(),
+                pads: vec![pad("1", -0.5), pad("2", 0.5)],
+                courtyards: vec![vec![(-1.0, -0.6), (1.0, -0.6), (1.0, 0.6), (-1.0, 0.6)]],
+                silk_lines: Vec::new(),
+                fab_lines: Vec::new(),
+                raw_kicad_mod: None,
+            },
+        );
+        for i in 0..12 {
+            let path = format!("G{}.R{i}", i % 3);
+            board.components.push(ComponentInstance {
+                uuid: path.clone(),
+                path: path.clone(),
+                module_name: "R".into(),
+                refdes: format!("R{i}"),
+                value: "1k".into(),
+                footprint_id: "R".into(),
+                mpn: None,
+                dnp: false,
+                properties: BTreeMap::new(),
+                pads: vec![
+                    ComponentPadBinding {
+                        pad_number: "1".into(),
+                        port_name: "A".into(),
+                        etype: "passive".into(),
+                        net: Some(format!("N{}", i / 2)),
+                    },
+                    ComponentPadBinding {
+                        pad_number: "2".into(),
+                        port_name: "B".into(),
+                        etype: "passive".into(),
+                        net: Some(format!("N{}", (i + 1) / 2 + 10)),
+                    },
+                ],
+                placement: Some(Placement::new(2.0 + i as f64 * 2.1, 10.0, 0.0, ComponentSide::Front)),
+                constraint: PlacementConstraint::Free,
+                block_id: None,
+                silk: None,
+            });
+        }
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for c in &board.components {
+            for p in &c.pads {
+                names.insert(p.net.clone().unwrap());
+            }
+        }
+        for n in names {
+            let pads = board
+                .components
+                .iter()
+                .flat_map(|c| {
+                    c.pads.iter().filter(|p| p.net.as_deref() == Some(n.as_str())).map(|p| PadRef {
+                        component_path: c.path.clone(),
+                        component_ref: c.refdes.clone(),
+                        pad_number: p.pad_number.clone(),
+                        port_name: p.port_name.clone(),
+                        etype: p.etype.clone(),
+                    })
+                })
+                .collect();
+            board.nets.push(NetDef {
+                name: n,
+                width_mm: None,
+                clearance_mm: None,
+                current: None,
+                netclass: None,
+                diffpair: None,
+                role: NetRole::Signal,
+                pads,
+            });
+        }
+
+        let (ctx, mut poses) = build_solver_ctx(&board, &AutoPlaceConfig::default()).unwrap();
+        let index = ctx.build_comp_index();
+        let mut geoms: Vec<CompGeomCache> =
+            (0..ctx.comps.len()).map(|i| ctx.compute_geom(i, poses[i])).collect();
+        let mut rng = DeterministicRng::new(3);
+        for _ in 0..200 {
+            let a = rng.range_usize(poses.len());
+            let b = rng.range_usize(poses.len());
+            let set: Vec<usize> = if a == b { vec![a] } else { vec![a, b] };
+            let before_total = ctx.total_cost(&poses, &geoms);
+            let before_local = ctx.local_cost(&index, &set, &poses, &geoms);
+            for &i in &set {
+                poses[i].u = rng.range_f64(1.0, 29.0);
+                poses[i].v = rng.range_f64(1.0, 19.0);
+                poses[i].rot_deg = 90.0 * rng.range_usize(4) as f64;
+                geoms[i] = ctx.compute_geom(i, poses[i]);
+            }
+            let after_total = ctx.total_cost(&poses, &geoms);
+            let after_local = ctx.local_cost(&index, &set, &poses, &geoms);
+            let d_total = after_total - before_total;
+            let d_local = after_local - before_local;
+            assert!(
+                (d_total - d_local).abs() <= 1e-6 * (1.0 + d_total.abs()),
+                "delta mismatch: total {d_total} vs local {d_local}"
+            );
+        }
+    }
 }

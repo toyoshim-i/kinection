@@ -1144,6 +1144,7 @@ fn test_deterministic_auto_place_18_components() {
         component_patterns: vec!["*".into()],
         iterations: 2500,
         channel_margin_mm: 0.8,
+        ..AutoPlaceConfig::default()
     };
 
     let mut board_a = build_test_board();
@@ -1610,3 +1611,87 @@ fn test_double_sided_edge_connector_back_collision_and_slide_overhang() {
 }
 
 
+
+#[test]
+fn test_auto_place_with_locked_violation_stays_fast_and_clean() {
+    // Issue #5: a hard violation between two *locked* parts used to force exhaustive O(N^2)
+    // polish passes over every movable part. The incremental cost model must keep this fast
+    // and leave the movable parts violation-free.
+    let mut board = BoardState::new("locked_overlap", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    board.outline.outer = Contour::rect(0.0, 0.0, 70.0, 50.0);
+    board
+        .footprints
+        .insert("FP:QFN32".into(), make_qfn_footprint("FP:QFN32", 8, 0.5, 5.0));
+    board
+        .footprints
+        .insert("FP:C0402".into(), make_two_pad_smd_footprint("FP:C0402", 1.0, 1.6, 0.9));
+    board
+        .footprints
+        .insert("FP:CONN".into(), make_connector_footprint("FP:CONN", 6, 2.0, 13.0, 3.0));
+
+    // Two locked connectors overlapping each other (an unfixable, unrelated violation).
+    for (path, u) in [("J1", 20.0), ("J2", 24.0)] {
+        let mut c = new_comp(path, path, "FP:CONN");
+        c.placement = Some(Placement::new(u, 45.0, 0.0, ComponentSide::Front));
+        c.constraint = PlacementConstraint::Locked;
+        board.components.push(c);
+    }
+    for m in 0..4 {
+        let u = format!("M{m}.U1");
+        board.components.push(new_comp(&u, &format!("U{m}"), "FP:QFN32"));
+        for k in 0..8 {
+            let cpath = format!("M{m}.C{k}");
+            board
+                .components
+                .push(new_comp(&cpath, &format!("C{}", m * 10 + k), "FP:C0402"));
+            connect_pad(&mut board, &u, &(k * 4 + 1).to_string(), &format!("M{m}.V{k}"), NetRole::Power);
+            connect_pad(&mut board, &cpath, "1", &format!("M{m}.V{k}"), NetRole::Power);
+            connect_pad(&mut board, &cpath, "2", "GND", NetRole::Pour);
+            connect_pad(&mut board, &u, &(k * 4 + 2).to_string(), &format!("SIG{m}_{k}"), NetRole::Signal);
+            connect_pad(&mut board, "J1", &((k % 6) + 1).to_string(), &format!("SIG{m}_{k}"), NetRole::Signal);
+        }
+        board.nearby_groups.push(NearbyConstraint {
+            hub_wire: format!("M{m}.V"),
+            hub_path: u.clone(),
+            members: (0..8).map(|k| format!("M{m}.C{k}")).collect(),
+            pads: Vec::new(),
+            max_distance_mm: Some(4.0),
+        });
+    }
+
+    let started = std::time::Instant::now();
+    let rep = auto_place(
+        &mut board,
+        &AutoPlaceConfig {
+            iterations: 1500,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .expect("auto_place");
+    let elapsed = started.elapsed().as_secs_f64();
+    assert_eq!(rep.movable_components, 36);
+
+    // Only the unfixable locked pair may remain overlapping.
+    for ov in &rep.validation.overlaps {
+        let pair = [ov.instance_a.as_str(), ov.instance_b.as_str()];
+        assert!(
+            pair.contains(&"J1") && pair.contains(&"J2"),
+            "unexpected movable overlap {ov:?}"
+        );
+    }
+    assert!(elapsed < 60.0, "place-auto took {elapsed:.1}s");
+
+    // Wall-clock budget is honoured.
+    let started = std::time::Instant::now();
+    auto_place(
+        &mut board,
+        &AutoPlaceConfig {
+            iterations: 2_000_000,
+            max_seconds: Some(1.0),
+            seed: 7,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .expect("budgeted auto_place");
+    assert!(started.elapsed().as_secs_f64() < 8.0);
+}
