@@ -10,10 +10,18 @@ use serde::{Deserialize, Serialize};
 const SILK_CHAR_WIDTH_MM: f64 = 0.8;
 const SILK_PAD_MARGIN_MM: f64 = 0.3;
 const SILK_HEIGHT_MM: f64 = 1.1;
-const SILK_OUTLINE_CLEARANCE_MM: f64 = 0.12;
+const SILK_OUTLINE_CLEARANCE_MM: f64 = 0.20;
 const SILK_COPPER_CLEARANCE_MM: f64 = 0.15;
 const SILK_VIA_CLEARANCE_MM: f64 = 0.12;
 const SILK_LABEL_CLEARANCE_MM: f64 = 0.10;
+
+/// Options controlling [`auto_place_silkscreen_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilkOptions {
+    pub overwrite_existing: bool,
+    /// Hide labels that cannot be placed collision-free after all search rings.
+    pub hide_unresolved: bool,
+}
 
 /// Summary of automatic Reference Designator placement produced by [`auto_place_silkscreen`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +64,18 @@ pub fn set_silkscreen(
 /// Automatically positions Reference Designator silkscreen labels outside component courtyards
 /// while avoiding board edges, cutouts, bare copper pads, vias, and neighboring RefDes boxes.
 pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -> SilkReport {
+    auto_place_silkscreen_with_options(
+        board,
+        SilkOptions {
+            overwrite_existing,
+            hide_unresolved: false,
+        },
+    )
+}
+
+/// Automatically positions Reference Designator silkscreen labels using multi-ring search offsets.
+pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOptions) -> SilkReport {
+    let overwrite_existing = opts.overwrite_existing;
     let mut report = SilkReport::default();
 
     let outer_poly = if board.outline.outer.is_empty() {
@@ -146,7 +166,7 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
         East,
     }
 
-    let distance_steps = [0.45_f64, 1.0_f64];
+    let distance_steps = [0.35_f64, 0.75_f64, 1.25_f64, 1.85_f64, 2.55_f64];
     let cardinals = [
         Cardinal::North,
         Cardinal::South,
@@ -209,6 +229,8 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
                     };
                     let shifts: &[f64] = if span_along >= 3.5 {
                         &[0.0, -0.3 * span_along, 0.3 * span_along]
+                    } else if span_along >= 1.8 {
+                        &[0.0, -0.35 * span_along, 0.35 * span_along]
                     } else {
                         &[0.0]
                     };
@@ -318,19 +340,23 @@ pub fn auto_place_silkscreen(board: &mut BoardState, overwrite_existing: bool) -
                 ComponentSide::Back => placed_back_boxes.push(poly),
             }
             report.collision_free_count += 1;
-        } else if let Some((silk, poly, _)) = best_fallback {
-            board.components[comp_idx].silk = Some(silk);
-            match pl.side {
-                ComponentSide::Front => placed_front_boxes.push(poly),
-                ComponentSide::Back => placed_back_boxes.push(poly),
+        } else if let Some((mut silk, poly, _)) = best_fallback {
+            if opts.hide_unresolved {
+                silk.hidden = true;
+            } else {
+                match pl.side {
+                    ComponentSide::Front => placed_front_boxes.push(poly),
+                    ComponentSide::Back => placed_back_boxes.push(poly),
+                }
             }
+            board.components[comp_idx].silk = Some(silk);
             report.unresolved_count += 1;
         } else {
             board.components[comp_idx].silk = Some(SilkOverride {
                 du: 0.0,
                 dv: round4(SILK_HEIGHT_MM),
                 rot_deg: 0.0,
-                hidden: false,
+                hidden: opts.hide_unresolved,
             });
             report.unresolved_count += 1;
         }

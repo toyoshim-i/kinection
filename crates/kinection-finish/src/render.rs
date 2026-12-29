@@ -31,6 +31,9 @@ pub struct RenderOptions {
     pub show_grid: bool,
     pub show_courtyards: bool,
     pub show_labels: bool,
+    /// Mirror horizontally (as seen when holding the PCB bottom-side up).
+    #[serde(default)]
+    pub mirror_back: bool,
     pub highlights: Vec<HighlightBox>,
 }
 
@@ -47,6 +50,7 @@ impl Default for RenderOptions {
             show_grid: true,
             show_courtyards: true,
             show_labels: true,
+            mirror_back: false,
             highlights: Vec::new(),
         }
     }
@@ -147,10 +151,11 @@ fn parse_hex_color(s: &str) -> Option<Rgba> {
 struct ViewTransform {
     view_rect: Rect2D,
     scale: f64,
+    mirror_x: bool,
 }
 
 impl ViewTransform {
-    fn new(target: Rect2D, width_px: u32, height_px: u32) -> Self {
+    fn new(target: Rect2D, width_px: u32, height_px: u32, mirror_x: bool) -> Self {
         let w_mm = target.width().max(1.0);
         let h_mm = target.height().max(1.0);
         let target_aspect = (width_px as f64) / (height_px as f64);
@@ -170,15 +175,21 @@ impl ViewTransform {
             center.v + final_h * 0.5,
         );
         let scale = (width_px as f64) / view_rect.width();
-        Self { view_rect, scale }
+        Self {
+            view_rect,
+            scale,
+            mirror_x,
+        }
     }
 
     #[inline]
     fn to_px(&self, pt: Point2D) -> (f64, f64) {
-        (
-            (pt.u - self.view_rect.u0) * self.scale,
-            (self.view_rect.v1 - pt.v) * self.scale,
-        )
+        let x_mm = if self.mirror_x {
+            self.view_rect.u1 - pt.u
+        } else {
+            pt.u - self.view_rect.u0
+        };
+        (x_mm * self.scale, (self.view_rect.v1 - pt.v) * self.scale)
     }
 
     #[inline]
@@ -206,7 +217,7 @@ pub fn render_board(
     }
 
     let raw_target = compute_target_rect(board, opts);
-    let tf = ViewTransform::new(raw_target, opts.width_px, opts.height_px);
+    let tf = ViewTransform::new(raw_target, opts.width_px, opts.height_px, opts.mirror_back);
 
     let filter_nets = !opts.only_nets.is_empty();
     let mut selected_nets: BTreeSet<String> =
@@ -1552,5 +1563,22 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
         _ => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_view_transform_mirror_back_flips_x() {
+        let rect = Rect2D::new(0.0, 0.0, 40.0, 20.0);
+        let front = ViewTransform::new(rect, 400, 200, false);
+        let back = ViewTransform::new(rect, 400, 200, true);
+        let pt = Point2D::new(10.0, 5.0);
+        let (fx, fy) = front.to_px(pt);
+        let (bx, by) = back.to_px(pt);
+        assert!((fy - by).abs() < 1e-6);
+        assert!((fx + bx - 400.0).abs() < 1e-6);
     }
 }

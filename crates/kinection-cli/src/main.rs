@@ -566,6 +566,9 @@ pub enum Commands {
         /// Recompute existing silkscreen overrides during --auto
         #[arg(long)]
         overwrite: bool,
+        /// Hide labels that remain unresolved after multi-ring --auto placement
+        #[arg(long)]
+        hide_unresolved: bool,
         /// Set manual offset 'target=du,dv[,rot_deg]'
         #[arg(long)]
         set: Option<String>,
@@ -623,6 +626,9 @@ pub enum Commands {
         /// Hide (u, v) coordinate grid and rulers
         #[arg(long)]
         no_grid: bool,
+        /// Horizontally mirror the rendered view (as seen looking at the bottom side)
+        #[arg(long)]
+        mirror_back: bool,
         /// Highlight region 'u0,v0,u1,v1[:label]' (repeatable)
         #[arg(long)]
         highlight: Vec<String>,
@@ -1165,11 +1171,19 @@ fn execute_command(
             board,
             auto,
             overwrite,
+            hide_unresolved,
             set,
             hide,
             json,
         } => (
-            commands::cmd_silk(&board, auto, overwrite, set.as_deref(), hide.as_deref()),
+            commands::cmd_silk(
+                &board,
+                auto,
+                overwrite,
+                hide_unresolved,
+                set.as_deref(),
+                hide.as_deref(),
+            ),
             json,
         ),
         Commands::Inspect { board, json } => (commands::cmd_inspect(&board), json),
@@ -1186,6 +1200,7 @@ fn execute_command(
             hide_ratsnest,
             no_ratsnest,
             no_grid,
+            mirror_back,
             highlight,
             json,
         } => (
@@ -1201,6 +1216,7 @@ fn execute_command(
                 &hide_ratsnest,
                 no_ratsnest,
                 no_grid,
+                mirror_back,
                 &highlight,
                 mcp_mode,
             ),

@@ -3,8 +3,8 @@ use super::{
     parse_polyline, parse_rect_or_wh, save_board, CommandResult,
 };
 use kinection_finish::{
-    apply_copper_pour, audit_board, auto_place_silkscreen, cleanup_copper, render_board,
-    set_silkscreen, HighlightBox, PourConfig, RenderOptions,
+    apply_copper_pour, audit_board, auto_place_silkscreen_with_options, cleanup_copper,
+    render_board, set_silkscreen, HighlightBox, PourConfig, RenderOptions, SilkOptions,
 };
 use kinection_kicad::{
     export_gerbers_and_fab, export_kicad_pro_and_dru, refill_kicad_zones, run_kicad_drc,
@@ -105,6 +105,7 @@ pub fn cmd_silk(
     board_path: &Path,
     auto_mode: bool,
     overwrite: bool,
+    hide_unresolved: bool,
     set_spec: Option<&str>,
     hide_target: Option<&str>,
 ) -> CommandResult {
@@ -141,7 +142,13 @@ pub fn cmd_silk(
         }
     }
     let rep = if auto_mode || (set_spec.is_none() && hide_target.is_none()) {
-        Some(auto_place_silkscreen(&mut board, overwrite))
+        Some(auto_place_silkscreen_with_options(
+            &mut board,
+            SilkOptions {
+                overwrite_existing: overwrite,
+                hide_unresolved,
+            },
+        ))
     } else {
         None
     };
@@ -253,6 +260,7 @@ pub fn cmd_render(
     hide_ratsnest: &[String],
     no_ratsnest: bool,
     no_grid: bool,
+    mirror_back: bool,
     highlights_raw: &[String],
     return_mcp_image: bool,
 ) -> CommandResult {
@@ -287,6 +295,7 @@ pub fn cmd_render(
         show_grid: !no_grid,
         show_courtyards: true,
         show_labels: true,
+        mirror_back,
         highlights,
     };
     let rendered =

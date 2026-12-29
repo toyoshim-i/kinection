@@ -23,7 +23,8 @@ kinection pour --net GND --layers F.Cu,B.Cu --inset 0.35 --stitch-pitch 4.0
 ## Cleanup & Reference Silkscreen (`cleanup`, `silk`)
 
 - `kinection cleanup` prunes dangling unlocked track stubs and zero-length segments left behind by partial edits.
-- `kinection silk --auto` places Reference Designator labels near component courtyards while avoiding exposed pads, vias, board edges, and neighboring labels. Individual labels can be nudged or hidden with `kinection silk --set U1=0.0,3.2,0`.
+- `kinection silk --auto` places Reference Designator labels across multi-ring offsets around component courtyards while avoiding exposed pads, vias, board edges, and neighboring labels (add `--hide-unresolved` to suppress any label that remains crowded on dense 0402 clusters). Individual labels can be nudged or hidden with `kinection silk --set U1=0.0,3.2,0`.
+- `kinection render --layers B.Cu --mirror-back` flips the rendered view horizontally so `B.Cu` / `B.SilkS` layouts can be inspected as seen looking at the underside of the physical board.
 
 ## Deterministic KiCad Export & DRC (`export-kicad`, `drc`)
 

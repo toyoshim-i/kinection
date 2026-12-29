@@ -16,7 +16,10 @@ pub use pour::{
     apply_copper_pour, prune_unanchored_stitch_vias, PourConfig, PourIslandInfo, PourReport,
 };
 pub use render::{render_board, HighlightBox, RenderOptions, RenderedBoard};
-pub use silk::{auto_place_silkscreen, set_silkscreen, SilkReport};
+pub use silk::{
+    auto_place_silkscreen, auto_place_silkscreen_with_options, set_silkscreen, SilkOptions,
+    SilkReport,
+};
 
 use kinection_model::{codes, Diagnostic};
 use thiserror::Error;
