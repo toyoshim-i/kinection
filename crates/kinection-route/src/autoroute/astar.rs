@@ -202,6 +202,202 @@ pub(super) fn route_single_job(
     })
 }
 
+/// Re-routes only the Steiner branches (`SubPath`s) flagged in `conflicted_mask` while keeping
+/// clean branches attached to their terminal clusters. Returns `None` if partial repair cannot
+/// reconnect all resulting components (callers should fall back to [`route_single_job`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reroute_conflicted_branches(
+    grid: &GridSpec,
+    job: &RouteJob,
+    corridor: Option<&RoutingCorridor>,
+    cfg: &AutoRouteConfig,
+    scratch: &mut AstarScratch,
+    congestion: &CongestionMap,
+    pressure: f32,
+    prev_subpaths: &[SubPath],
+    conflicted_mask: &[bool],
+) -> Option<RoutedSolution> {
+    let n_clusters = job.clusters.len();
+    if n_clusters < 3 || prev_subpaths.len() != conflicted_mask.len() {
+        return None;
+    }
+    let conflicted_count = conflicted_mask.iter().filter(|&&b| b).count();
+    if conflicted_count == 0 || conflicted_count >= prev_subpaths.len() {
+        return None;
+    }
+
+    let kept_indices: Vec<usize> = prev_subpaths
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !conflicted_mask[*i])
+        .map(|(i, _)| i)
+        .collect();
+
+    // Disjoint-set over [0..n_clusters) clusters and [n_clusters..n_clusters + kept) subpaths.
+    let n_kept = kept_indices.len();
+    let total = n_clusters + n_kept;
+    let mut parent: Vec<usize> = (0..total).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    };
+
+    // Map grid node (l, ix, iy) -> first owner node id so touching kept subpaths & clusters merge.
+    let mut node_owner: std::collections::HashMap<(usize, usize, usize), usize> =
+        std::collections::HashMap::new();
+    for (ci, cl) in job.clusters.iter().enumerate() {
+        for s in &cl.seeds {
+            if let Some(&prev_owner) = node_owner.get(&(s.layer, s.ix, s.iy)) {
+                union(&mut parent, ci, prev_owner);
+            } else {
+                node_owner.insert((s.layer, s.ix, s.iy), ci);
+            }
+        }
+    }
+    for (ki, &si) in kept_indices.iter().enumerate() {
+        let owner = n_clusters + ki;
+        for &node in &prev_subpaths[si].nodes {
+            if let Some(&prev_owner) = node_owner.get(&node) {
+                union(&mut parent, owner, prev_owner);
+            } else {
+                node_owner.insert(node, owner);
+            }
+        }
+    }
+
+    // Group clusters and kept subpaths by connected component root.
+    let mut comp_seeds: std::collections::BTreeMap<usize, (Vec<TerminalSeed>, Rect2D)> =
+        std::collections::BTreeMap::new();
+    for (ci, cl) in job.clusters.iter().enumerate() {
+        let root = find(&mut parent, ci);
+        let entry = comp_seeds
+            .entry(root)
+            .or_insert_with(|| (Vec::new(), cl.bbox));
+        entry.0.extend(cl.seeds.iter().cloned());
+        entry.1 = entry.1.union(cl.bbox);
+    }
+    for (ki, &si) in kept_indices.iter().enumerate() {
+        let root = find(&mut parent, n_clusters + ki);
+        for &(li, ix, iy) in &prev_subpaths[si].nodes {
+            let pt = grid.grid_to_point(ix, iy);
+            let seed = TerminalSeed {
+                layer: li,
+                ix,
+                iy,
+                exact_anchor: pt,
+                escape_via_pt: None,
+            };
+            let pt_rect = Rect2D::new(pt.u, pt.v, pt.u, pt.v);
+            comp_seeds
+                .entry(root)
+                .and_modify(|(seeds, bb)| {
+                    seeds.push(seed.clone());
+                    *bb = bb.union(pt_rect);
+                })
+                .or_insert_with(|| (vec![seed], pt_rect));
+        }
+    }
+
+    let mut comps: Vec<(Vec<TerminalSeed>, Rect2D)> = comp_seeds.into_values().collect();
+    if comps.len() < 2 || comps.iter().any(|(s, _)| s.is_empty()) {
+        return None;
+    }
+
+    let (mut tree_seeds, mut tree_bbox) = comps.swap_remove(0);
+    let mut subpaths: Vec<SubPath> = kept_indices
+        .into_iter()
+        .map(|si| prev_subpaths[si].clone())
+        .collect();
+
+    while !comps.is_empty() {
+        let (rem_pos, _) = comps.iter().enumerate().min_by(|(_, a), (_, b)| {
+            tree_bbox
+                .dist_to_rect(a.1)
+                .total_cmp(&tree_bbox.dist_to_rect(b.1))
+        })?;
+        let (target_seeds, target_bbox) = &comps[rem_pos];
+        let mut search_rect = tree_bbox.union(*target_bbox);
+        if let Some(corr) = corridor {
+            for r in &corr.regions {
+                search_rect = search_rect.union(r.rect);
+            }
+            for vr in &corr.via_regions {
+                search_rect = search_rect.union(*vr);
+            }
+        }
+        let win = grid.window_for_bbox(search_rect, cfg.window_margin_mm);
+        let mut sp = astar_connect(
+            grid,
+            job,
+            cfg,
+            scratch,
+            &tree_seeds,
+            target_seeds,
+            *target_bbox,
+            win,
+            congestion,
+            pressure,
+        )
+        .or_else(|| {
+            if win != (0, 0, grid.gw, grid.gh) {
+                astar_connect(
+                    grid,
+                    job,
+                    cfg,
+                    scratch,
+                    &tree_seeds,
+                    target_seeds,
+                    *target_bbox,
+                    (0, 0, grid.gw, grid.gh),
+                    congestion,
+                    pressure,
+                )
+            } else {
+                None
+            }
+        })?;
+        prune_redundant_via_pairs(grid, job, &mut sp, congestion);
+        for &(li, ix, iy) in &sp.nodes {
+            let pt = grid.grid_to_point(ix, iy);
+            tree_bbox = tree_bbox.union(Rect2D::new(pt.u, pt.v, pt.u, pt.v));
+            tree_seeds.push(TerminalSeed {
+                layer: li,
+                ix,
+                iy,
+                exact_anchor: pt,
+                escape_via_pt: None,
+            });
+        }
+        let (t_seeds, t_bbox) = comps.swap_remove(rem_pos);
+        tree_seeds.extend(t_seeds);
+        tree_bbox = tree_bbox.union(t_bbox);
+        subpaths.push(sp);
+    }
+
+    let (center_track_cells, center_via_cells, halo_track_cells, halo_via_cells) =
+        compute_stamped_cells(grid, job, &subpaths);
+
+    Some(RoutedSolution {
+        subpaths,
+        center_track_cells,
+        center_via_cells,
+        halo_track_cells,
+        halo_via_cells,
+        tracks: Vec::new(),
+        vias: Vec::new(),
+    })
+}
+
 /// Octilinear grid walk from `(x0, y0)` to `(x1, y1)` (diagonal run first, then straight),
 /// excluding the start cell.
 pub(super) fn octilinear_cell_walk(

@@ -4,7 +4,10 @@ mod diffpair;
 mod escape;
 mod grid;
 
-use self::astar::{bump_continuous_conflict_history, route_single_job, AstarScratch, SubPath};
+use self::astar::{
+    bump_continuous_conflict_history, reroute_conflicted_branches, route_single_job, AstarScratch,
+    SubPath,
+};
 use self::diagnostics::{
     build_timeout_bottleneck, cluster_reachability_groups, describe_unreachable_net,
     greedy_conflict_free_subset, identify_nearby_blockers, identify_pad_blockers,
@@ -17,7 +20,7 @@ use self::escape::{
 };
 use self::grid::{
     apply_pad_mouth_lanes, build_obstacle_bucket, build_pad_mouth_lanes, precompute_job_costs,
-    probe_halo_at, BucketKey, GridSpec, ObstacleBucket, OWN_LANE_BIAS,
+    probe_halo_at, BucketKey, GridSpec, ObstacleBucket, PadMouthLane, OWN_LANE_BIAS,
 };
 use crate::geom_util::{build_net_clearance_map, copper_sets_conflict, CachedOutline};
 use crate::RouteError;
@@ -314,6 +317,70 @@ pub fn auto_route(
 /// (clean, parallel lanes like hand-driven sequential routing), then run a joint PathFinder
 /// negotiation only for nets that remain unrouted together with the nearby nets from this run
 /// that block them, keeping whichever copper connects more nets.
+/// Reusable per-board routing state shared across sequential seed nets so obstacle buckets,
+/// outline discretization, pad lists, and A* scratch memory are never rebuilt per net.
+struct SeqRouteContext {
+    grid: GridSpec,
+    outline: CachedOutline,
+    all_pads: Vec<WorldPad>,
+    net_clr_map: HashMap<String, f64>,
+    net_id_map: HashMap<String, i32>,
+    mouth_lanes: Vec<PadMouthLane>,
+    bucket_cache: HashMap<BucketKey, ObstacleBucket>,
+    scratch: AstarScratch,
+}
+
+impl SeqRouteContext {
+    fn from_board(board: &BoardState, grid_res_mm: f64) -> Self {
+        let grid = GridSpec::from_board(board, grid_res_mm);
+        let outline = CachedOutline::from_board_outline(&board.outline);
+        let all_pads = board.world_pads();
+        let net_clr_map = build_net_clearance_map(board);
+        let mut net_id_map: HashMap<String, i32> = HashMap::with_capacity(board.nets.len());
+        for (idx, net) in board.nets.iter().enumerate() {
+            net_id_map.insert(net.name.clone(), (idx + 1) as i32);
+        }
+        let mouth_lanes = build_pad_mouth_lanes(board, &all_pads, &net_id_map);
+        let total_cells = grid.layers.len() * grid.gw * grid.gh;
+        Self {
+            grid,
+            outline,
+            all_pads,
+            net_clr_map,
+            net_id_map,
+            mouth_lanes,
+            bucket_cache: HashMap::new(),
+            scratch: AstarScratch::new(total_cells),
+        }
+    }
+
+    fn record_committed(
+        &mut self,
+        board: &BoardState,
+        net_name: &str,
+        new_tracks: &[TrackSegment],
+        new_vias: &[Via],
+    ) {
+        if !new_tracks.is_empty() || !new_vias.is_empty() {
+            for bucket in self.bucket_cache.values_mut() {
+                bucket.stamp_tracks_and_vias(
+                    board,
+                    &self.grid,
+                    &self.net_clr_map,
+                    &self.net_id_map,
+                    new_tracks,
+                    new_vias,
+                );
+            }
+        }
+        if board.net_connectivity(net_name).is_fully_routed() {
+            if let Some(&net_id) = self.net_id_map.get(net_name) {
+                self.mouth_lanes.retain(|lane| lane.net_id != net_id);
+            }
+        }
+    }
+}
+
 fn seeded_sequential_then_negotiate(
     board: &mut BoardState,
     selected: &[String],
@@ -324,6 +391,7 @@ fn seeded_sequential_then_negotiate(
         max_iters: cfg.max_iters.min(6),
         ..cfg.clone()
     };
+    let mut seq_ctx = SeqRouteContext::from_board(board, cfg.grid_res_mm);
     let mut merged = AutoRouteReport {
         status: RouteStatus::Complete,
         routed: Vec::new(),
@@ -344,7 +412,21 @@ fn seeded_sequential_then_negotiate(
                 selected.len()
             );
         }
-        let r = execute_negotiation_pass(board, std::slice::from_ref(net), &seq_cfg, false)?;
+        let tracks_before = board.tracks.len();
+        let vias_before = board.vias.len();
+        let r = execute_negotiation_pass_with_ctx(
+            board,
+            std::slice::from_ref(net),
+            &seq_cfg,
+            false,
+            &mut seq_ctx,
+        )?;
+        seq_ctx.record_committed(
+            board,
+            net,
+            &board.tracks[tracks_before..],
+            &board.vias[vias_before..],
+        );
         merged.iterations_used = merged.iterations_used.max(r.iterations_used);
         merged.routed.extend(r.routed);
         merged.unrouted.extend(r.unrouted);
@@ -689,23 +771,31 @@ fn execute_negotiation_pass(
     cfg: &AutoRouteConfig,
     is_repair: bool,
 ) -> Result<AutoRouteReport, RouteError> {
-    let grid = GridSpec::from_board(board, cfg.grid_res_mm);
-    let outline = CachedOutline::from_board_outline(&board.outline);
-    let all_pads = board.world_pads();
-    let net_clr_map = build_net_clearance_map(board);
+    let mut ctx = SeqRouteContext::from_board(board, cfg.grid_res_mm);
+    execute_negotiation_pass_with_ctx(board, target_nets, cfg, is_repair, &mut ctx)
+}
 
-    let mut net_id_map: HashMap<String, i32> = HashMap::with_capacity(board.nets.len());
-    for (idx, net) in board.nets.iter().enumerate() {
-        net_id_map.insert(net.name.clone(), (idx + 1) as i32);
-    }
-    let mouth_lanes = build_pad_mouth_lanes(board, &all_pads, &net_id_map);
+fn execute_negotiation_pass_with_ctx(
+    board: &mut BoardState,
+    target_nets: &[String],
+    cfg: &AutoRouteConfig,
+    is_repair: bool,
+    ctx: &mut SeqRouteContext,
+) -> Result<AutoRouteReport, RouteError> {
+    let grid = &ctx.grid;
+    let outline = &ctx.outline;
+    let all_pads = &ctx.all_pads;
+    let net_clr_map = &ctx.net_clr_map;
+    let net_id_map = &ctx.net_id_map;
+    let mouth_lanes = &ctx.mouth_lanes;
+    let bucket_cache = &mut ctx.bucket_cache;
+    let scratch = &mut ctx.scratch;
 
     let mut already_routed = Vec::new();
     let mut jobs: Vec<RouteJob> = Vec::new();
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
     // net -> (routed cluster count, total clusters, unreachable pads)
     let mut partial_jobs: HashMap<String, (usize, usize, Vec<WorldPad>)> = HashMap::new();
-    let mut bucket_cache: HashMap<BucketKey, ObstacleBucket> = HashMap::new();
 
     // Baseline signal half-width & clearance so wide power nets do NOT inflate signal-to-signal pitch!
     let base_signal_w = board
@@ -774,11 +864,11 @@ fn execute_negotiation_pass(
             bucket_cache.entry(key).or_insert_with(|| {
                 build_obstacle_bucket(
                     board,
-                    &grid,
-                    &outline,
-                    &all_pads,
-                    &net_clr_map,
-                    &net_id_map,
+                    grid,
+                    outline,
+                    all_pads,
+                    net_clr_map,
+                    net_id_map,
                     cand_w,
                     clearance_mm,
                     via_diam_mm,
@@ -790,10 +880,10 @@ fn execute_negotiation_pass(
             let neck_w = base_signal_w.min(cand_w).min(nominal_width_mm);
             let clusters = build_terminal_clusters(
                 board,
-                &grid,
-                &outline,
-                &all_pads,
-                &net_clr_map,
+                grid,
+                outline,
+                all_pads,
+                net_clr_map,
                 bucket,
                 net_name,
                 net_id,
@@ -804,10 +894,10 @@ fn execute_negotiation_pass(
             );
 
             let (mut base_cost, mut via_allowed, base_via_cost, h_min) =
-                precompute_job_costs(&grid, bucket, net_id, &net_pads, corr, cfg.default_via_cost);
+                precompute_job_costs(grid, bucket, net_id, &net_pads, corr, cfg.default_via_cost);
             apply_pad_mouth_lanes(
-                &grid,
-                &mouth_lanes,
+                grid,
+                mouth_lanes,
                 net_id,
                 via_diam_mm,
                 cand_w,
@@ -823,8 +913,7 @@ fn execute_negotiation_pass(
                 (h_min * OWN_LANE_BIAS).max(0.2)
             };
 
-            let mut groups =
-                cluster_reachability_groups(&grid, &base_cost, &via_allowed, &clusters);
+            let mut groups = cluster_reachability_groups(grid, &base_cost, &via_allowed, &clusters);
             let mut largest = groups
                 .iter()
                 .max_by_key(|g| g.len())
@@ -835,7 +924,7 @@ fn execute_negotiation_pass(
             // with only the core pad-mouth collar & track steering so reachability never regresses.
             if largest.len() < clusters.len() && !mouth_lanes.is_empty() {
                 let (mut fb_cost, mut fb_via, _, _) = precompute_job_costs(
-                    &grid,
+                    grid,
                     bucket,
                     net_id,
                     &net_pads,
@@ -843,8 +932,8 @@ fn execute_negotiation_pass(
                     cfg.default_via_cost,
                 );
                 apply_pad_mouth_lanes(
-                    &grid,
-                    &mouth_lanes,
+                    grid,
+                    mouth_lanes,
                     net_id,
                     via_diam_mm,
                     cand_w,
@@ -853,7 +942,7 @@ fn execute_negotiation_pass(
                     &mut fb_cost,
                     &mut fb_via,
                 );
-                let fb_groups = cluster_reachability_groups(&grid, &fb_cost, &fb_via, &clusters);
+                let fb_groups = cluster_reachability_groups(grid, &fb_cost, &fb_via, &clusters);
                 let fb_largest = fb_groups
                     .iter()
                     .max_by_key(|g| g.len())
@@ -922,7 +1011,7 @@ fn execute_negotiation_pass(
 
         let Some((width_mm, clusters, base_cost, via_allowed, base_via_cost, h_min)) = built_job
         else {
-            let blockers = describe_unreachable_net(board, &all_pads, net_name);
+            let blockers = describe_unreachable_net(board, all_pads, net_name);
             pre_infeasible.push((net_name.clone(), blockers));
             continue;
         };
@@ -977,7 +1066,6 @@ fn execute_negotiation_pass(
 
     let mut congestion = CongestionMap::new(total_cells, plane_size);
     let mut solutions: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
-    let mut scratch = AstarScratch::new(total_cells);
 
     let max_iters = cfg.max_iters.max(1);
     let mut iterations_used = 0usize;
@@ -990,7 +1078,10 @@ fn execute_negotiation_pass(
         phase: cfg.phase,
     };
 
+    type ConflictSignature = (usize, usize, Vec<(usize, usize)>);
     let mut best_snapshot: Option<(usize, f64, Vec<Option<RoutedSolution>>)> = None;
+    let mut last_conflict_sig: Option<ConflictSignature> = None;
+    let mut stagnant_iters = 0usize;
     for iter in 0..max_iters {
         iterations_used = iter + 1;
         // Iteration 0 routes jobs one after another against the halos of already-placed peers
@@ -1003,6 +1094,8 @@ fn execute_negotiation_pass(
         };
 
         let mut need_reroute = vec![false; jobs.len()];
+        let mut continuous_conflict_jobs = vec![false; jobs.len()];
+        let mut conflict_pairs: Vec<(usize, usize)> = Vec::new();
         if iter == 0 {
             need_reroute.fill(true);
         } else {
@@ -1014,7 +1107,7 @@ fn execute_negotiation_pass(
                 // A job's own halo covers its center cells (+1); > 1 means a peer job's halo encroaches!
                 if sol.center_track_cells.iter().any(|&idx| {
                     probe_halo_at(
-                        &grid,
+                        grid,
                         &congestion.halo_track,
                         idx,
                         jobs[ji].extra_probe_max_d,
@@ -1026,6 +1119,7 @@ fn execute_negotiation_pass(
                     .any(|&idx| congestion.halo_via[idx] > 1)
                 {
                     need_reroute[ji] = true;
+                    conflict_pairs.push((ji, ji));
                 }
             }
             // Exact continuous verification
@@ -1043,8 +1137,11 @@ fn execute_negotiation_pass(
                         ) {
                             need_reroute[i] = true;
                             need_reroute[j] = true;
+                            continuous_conflict_jobs[i] = true;
+                            continuous_conflict_jobs[j] = true;
+                            conflict_pairs.push((i, j));
                             bump_continuous_conflict_history(
-                                &grid,
+                                grid,
                                 &si.tracks,
                                 &si.vias,
                                 &sj.tracks,
@@ -1066,26 +1163,67 @@ fn execute_negotiation_pass(
             if !need_reroute[ji] {
                 continue;
             }
-            if let Some(old) = solutions[ji].take() {
+            // For high-fanout nets, identify which Steiner branches touch conflicts before
+            // un-stamping so clean branches can be preserved (with periodic full reroutes).
+            let branch_mask = solutions[ji].as_ref().and_then(|old| {
+                if iter == 0
+                    || old.subpaths.len() < 3
+                    || continuous_conflict_jobs[ji]
+                    || stagnant_iters >= 2
+                    || iter % 5 == 4
+                {
+                    return None;
+                }
+                let ep_d = jobs[ji].extra_probe_max_d;
+                let ep_sq = jobs[ji].extra_probe_rad_sq_cells;
+                let mask: Vec<bool> = old
+                    .subpaths
+                    .iter()
+                    .map(|sp| {
+                        sp.nodes.iter().enumerate().any(|(k, &(l, ix, iy))| {
+                            let p_idx = iy * grid.gw + ix;
+                            let g_cell = l * plane_size + p_idx;
+                            if probe_halo_at(grid, &congestion.halo_track, g_cell, ep_d, ep_sq) > 1
+                            {
+                                return true;
+                            }
+                            k > 0 && sp.nodes[k - 1].0 != l && congestion.halo_via[p_idx] > 1
+                        })
+                    })
+                    .collect();
+                let hits = mask.iter().filter(|&&b| b).count();
+                (hits > 0 && hits < mask.len()).then_some(mask)
+            });
+
+            let old_opt = solutions[ji].take();
+            if let Some(ref old) = old_opt {
                 any_solution_changed = true;
-                congestion.unstamp_solution(&old);
+                congestion.unstamp_solution(old);
             }
 
             let job = &jobs[ji];
             let corr = board.corridor_for_net(&job.net);
 
-            if let Some(mut sol) = route_single_job(
-                &grid,
-                job,
-                corr,
-                cfg,
-                &mut scratch,
-                &congestion,
-                pressure,
-                false,
-            ) {
+            let repaired = match (&old_opt, &branch_mask) {
+                (Some(old), Some(mask)) => reroute_conflicted_branches(
+                    grid,
+                    job,
+                    corr,
+                    cfg,
+                    scratch,
+                    &congestion,
+                    pressure,
+                    &old.subpaths,
+                    mask,
+                ),
+                _ => None,
+            };
+            let next_sol = repaired.or_else(|| {
+                route_single_job(grid, job, corr, cfg, scratch, &congestion, pressure, false)
+            });
+            if let Some(mut sol) = next_sol {
                 any_solution_changed = true;
-                materialize_solution_copper(&grid, job, &provenance, cfg.lock_routed, &mut sol);
+                materialize_solution_copper(grid, job, &provenance, cfg.lock_routed, &mut sol);
                 congestion.stamp_solution(&sol);
                 solutions[ji] = Some(sol);
             }
@@ -1100,7 +1238,7 @@ fn execute_negotiation_pass(
             let ep_d = jobs[ji].extra_probe_max_d;
             let ep_sq = jobs[ji].extra_probe_rad_sq_cells;
             for &idx in &sol.center_track_cells {
-                let hc = probe_halo_at(&grid, &congestion.halo_track, idx, ep_d, ep_sq);
+                let hc = probe_halo_at(grid, &congestion.halo_track, idx, ep_d, ep_sq);
                 if hc > 1 {
                     any_conflict = true;
                     congestion.history_track[idx] += 1.4 * ((hc - 1) as f32);
@@ -1117,7 +1255,8 @@ fn execute_negotiation_pass(
         // Remember the best conflict-free subset seen so far: later negotiation rounds can
         // degrade an excellent near-sequential first pass, and the final commit must never be
         // worse than the best intermediate state.
-        {
+        let mut improved_best = false;
+        let (conflict_nets, unrouted_now) = {
             let committed = greedy_conflict_free_subset(board, &jobs, &solutions);
             let len: f64 = committed
                 .iter()
@@ -1128,20 +1267,46 @@ fn execute_negotiation_pass(
                 committed.len() > *cnt || (committed.len() == *cnt && len + 1e-6 < *blen)
             });
             if better {
+                improved_best = true;
                 best_snapshot = Some((committed.len(), len, solutions.clone()));
             }
+            let conflict_nets = jobs.len().saturating_sub(committed.len());
+            let unrouted_now = solutions.iter().filter(|s| s.is_none()).count();
             if cfg.progress && jobs.len() > 1 {
-                let conflict_nets = jobs.len().saturating_sub(committed.len());
-                let unrouted_now = solutions.iter().filter(|s| s.is_none()).count();
                 eprintln!(
                     "route-auto: iter {}/{max_iters}: {conflict_nets} conflict(s), {unrouted_now} unrouted",
                     iter + 1
                 );
             }
-        }
+            (conflict_nets, unrouted_now)
+        };
 
         if !any_conflict && !any_solution_changed {
             break;
+        }
+
+        if iter > 0 && (any_conflict || unrouted_now > 0) {
+            conflict_pairs.sort_unstable();
+            conflict_pairs.dedup();
+            let sig = (conflict_nets, unrouted_now, conflict_pairs);
+            if !improved_best && last_conflict_sig.as_ref() == Some(&sig) {
+                stagnant_iters += 1;
+            } else {
+                stagnant_iters = 0;
+                last_conflict_sig = Some(sig);
+            }
+            if iter >= 6 && stagnant_iters >= 6 {
+                if cfg.progress && jobs.len() > 1 {
+                    eprintln!(
+                        "route-auto: stopping early at iter {}/{max_iters} (stagnant for {stagnant_iters} iterations)",
+                        iter + 1
+                    );
+                }
+                break;
+            }
+        } else {
+            stagnant_iters = 0;
+            last_conflict_sig = None;
         }
 
         if !any_conflict && solutions.iter().all(Option::is_some) {
@@ -1190,9 +1355,9 @@ fn execute_negotiation_pass(
     // Post-widen trunk segments for any wide power/netclass jobs that used narrower routing width
     widen_committed_power_trunks(
         board,
-        &outline,
-        &all_pads,
-        &net_clr_map,
+        outline,
+        all_pads,
+        net_clr_map,
         &jobs,
         &committed_indices,
     );
@@ -1213,7 +1378,7 @@ fn execute_negotiation_pass(
             .map(|p| UnreachablePad {
                 pad: format!("{}.{}", p.component_path, p.pad_number),
                 location: p.center.round4(),
-                blocked_by: identify_pad_blockers(board, &all_pads, p, net),
+                blocked_by: identify_pad_blockers(board, all_pads, p, net),
             })
             .collect();
         let listing: Vec<String> = unreachable_pads
@@ -1289,20 +1454,13 @@ fn execute_negotiation_pass(
         }
         let corr = board.corridor_for_net(&job.net);
 
-        if let Some(solo) = route_single_job(
-            &grid,
-            job,
-            corr,
-            cfg,
-            &mut scratch,
-            &empty_congestion,
-            0.0,
-            true,
-        ) {
+        if let Some(solo) =
+            route_single_job(grid, job, corr, cfg, scratch, &empty_congestion, 0.0, true)
+        {
             timeout.push(job.net.clone());
             solo_paths_for_timeout.push((ji, solo));
         } else {
-            let blockers = identify_nearby_blockers(board, &all_pads, &job.net);
+            let blockers = identify_nearby_blockers(board, all_pads, &job.net);
             if first_infeasible_blockers.is_empty() {
                 first_infeasible_blockers = blockers.clone();
                 let pts: Vec<Point2D> = job.pads.iter().map(|p| p.center).collect();
@@ -1330,7 +1488,7 @@ fn execute_negotiation_pass(
     let bottleneck = if !timeout.is_empty() {
         let bn = build_timeout_bottleneck(
             board,
-            &grid,
+            grid,
             &jobs,
             &solutions,
             &committed_indices,

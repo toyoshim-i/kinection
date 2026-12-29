@@ -86,6 +86,106 @@ impl GridSpec {
 pub(super) struct ObstacleBucket {
     pub(super) track_owner: Vec<i32>, // [L * gh * gw]
     pub(super) via_owner: Vec<i32>,   // [gh * gw]
+    width_mm: f64,
+    clearance_mm: f64,
+    via_diam_mm: f64,
+    via_drill_mm: f64,
+}
+
+impl ObstacleBucket {
+    /// Incrementally stamp newly committed tracks and vias into an existing bucket without
+    /// rebuilding the outline, keepouts, pads, or previously stamped copper.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stamp_tracks_and_vias(
+        &mut self,
+        board: &BoardState,
+        grid: &GridSpec,
+        net_clr_map: &HashMap<String, f64>,
+        net_id_map: &HashMap<String, i32>,
+        tracks: &[kinection_model::TrackSegment],
+        vias: &[kinection_model::Via],
+    ) {
+        let plane = grid.gw * grid.gh;
+        let diag_margin = (grid.res * 0.14).min(0.015);
+        let half_w = self.width_mm * 0.5;
+        let via_r = self.via_diam_mm * 0.5;
+        let via_drill_r = self.via_drill_mm * 0.5;
+
+        let stamp = |arr: &mut [i32], idx: usize, val: i32| {
+            let cur = arr[idx];
+            if cur == 0 {
+                arr[idx] = val;
+            } else if cur != val {
+                arr[idx] = -1;
+            }
+        };
+
+        for seg in tracks {
+            let Some(li) = grid.layers.iter().position(|l| l == &seg.layer) else {
+                continue;
+            };
+            let owner = net_id_map.get(&seg.net).copied().unwrap_or(-1);
+            let seg_clr = net_clr_map
+                .get(&seg.net)
+                .copied()
+                .unwrap_or(board.rules.min_clearance_mm);
+            let req_clr = self.clearance_mm.max(seg_clr);
+            let track_rad = seg.width_mm * 0.5 + half_w + req_clr + diag_margin;
+            let via_rad = seg.width_mm * 0.5 + via_r + req_clr + diag_margin;
+            let sb = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v)
+                .expand(track_rad.max(via_rad) + grid.res);
+            let (x0, y0, x1, y1) = grid.window_for_bbox(sb, 0.0);
+
+            for iy in y0..y1 {
+                for ix in x0..x1 {
+                    let pt = grid.grid_to_point(ix, iy);
+                    let d = point_to_segment_distance(pt, seg.start, seg.end);
+                    let p_idx = iy * grid.gw + ix;
+                    if d < track_rad {
+                        stamp(&mut self.track_owner, li * plane + p_idx, owner);
+                    }
+                    if d < via_rad {
+                        stamp(&mut self.via_owner, p_idx, owner);
+                    }
+                }
+            }
+        }
+
+        for via in vias {
+            let owner = net_id_map.get(&via.net).copied().unwrap_or(-1);
+            let v_clr = net_clr_map
+                .get(&via.net)
+                .copied()
+                .unwrap_or(board.rules.min_clearance_mm);
+            let req_clr = self.clearance_mm.max(v_clr);
+            let track_rad = via.diameter_mm * 0.5 + half_w + req_clr + diag_margin;
+            let via_cu_rad = via.diameter_mm * 0.5 + via_r + req_clr + diag_margin;
+            let via_hole_rad =
+                via.drill_mm * 0.5 + via_drill_r + board.rules.min_hole_to_hole_mm + diag_margin;
+            let via_rad = via_cu_rad.max(via_hole_rad);
+            let vb = Rect2D::new(via.at.u, via.at.v, via.at.u, via.at.v)
+                .expand(track_rad.max(via_rad) + grid.res);
+            let (x0, y0, x1, y1) = grid.window_for_bbox(vb, 0.0);
+
+            for iy in y0..y1 {
+                for ix in x0..x1 {
+                    let pt = grid.grid_to_point(ix, iy);
+                    let d = pt.dist(via.at);
+                    let p_idx = iy * grid.gw + ix;
+                    if d < via_rad {
+                        stamp(&mut self.via_owner, p_idx, owner);
+                    }
+                    if d < track_rad {
+                        for (li, lname) in grid.layers.iter().enumerate() {
+                            if board.via_spans_layer(via, lname) {
+                                stamp(&mut self.track_owner, li * plane + p_idx, owner);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -508,78 +608,24 @@ pub(super) fn build_obstacle_bucket(
         }
     }
 
-    // 3. Preserved / Fixed Tracks
-    for seg in &board.tracks {
-        let Some(li) = grid.layers.iter().position(|l| l == &seg.layer) else {
-            continue;
-        };
-        let owner = net_id_map.get(&seg.net).copied().unwrap_or(-1);
-        let seg_clr = net_clr_map
-            .get(&seg.net)
-            .copied()
-            .unwrap_or(board.rules.min_clearance_mm);
-        let req_clr = clearance_mm.max(seg_clr);
-        let track_rad = seg.width_mm * 0.5 + half_w + req_clr + diag_margin;
-        let via_rad = seg.width_mm * 0.5 + via_r + req_clr + diag_margin;
-        let sb = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v)
-            .expand(track_rad.max(via_rad) + grid.res);
-        let (x0, y0, x1, y1) = grid.window_for_bbox(sb, 0.0);
-
-        for iy in y0..y1 {
-            for ix in x0..x1 {
-                let pt = grid.grid_to_point(ix, iy);
-                let d = point_to_segment_distance(pt, seg.start, seg.end);
-                let p_idx = iy * grid.gw + ix;
-                if d < track_rad {
-                    stamp(&mut track_owner, li * plane + p_idx, owner);
-                }
-                if d < via_rad {
-                    stamp(&mut via_owner, p_idx, owner);
-                }
-            }
-        }
-    }
-
-    // 4. Preserved / Fixed Vias
-    for via in &board.vias {
-        let owner = net_id_map.get(&via.net).copied().unwrap_or(-1);
-        let v_clr = net_clr_map
-            .get(&via.net)
-            .copied()
-            .unwrap_or(board.rules.min_clearance_mm);
-        let req_clr = clearance_mm.max(v_clr);
-        let track_rad = via.diameter_mm * 0.5 + half_w + req_clr + diag_margin;
-        let via_cu_rad = via.diameter_mm * 0.5 + via_r + req_clr + diag_margin;
-        let via_hole_rad =
-            via.drill_mm * 0.5 + via_drill_r + board.rules.min_hole_to_hole_mm + diag_margin;
-        let via_rad = via_cu_rad.max(via_hole_rad);
-        let vb = Rect2D::new(via.at.u, via.at.v, via.at.u, via.at.v)
-            .expand(track_rad.max(via_rad) + grid.res);
-        let (x0, y0, x1, y1) = grid.window_for_bbox(vb, 0.0);
-
-        for iy in y0..y1 {
-            for ix in x0..x1 {
-                let pt = grid.grid_to_point(ix, iy);
-                let d = pt.dist(via.at);
-                let p_idx = iy * grid.gw + ix;
-                if d < via_rad {
-                    stamp(&mut via_owner, p_idx, owner);
-                }
-                if d < track_rad {
-                    for (li, lname) in grid.layers.iter().enumerate() {
-                        if board.via_spans_layer(via, lname) {
-                            stamp(&mut track_owner, li * plane + p_idx, owner);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ObstacleBucket {
+    let mut bucket = ObstacleBucket {
         track_owner,
         via_owner,
-    }
+        width_mm,
+        clearance_mm,
+        via_diam_mm,
+        via_drill_mm,
+    };
+    // 3. Preserved / Fixed Tracks & 4. Preserved / Fixed Vias
+    bucket.stamp_tracks_and_vias(
+        board,
+        grid,
+        net_clr_map,
+        net_id_map,
+        &board.tracks,
+        &board.vias,
+    );
+    bucket
 }
 
 #[inline]
@@ -774,5 +820,91 @@ pub(super) fn stamp_escape_segment_halo(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinection_model::{Contour, DesignRules, LayerStackup, Provenance, TrackSegment, Via};
+
+    #[test]
+    fn test_incremental_stamp_matches_full_bucket_rebuild() {
+        let mut board = BoardState::new(
+            "inc_bucket",
+            LayerStackup::two_layer(1.6),
+            DesignRules::jlcpcb_2layer(),
+        );
+        board.outline.outer = Contour::rect(0.0, 0.0, 12.0, 10.0);
+        let grid = GridSpec::from_board(&board, 0.25);
+        let outline = CachedOutline::from_board_outline(&board.outline);
+        let all_pads = board.world_pads();
+        let net_clr_map = HashMap::new();
+        let mut net_id_map = HashMap::new();
+        net_id_map.insert("N1".to_string(), 1);
+        net_id_map.insert("N2".to_string(), 2);
+
+        let mut inc = build_obstacle_bucket(
+            &board,
+            &grid,
+            &outline,
+            &all_pads,
+            &net_clr_map,
+            &net_id_map,
+            0.20,
+            0.15,
+            0.45,
+            0.25,
+        );
+        let segs = vec![
+            TrackSegment {
+                id: "s1".into(),
+                net: "N1".into(),
+                layer: "F.Cu".into(),
+                width_mm: 0.20,
+                start: Point2D::new(2.0, 3.0),
+                end: Point2D::new(8.0, 3.0),
+                provenance: Provenance::Manual,
+                locked: false,
+            },
+            TrackSegment {
+                id: "s2".into(),
+                net: "N2".into(),
+                layer: "B.Cu".into(),
+                width_mm: 0.25,
+                start: Point2D::new(4.0, 2.0),
+                end: Point2D::new(4.0, 7.0),
+                provenance: Provenance::Manual,
+                locked: false,
+            },
+        ];
+        let vias = vec![Via {
+            id: "v1".into(),
+            net: "N1".into(),
+            at: Point2D::new(8.0, 3.0),
+            diameter_mm: 0.45,
+            drill_mm: 0.25,
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            provenance: Provenance::Manual,
+            locked: false,
+        }];
+        board.tracks.extend(segs.clone());
+        board.vias.extend(vias.clone());
+        inc.stamp_tracks_and_vias(&board, &grid, &net_clr_map, &net_id_map, &segs, &vias);
+
+        let rebuilt = build_obstacle_bucket(
+            &board,
+            &grid,
+            &outline,
+            &all_pads,
+            &net_clr_map,
+            &net_id_map,
+            0.20,
+            0.15,
+            0.45,
+            0.25,
+        );
+        assert_eq!(inc.track_owner, rebuilt.track_owner);
+        assert_eq!(inc.via_owner, rebuilt.via_owner);
     }
 }
