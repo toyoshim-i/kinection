@@ -1090,16 +1090,11 @@ impl BoardState {
     }
 
     pub fn corridor_for_net(&self, net_name: &str) -> Option<&RoutingCorridor> {
-        for corr in self.corridors.values() {
-            if self
-                .select_nets(&corr.net_patterns)
+        self.corridors.values().find(|corr| {
+            self.select_nets(&corr.net_patterns)
                 .iter()
                 .any(|n| n == net_name)
-            {
-                return Some(corr);
-            }
-        }
-        None
+        })
     }
 
     pub fn component_world_pads(&self, comp: &ComponentInstance) -> Vec<WorldPad> {
@@ -1266,9 +1261,9 @@ impl BoardState {
                     uf.union(v_node, p_len + s_len + v_len + zi);
                 }
             }
-            for vj in (vi + 1)..v_len {
-                if via.at.dist(vias[vj].at)
-                    <= (via.diameter_mm + vias[vj].diameter_mm) * 0.5 + touch_tol
+            for (vj, other_via) in vias.iter().enumerate().skip(vi + 1) {
+                if via.at.dist(other_via.at)
+                    <= (via.diameter_mm + other_via.diameter_mm) * 0.5 + touch_tol
                 {
                     uf.union(v_node, p_len + s_len + vj);
                 }

@@ -1,0 +1,259 @@
+use crate::error::PlaceError;
+use crate::validate::validate_placement;
+use kinection_model::{
+    BoardState, ComponentSide, Diagnostic, Placement, PlacementConstraint, Point2D,
+    normalize_angle_deg,
+};
+
+const SLIDE_TOLERANCE_MM: f64 = 0.02;
+
+fn angle_diff_deg(a: f64, b: f64) -> f64 {
+    let diff = (normalize_angle_deg(a) - normalize_angle_deg(b)).abs();
+    diff.min(360.0 - diff)
+}
+
+/// Authoritatively set a component's placement and optional placement constraint, returning
+/// any local placement validation diagnostics involving that component.
+pub fn set_placement(
+    board: &mut BoardState,
+    target: &str,
+    placement: Placement,
+    constraint: Option<PlacementConstraint>,
+) -> Result<Vec<Diagnostic>, PlaceError> {
+    let comp_path = {
+        let comp = board
+            .find_component_mut(target)
+            .ok_or_else(|| PlaceError::instance_not_found(target))?;
+        comp.placement = Some(Placement::new(
+            placement.u,
+            placement.v,
+            placement.rot_deg,
+            placement.side,
+        ));
+        if let Some(c) = constraint {
+            comp.constraint = c;
+        }
+        comp.path.clone()
+    };
+
+    let validation = validate_placement(board);
+    Ok(validation.diagnostics_for_instances(&[comp_path]))
+}
+
+/// Move, rotate, or flip a component while enforcing `Locked`, `SlideSegment`, and `RegionBox` constraints.
+pub fn move_component(
+    board: &mut BoardState,
+    target: &str,
+    new_pos: Point2D,
+    new_rot_deg: Option<f64>,
+    flip_side: bool,
+    force_unlock: bool,
+) -> Result<Vec<Diagnostic>, PlaceError> {
+    let (comp_path, final_placement) = {
+        let comp = board
+            .find_component(target)
+            .ok_or_else(|| PlaceError::instance_not_found(target))?;
+        let cur_pl = comp.placement;
+        let side = if flip_side {
+            cur_pl.map_or(ComponentSide::Back, |p| p.side.flipped())
+        } else {
+            cur_pl.map_or(ComponentSide::Front, |p| p.side)
+        };
+        let mut rot = new_rot_deg.unwrap_or_else(|| cur_pl.map_or(0.0, |p| p.rot_deg));
+        let mut pos = new_pos;
+
+        match &comp.constraint {
+            PlacementConstraint::Free => {}
+            PlacementConstraint::Locked => {
+                if !force_unlock {
+                    return Err(PlaceError::anchor_locked(
+                        &comp.path,
+                        cur_pl.map(|p| p.position()),
+                    ));
+                }
+            }
+            PlacementConstraint::SlideSegment {
+                a,
+                b,
+                rot_deg: locked_rot,
+            } => {
+                let (proj, _) = pos.project_onto_segment(*a, *b);
+                let dist = pos.dist(proj);
+                if dist > SLIDE_TOLERANCE_MM {
+                    return Err(PlaceError::edge_slide_violation(
+                        &comp.path,
+                        format!(
+                            "Requested position ({:.4}, {:.4}) is {:.4} mm from SlideSegment [({:.4}, {:.4}) -> ({:.4}, {:.4})] (tolerance {:.2} mm)",
+                            pos.u, pos.v, dist, a.u, a.v, b.u, b.v, SLIDE_TOLERANCE_MM
+                        ),
+                        Some(pos),
+                    ));
+                }
+                pos = proj;
+                if let Some(sr) = *locked_rot {
+                    if let Some(req_r) = new_rot_deg {
+                        if angle_diff_deg(req_r, sr) > 1e-3 {
+                            return Err(PlaceError::edge_slide_violation(
+                                &comp.path,
+                                format!(
+                                    "Requested rotation {:.2}° violates SlideSegment fixed rotation {:.2}° on '{}'",
+                                    normalize_angle_deg(req_r),
+                                    normalize_angle_deg(sr),
+                                    comp.path
+                                ),
+                                Some(pos),
+                            ));
+                        }
+                    }
+                    rot = sr;
+                }
+            }
+            PlacementConstraint::RegionBox { rect } => {
+                let norm = rect.normalized();
+                if !norm.contains(pos) {
+                    return Err(PlaceError::edge_slide_violation(
+                        &comp.path,
+                        format!(
+                            "Requested position ({:.4}, {:.4}) falls outside RegionBox [{:.4}, {:.4} .. {:.4}, {:.4}] on '{}'",
+                            pos.u, pos.v, norm.u0, norm.v0, norm.u1, norm.v1, comp.path
+                        ),
+                        Some(pos),
+                    ));
+                }
+            }
+        }
+
+        (comp.path.clone(), Placement::new(pos.u, pos.v, rot, side))
+    };
+
+    if let Some(comp) = board.find_component_mut(&comp_path) {
+        comp.placement = Some(final_placement);
+    }
+
+    let validation = validate_placement(board);
+    Ok(validation.diagnostics_for_instances(&[comp_path]))
+}
+
+/// Shift and/or rotate an already-placed component by relative deltas `(du, dv, drot_deg)`.
+pub fn nudge_component(
+    board: &mut BoardState,
+    target: &str,
+    du: f64,
+    dv: f64,
+    drot_deg: f64,
+    force_unlock: bool,
+) -> Result<Vec<Diagnostic>, PlaceError> {
+    let (comp_path, cur_pl, is_locked) = {
+        let comp = board
+            .find_component(target)
+            .ok_or_else(|| PlaceError::instance_not_found(target))?;
+        (
+            comp.path.clone(),
+            comp.placement,
+            matches!(comp.constraint, PlacementConstraint::Locked),
+        )
+    };
+
+    if is_locked && !force_unlock {
+        return Err(PlaceError::anchor_locked(
+            &comp_path,
+            cur_pl.map(|p| p.position()),
+        ));
+    }
+
+    let pl = cur_pl.ok_or_else(|| {
+        PlaceError::invalid_argument(format!(
+            "Cannot nudge unplaced component '{comp_path}'; place it first with set_placement"
+        ))
+    })?;
+
+    let new_pos = Point2D::new(pl.u + du, pl.v + dv);
+    let new_rot = if drot_deg.abs() > 1e-9 {
+        Some(normalize_angle_deg(pl.rot_deg + drot_deg))
+    } else {
+        None
+    };
+
+    move_component(board, &comp_path, new_pos, new_rot, false, force_unlock)
+}
+
+/// Place or align an ordered sequence of components along `start + i * step` with optional fixed rotation.
+pub fn align_components(
+    board: &mut BoardState,
+    targets: &[String],
+    start: Point2D,
+    step: Point2D,
+    rot_deg: Option<f64>,
+) -> Result<Vec<Diagnostic>, PlaceError> {
+    if targets.is_empty() {
+        return Err(PlaceError::invalid_argument(
+            "align_components requires at least one target component",
+        ));
+    }
+
+    let mut resolved_paths: Vec<String> = Vec::new();
+    for target in targets {
+        let t = target.trim();
+        if t.contains('*') {
+            let matched = board.select_components(&[t.to_string()]);
+            if matched.is_empty() {
+                return Err(PlaceError::instance_not_found(t));
+            }
+            for p in matched {
+                if !resolved_paths.contains(&p) {
+                    resolved_paths.push(p);
+                }
+            }
+        } else {
+            let comp = board
+                .find_component(t)
+                .ok_or_else(|| PlaceError::instance_not_found(t))?;
+            if !resolved_paths.contains(&comp.path) {
+                resolved_paths.push(comp.path.clone());
+            }
+        }
+    }
+
+    // Execute atomically on a working copy so constraint errors never leave partial mutations.
+    let mut trial = board.clone();
+    for (idx, path) in resolved_paths.iter().enumerate() {
+        let pos = Point2D::new(
+            start.u + step.u * (idx as f64),
+            start.v + step.v * (idx as f64),
+        );
+        move_component(&mut trial, path, pos, rot_deg, false, false)?;
+    }
+
+    *board = trial;
+    let validation = validate_placement(board);
+    Ok(validation.diagnostics_for_instances(&resolved_paths))
+}
+
+/// Lock or unlock all components matching `patterns`, returning the sorted/matched component paths.
+pub fn set_lock(
+    board: &mut BoardState,
+    patterns: &[String],
+    locked: bool,
+) -> Result<Vec<String>, PlaceError> {
+    if patterns.is_empty() {
+        return Err(PlaceError::invalid_argument(
+            "set_lock requires at least one component pattern",
+        ));
+    }
+    let matched = board.select_components(patterns);
+    if matched.is_empty() {
+        return Err(PlaceError::instance_not_found(&patterns.join(", ")));
+    }
+
+    for path in &matched {
+        if let Some(comp) = board.find_component_mut(path) {
+            if locked {
+                comp.constraint = PlacementConstraint::Locked;
+            } else if matches!(comp.constraint, PlacementConstraint::Locked) {
+                comp.constraint = PlacementConstraint::Free;
+            }
+        }
+    }
+
+    Ok(matched)
+}
