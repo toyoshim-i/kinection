@@ -288,6 +288,24 @@ pub enum ContourPrimitive {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CornerStyle {
+    Sharp,
+    Fillet { radius_mm: f64 },
+    Chamfer { size_mm: f64 },
+}
+
+impl CornerStyle {
+    fn setback(self) -> f64 {
+        match self {
+            Self::Sharp => 0.0,
+            Self::Fillet { radius_mm } => radius_mm.max(0.0),
+            Self::Chamfer { size_mm } => size_mm.max(0.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Contour {
     pub primitives: Vec<ContourPrimitive>,
@@ -304,55 +322,197 @@ impl Contour {
     }
 
     pub fn rounded_rect(u0: f64, v0: f64, u1: f64, v1: f64, radius: f64) -> Self {
+        let style = if radius > 1e-6 {
+            CornerStyle::Fillet { radius_mm: radius }
+        } else {
+            CornerStyle::Sharp
+        };
+        Self::rect_with_corners(u0, v0, u1, v1, [style; 4])
+    }
+
+    /// Rectangular contour with independent per-corner chamfer/fillet styles in CCW order:
+    /// `[bottom_left (u0, v0), bottom_right (u1, v0), top_right (u1, v1), top_left (u0, v1)]`.
+    pub fn rect_with_corners(
+        u0: f64,
+        v0: f64,
+        u1: f64,
+        v1: f64,
+        mut corners: [CornerStyle; 4],
+    ) -> Self {
         let r_box = Rect2D::new(u0, v0, u1, v1);
-        let rad = radius
-            .max(0.0)
-            .min(r_box.width() * 0.5)
-            .min(r_box.height() * 0.5);
-        if rad <= 1e-6 {
+        let w = r_box.width();
+        let h = r_box.height();
+        if w <= 1e-6 || h <= 1e-6 {
             return Self::rect(u0, v0, u1, v1);
         }
-        let k = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+
+        // Clamp adjacent corner setbacks so corners never overlap along any edge.
+        let mut s = corners.map(CornerStyle::setback);
+        let edge_pairs = [(0, 1, w), (1, 2, h), (2, 3, w), (3, 0, h)];
+        for (a, b, len) in edge_pairs {
+            let sum = s[a] + s[b];
+            if sum > len && sum > 1e-9 {
+                let scale = len / sum;
+                s[a] *= scale;
+                s[b] *= scale;
+            }
+        }
+        for i in 0..4 {
+            corners[i] = match corners[i] {
+                CornerStyle::Sharp => CornerStyle::Sharp,
+                CornerStyle::Fillet { .. } if s[i] > 1e-6 => CornerStyle::Fillet { radius_mm: s[i] },
+                CornerStyle::Chamfer { .. } if s[i] > 1e-6 => CornerStyle::Chamfer { size_mm: s[i] },
+                _ => CornerStyle::Sharp,
+            };
+        }
+
         let (x0, y0, x1, y1) = (r_box.u0, r_box.v0, r_box.u1, r_box.v1);
-        let primitives = vec![
-            ContourPrimitive::Line {
-                start: Point2D::new(x0 + rad, y0).round4(),
-                end: Point2D::new(x1 - rad, y0).round4(),
-            },
-            ContourPrimitive::Arc {
-                start: Point2D::new(x1 - rad, y0).round4(),
-                mid: Point2D::new(x1 - rad * k, y0 + rad * k).round4(),
-                end: Point2D::new(x1, y0 + rad).round4(),
-            },
-            ContourPrimitive::Line {
-                start: Point2D::new(x1, y0 + rad).round4(),
-                end: Point2D::new(x1, y1 - rad).round4(),
-            },
-            ContourPrimitive::Arc {
-                start: Point2D::new(x1, y1 - rad).round4(),
-                mid: Point2D::new(x1 - rad * k, y1 - rad * k).round4(),
-                end: Point2D::new(x1 - rad, y1).round4(),
-            },
-            ContourPrimitive::Line {
-                start: Point2D::new(x1 - rad, y1).round4(),
-                end: Point2D::new(x0 + rad, y1).round4(),
-            },
-            ContourPrimitive::Arc {
-                start: Point2D::new(x0 + rad, y1).round4(),
-                mid: Point2D::new(x0 + rad * k, y1 - rad * k).round4(),
-                end: Point2D::new(x0, y1 - rad).round4(),
-            },
-            ContourPrimitive::Line {
-                start: Point2D::new(x0, y1 - rad).round4(),
-                end: Point2D::new(x0, y0 + rad).round4(),
-            },
-            ContourPrimitive::Arc {
-                start: Point2D::new(x0, y0 + rad).round4(),
-                mid: Point2D::new(x0 + rad * k, y0 + rad * k).round4(),
-                end: Point2D::new(x0 + rad, y0).round4(),
-            },
-        ];
+        let k = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+        let [s0, s1, s2, s3] = corners.map(CornerStyle::setback);
+
+        // Edge segments (entering corner 1, 2, 3, 0) and corner primitives at corners 1, 2, 3, 0.
+        let mut primitives = Vec::with_capacity(8);
+        fn push_line(primitives: &mut Vec<ContourPrimitive>, a: Point2D, b: Point2D) {
+            let a = a.round4();
+            let b = b.round4();
+            if a.dist(b) > 1e-6 {
+                primitives.push(ContourPrimitive::Line { start: a, end: b });
+            }
+        }
+
+        // Bottom edge: BL -> BR
+        push_line(&mut primitives, Point2D::new(x0 + s0, y0), Point2D::new(x1 - s1, y0));
+        // BR corner (1)
+        match corners[1] {
+            CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
+                start: Point2D::new(x1 - r, y0).round4(),
+                mid: Point2D::new(x1 - r * k, y0 + r * k).round4(),
+                end: Point2D::new(x1, y0 + r).round4(),
+            }),
+            CornerStyle::Chamfer { size_mm: d } => {
+                push_line(&mut primitives, Point2D::new(x1 - d, y0), Point2D::new(x1, y0 + d));
+            }
+            CornerStyle::Sharp => {}
+        }
+
+        // Right edge: BR -> TR
+        push_line(&mut primitives, Point2D::new(x1, y0 + s1), Point2D::new(x1, y1 - s2));
+        // TR corner (2)
+        match corners[2] {
+            CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
+                start: Point2D::new(x1, y1 - r).round4(),
+                mid: Point2D::new(x1 - r * k, y1 - r * k).round4(),
+                end: Point2D::new(x1 - r, y1).round4(),
+            }),
+            CornerStyle::Chamfer { size_mm: d } => {
+                push_line(&mut primitives, Point2D::new(x1, y1 - d), Point2D::new(x1 - d, y1));
+            }
+            CornerStyle::Sharp => {}
+        }
+
+        // Top edge: TR -> TL
+        push_line(&mut primitives, Point2D::new(x1 - s2, y1), Point2D::new(x0 + s3, y1));
+        // TL corner (3)
+        match corners[3] {
+            CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
+                start: Point2D::new(x0 + r, y1).round4(),
+                mid: Point2D::new(x0 + r * k, y1 - r * k).round4(),
+                end: Point2D::new(x0, y1 - r).round4(),
+            }),
+            CornerStyle::Chamfer { size_mm: d } => {
+                push_line(&mut primitives, Point2D::new(x0 + d, y1), Point2D::new(x0, y1 - d));
+            }
+            CornerStyle::Sharp => {}
+        }
+
+        // Left edge: TL -> BL
+        push_line(&mut primitives, Point2D::new(x0, y1 - s3), Point2D::new(x0, y0 + s0));
+        // BL corner (0)
+        match corners[0] {
+            CornerStyle::Fillet { radius_mm: r } => primitives.push(ContourPrimitive::Arc {
+                start: Point2D::new(x0, y0 + r).round4(),
+                mid: Point2D::new(x0 + r * k, y0 + r * k).round4(),
+                end: Point2D::new(x0 + r, y0).round4(),
+            }),
+            CornerStyle::Chamfer { size_mm: d } => {
+                push_line(&mut primitives, Point2D::new(x0, y0 + d), Point2D::new(x0 + d, y0));
+            }
+            CornerStyle::Sharp => {}
+        }
+
         Self { primitives }
+    }
+
+    /// Closed circular contour built from two 180-degree arcs.
+    pub fn circle(center: Point2D, radius: f64) -> Self {
+        let r = radius.max(0.0);
+        if r <= 1e-6 {
+            return Self::default();
+        }
+        let e = Point2D::new(center.u + r, center.v).round4();
+        let n = Point2D::new(center.u, center.v + r).round4();
+        let w = Point2D::new(center.u - r, center.v).round4();
+        let s = Point2D::new(center.u, center.v - r).round4();
+        Self {
+            primitives: vec![
+                ContourPrimitive::Arc {
+                    start: e,
+                    mid: n,
+                    end: w,
+                },
+                ContourPrimitive::Arc {
+                    start: w,
+                    mid: s,
+                    end: e,
+                },
+            ],
+        }
+    }
+
+    /// Closed rounded stadium/obround slot contour from `a` to `b` with total slot `width`.
+    pub fn slot(a: Point2D, b: Point2D, width: f64) -> Self {
+        let r = width * 0.5;
+        if r <= 1e-6 {
+            return Self::default();
+        }
+        let len = a.dist(b);
+        if len <= 1e-6 {
+            return Self::circle(a, r);
+        }
+        let tu = (b.u - a.u) / len;
+        let tv = (b.v - a.v) / len;
+        let nu = -tv;
+        let nv = tu;
+
+        let a_right = Point2D::new(a.u - r * nu, a.v - r * nv).round4();
+        let b_right = Point2D::new(b.u - r * nu, b.v - r * nv).round4();
+        let b_tip = Point2D::new(b.u + r * tu, b.v + r * tv).round4();
+        let b_left = Point2D::new(b.u + r * nu, b.v + r * nv).round4();
+        let a_left = Point2D::new(a.u + r * nu, a.v + r * nv).round4();
+        let a_tip = Point2D::new(a.u - r * tu, a.v - r * tv).round4();
+
+        Self {
+            primitives: vec![
+                ContourPrimitive::Line {
+                    start: a_right,
+                    end: b_right,
+                },
+                ContourPrimitive::Arc {
+                    start: b_right,
+                    mid: b_tip,
+                    end: b_left,
+                },
+                ContourPrimitive::Line {
+                    start: b_left,
+                    end: a_left,
+                },
+                ContourPrimitive::Arc {
+                    start: a_left,
+                    mid: a_tip,
+                    end: a_right,
+                },
+            ],
+        }
     }
 
     pub fn from_polygon(pts: &[Point2D]) -> Self {

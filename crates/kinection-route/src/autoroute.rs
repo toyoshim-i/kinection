@@ -1175,6 +1175,14 @@ fn execute_negotiation_pass(
             if better {
                 best_snapshot = Some((committed.len(), len, solutions.clone()));
             }
+            if cfg.progress && jobs.len() > 1 {
+                let conflict_nets = jobs.len().saturating_sub(committed.len());
+                let unrouted_now = solutions.iter().filter(|s| s.is_none()).count();
+                eprintln!(
+                    "route-auto: iter {}/{max_iters}: {conflict_nets} conflict(s), {unrouted_now} unrouted",
+                    iter + 1
+                );
+            }
         }
 
         if !any_conflict && !any_solution_changed {

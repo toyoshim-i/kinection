@@ -20,24 +20,44 @@ pub fn set_placement(
     placement: Placement,
     constraint: Option<PlacementConstraint>,
 ) -> Result<Vec<Diagnostic>, PlaceError> {
-    let comp_path = {
-        let comp = board
+    let (_, diags) = set_placements_batch(board, &[(target.to_string(), Some(placement), constraint)])?;
+    Ok(diags)
+}
+
+/// Atomically apply a batch of placement and/or constraint updates, running placement validation
+/// once after every component in the batch has moved (avoiding false transient overlaps when
+/// swapping two components in one command).
+pub fn set_placements_batch(
+    board: &mut BoardState,
+    items: &[(String, Option<Placement>, Option<PlacementConstraint>)],
+) -> Result<(Vec<String>, Vec<Diagnostic>), PlaceError> {
+    if items.is_empty() {
+        return Err(PlaceError::invalid_argument(
+            "set_placements_batch requires at least one target component",
+        ));
+    }
+
+    let mut trial = board.clone();
+    let mut affected = Vec::with_capacity(items.len());
+    for (target, placement_opt, constraint_opt) in items {
+        let comp = trial
             .find_component_mut(target)
             .ok_or_else(|| PlaceError::instance_not_found(target))?;
-        comp.placement = Some(Placement::new(
-            placement.u,
-            placement.v,
-            placement.rot_deg,
-            placement.side,
-        ));
-        if let Some(c) = constraint {
-            comp.constraint = c;
+        if let Some(pl) = placement_opt {
+            comp.placement = Some(Placement::new(pl.u, pl.v, pl.rot_deg, pl.side));
         }
-        comp.path.clone()
-    };
+        if let Some(c) = constraint_opt {
+            comp.constraint = c.clone();
+        }
+        if !affected.contains(&comp.path) {
+            affected.push(comp.path.clone());
+        }
+    }
 
+    *board = trial;
     let validation = validate_placement(board);
-    Ok(validation.diagnostics_for_instances(&[comp_path]))
+    let diags = validation.diagnostics_for_instances(&affected);
+    Ok((affected, diags))
 }
 
 /// Move, rotate, or flip a component while enforcing `Locked`, `SlideSegment`, and `RegionBox` constraints.

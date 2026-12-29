@@ -8,7 +8,7 @@ pub mod snapshot;
 pub use board::*;
 pub use diag::{Diagnostic, Severity};
 pub use geom::{
-    BoardFrame, Contour, ContourPrimitive, Point2D, Rect2D, is_octilinear, mst_edges,
+    BoardFrame, Contour, ContourPrimitive, CornerStyle, Point2D, Rect2D, is_octilinear, mst_edges,
     normalize_angle_deg, round4,
 };
 pub use rng::DeterministicRng;

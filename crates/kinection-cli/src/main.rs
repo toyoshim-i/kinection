@@ -60,15 +60,27 @@ pub enum Commands {
         /// Rectangular outer contour 'w,h' or 'u0,v0,u1,v1' in mm
         #[arg(long)]
         rect: Option<String>,
-        /// Optional corner fillet radius in mm for --rect
+        /// Optional uniform corner fillet radius in mm for --rect
         #[arg(long)]
         radius: Option<f64>,
+        /// Optional uniform 45-degree corner chamfer size in mm for --rect
+        #[arg(long)]
+        chamfer: Option<f64>,
+        /// Per-corner override for --rect: '<bl|br|tr|tl|sw|se|ne|nw|all>:<fillet=R|chamfer=D|sharp>' (repeatable)
+        #[arg(long)]
+        corner: Vec<String>,
         /// Polygonal outer contour 'u0,v0;u1,v1;u2,v2;...' in mm
         #[arg(long)]
         polygon: Option<String>,
         /// Add rectangular internal slot/cutout 'u0,v0,u1,v1'
         #[arg(long)]
         cutout_rect: Vec<String>,
+        /// Add circular internal cutout 'u,v,r' in mm (repeatable)
+        #[arg(long)]
+        cutout_circle: Vec<String>,
+        /// Add rounded stadium slot cutout 'u0,v0,u1,v1,width' in mm (repeatable)
+        #[arg(long)]
+        cutout_slot: Vec<String>,
         /// Add polygonal internal cutout 'u0,v0;u1,v1;...'
         #[arg(long)]
         cutout_poly: Vec<String>,
@@ -128,11 +140,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Set component placements ('path=u,v[,rot[,front|back]]') and optional mechanical constraints
+    /// Set component placements ('path=u,v[,rot[,front|back]]') and/or mechanical constraints (supports wildcards with constraint flags)
     PlaceSet {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
-        /// Placement assignments 'path=u,v[,rot[,front|back]]'
+        /// Placement assignments 'path=u,v[,rot[,front|back]]' or component patterns ('AUD_*') when setting constraints only
         #[arg(required = true)]
         specs: Vec<String>,
         /// Lock placed component(s) as fixed anchors
@@ -361,6 +373,9 @@ pub enum Commands {
         /// Lock created copper against rip-up or route-clear
         #[arg(long)]
         lock: bool,
+        /// Commit manual copper even when immediate clearance checks report violations
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         render: bool,
         #[arg(long)]
@@ -451,6 +466,38 @@ pub enum Commands {
         /// Also remove locked copper
         #[arg(long)]
         include_locked: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lock copper tracks and vias matching net selectors, provenance tags, or a bounding region
+    RouteLock {
+        #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
+        board: PathBuf,
+        /// Net selectors to lock (default '*')
+        #[arg(long)]
+        nets: Vec<String>,
+        /// Filter by provenance tag prefix ('auto', 'fanout', 'manual', 'block:mcu')
+        #[arg(long)]
+        provenance: Option<String>,
+        /// Restrict locking to bounding box 'u0,v0,u1,v1'
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unlock copper tracks and vias matching net selectors, provenance tags, or a bounding region
+    RouteUnlock {
+        #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
+        board: PathBuf,
+        /// Net selectors to unlock (default '*')
+        #[arg(long)]
+        nets: Vec<String>,
+        /// Filter by provenance tag prefix ('auto', 'fanout', 'manual', 'block:mcu')
+        #[arg(long)]
+        provenance: Option<String>,
+        /// Restrict unlocking to bounding box 'u0,v0,u1,v1'
+        #[arg(long)]
+        region: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -680,8 +727,12 @@ fn execute_command(
             board,
             rect,
             radius,
+            chamfer,
+            corner,
             polygon,
             cutout_rect,
+            cutout_circle,
+            cutout_slot,
             cutout_poly,
             clear_cutouts,
             json,
@@ -690,8 +741,12 @@ fn execute_command(
                 &board,
                 rect.as_deref(),
                 radius,
+                chamfer,
+                &corner,
                 polygon.as_deref(),
                 &cutout_rect,
+                &cutout_circle,
+                &cutout_slot,
                 &cutout_poly,
                 clear_cutouts,
             ),
@@ -914,6 +969,7 @@ fn execute_command(
             gap,
             block,
             lock,
+            force,
             render,
             json,
         } => (
@@ -928,7 +984,9 @@ fn execute_command(
                 gap,
                 block.as_deref(),
                 lock,
+                force,
                 render,
+                mcp_mode,
             ),
             json,
         ),
@@ -1004,6 +1062,38 @@ fn execute_command(
                 provenance.as_deref(),
                 region.as_deref(),
                 include_locked,
+            ),
+            json,
+        ),
+        Commands::RouteLock {
+            board,
+            nets,
+            provenance,
+            region,
+            json,
+        } => (
+            commands::cmd_route_lock(
+                &board,
+                &nets,
+                provenance.as_deref(),
+                region.as_deref(),
+                true,
+            ),
+            json,
+        ),
+        Commands::RouteUnlock {
+            board,
+            nets,
+            provenance,
+            region,
+            json,
+        } => (
+            commands::cmd_route_lock(
+                &board,
+                &nets,
+                provenance.as_deref(),
+                region.as_deref(),
+                false,
             ),
             json,
         ),
@@ -1177,7 +1267,7 @@ pub fn build_mcp_engine() -> Result<agent_man::DocEngine, String> {
             "place-set" | "place-move" | "place-align" | "place-block" | "place-lock"
             | "place-auto" | "estimate" | "snapshot" => Some("placement"),
             "fanout" | "corridor" | "route-manual" | "route-tune" | "route-auto"
-            | "route-clear" => Some("routing"),
+            | "route-clear" | "route-lock" | "route-unlock" => Some("routing"),
             "pour" | "cleanup" | "silk" | "export-kicad" | "drc" => Some("finishing"),
             "inspect" | "render" => Some("mcp"),
             _ => None,

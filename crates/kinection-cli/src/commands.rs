@@ -10,18 +10,20 @@ use kinection_kicad::{
     sync_board_from_ir, sync_board_from_netlist, write_kicad_pcb,
 };
 use kinection_model::{
-    BoardFrame, BoardState, ComponentSide, Contour, DesignRules, KeepoutZone, LayerRegionCost,
-    LayerStackup, Placement, PlacementConstraint, Point2D, Provenance, Rect2D, RoutingCorridor,
-    compare_states, list_snapshots, load_snapshot, save_snapshot, summarize_metrics,
+    BoardFrame, BoardState, ComponentSide, Contour, CornerStyle, DesignRules, KeepoutZone,
+    LayerRegionCost, LayerStackup, Placement, PlacementConstraint, Point2D, Provenance, Rect2D,
+    RoutingCorridor, compare_states, list_snapshots, load_snapshot, save_snapshot,
+    summarize_metrics,
 };
 use kinection_place::{
     AutoPlaceConfig, align_components, auto_place, define_block, dissolve_block,
     estimate_routing_capacity, move_block, move_component, nudge_component, set_lock,
-    set_placement, validate_placement,
+    set_placements_batch, validate_placement,
 };
 use kinection_route::{
     AutoRouteConfig, DiffPairManualSpec, FanoutConfig, ManualRouteSpec, TuneConfig,
-    add_manual_diffpair, add_manual_route, auto_route, clear_routes, generate_fanout, tune_lengths,
+    add_manual_diffpair_checked, add_manual_route_checked, auto_route, clear_routes,
+    generate_fanout, set_routes_locked, tune_lengths,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -259,12 +261,114 @@ pub fn cmd_init(
     )
 }
 
+fn parse_corner_override(spec: &str) -> Result<(Vec<usize>, CornerStyle), String> {
+    let Some((which_raw, style_raw)) = spec.split_once(':') else {
+        return Err(format!(
+            "Expected --corner '<bl|br|tr|tl|sw|se|ne|nw|all>:<fillet=R|chamfer=D|sharp>', got '{spec}'"
+        ));
+    };
+    let indices = match which_raw.trim().to_ascii_lowercase().as_str() {
+        "bl" | "sw" | "bottom-left" => vec![0],
+        "br" | "se" | "bottom-right" => vec![1],
+        "tr" | "ne" | "top-right" => vec![2],
+        "tl" | "nw" | "top-left" => vec![3],
+        "all" | "*" => vec![0, 1, 2, 3],
+        other => {
+            return Err(format!(
+                "Unknown corner '{other}' in '{spec}' (use bl, br, tr, tl, sw, se, ne, nw, or all)"
+            ));
+        }
+    };
+    let st = style_raw.trim().to_ascii_lowercase();
+    let style = if st == "sharp" || st == "none" || st == "0" {
+        CornerStyle::Sharp
+    } else if let Some(v) = st.strip_prefix("fillet=").or_else(|| st.strip_prefix("radius=")) {
+        let r = v
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid fillet radius in '{spec}'"))?;
+        if r < 0.0 {
+            return Err(format!("Negative fillet radius in '{spec}'"));
+        }
+        CornerStyle::Fillet { radius_mm: r }
+    } else if let Some(v) = st.strip_prefix("chamfer=") {
+        let d = v
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid chamfer size in '{spec}'"))?;
+        if d < 0.0 {
+            return Err(format!("Negative chamfer size in '{spec}'"));
+        }
+        CornerStyle::Chamfer { size_mm: d }
+    } else {
+        return Err(format!(
+            "Invalid corner style '{style_raw}' in '{spec}' (use fillet=R, chamfer=D, or sharp)"
+        ));
+    };
+    Ok((indices, style))
+}
+
+fn parse_cutout_circle(spec: &str) -> Result<Contour, String> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Expected --cutout-circle 'u,v,r', got '{spec}'"
+        ));
+    }
+    let u = parts[0]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid u in --cutout-circle '{spec}'"))?;
+    let v = parts[1]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid v in --cutout-circle '{spec}'"))?;
+    let r = parts[2]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid radius in --cutout-circle '{spec}'"))?;
+    if r <= 0.0 {
+        return Err(format!("Circle cutout radius must be > 0 in '{spec}'"));
+    }
+    Ok(Contour::circle(Point2D::new(u, v), r))
+}
+
+fn parse_cutout_slot(spec: &str) -> Result<Contour, String> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() != 5 {
+        return Err(format!(
+            "Expected --cutout-slot 'u0,v0,u1,v1,width', got '{spec}'"
+        ));
+    }
+    let u0 = parts[0]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid u0 in --cutout-slot '{spec}'"))?;
+    let v0 = parts[1]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid v0 in --cutout-slot '{spec}'"))?;
+    let u1 = parts[2]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid u1 in --cutout-slot '{spec}'"))?;
+    let v1 = parts[3]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid v1 in --cutout-slot '{spec}'"))?;
+    let width = parts[4]
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid width in --cutout-slot '{spec}'"))?;
+    if width <= 0.0 {
+        return Err(format!("Slot cutout width must be > 0 in '{spec}'"));
+    }
+    Ok(Contour::slot(Point2D::new(u0, v0), Point2D::new(u1, v1), width))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_outline(
     board_path: &Path,
     rect: Option<&str>,
     radius: Option<f64>,
+    chamfer: Option<f64>,
+    corner_specs: &[String],
     polygon: Option<&str>,
     cutout_rects: &[String],
+    cutout_circles: &[String],
+    cutout_slots: &[String],
     cutout_polys: &[String],
     clear_cutouts: bool,
 ) -> CommandResult {
@@ -280,10 +384,25 @@ pub fn cmd_outline(
             Ok(r) => r,
             Err(e) => return CommandResult::err(e),
         };
-        board.outline.outer = match radius {
-            Some(rad) if rad > 0.0 => Contour::rounded_rect(r.u0, r.v0, r.u1, r.v1, rad),
-            _ => Contour::rect(r.u0, r.v0, r.u1, r.v1),
+        let base_corner = if let Some(rad) = radius.filter(|&x| x > 0.0) {
+            CornerStyle::Fillet { radius_mm: rad }
+        } else if let Some(ch) = chamfer.filter(|&x| x > 0.0) {
+            CornerStyle::Chamfer { size_mm: ch }
+        } else {
+            CornerStyle::Sharp
         };
+        let mut corners = [base_corner; 4];
+        for cs in corner_specs {
+            match parse_corner_override(cs) {
+                Ok((idxs, style)) => {
+                    for idx in idxs {
+                        corners[idx] = style;
+                    }
+                }
+                Err(e) => return CommandResult::err(e),
+            }
+        }
+        board.outline.outer = Contour::rect_with_corners(r.u0, r.v0, r.u1, r.v1, corners);
     } else if let Some(p_str) = polygon {
         let pts = match parse_polyline(p_str) {
             Ok(p) if p.len() >= 3 => p,
@@ -298,6 +417,18 @@ pub fn cmd_outline(
                 .outline
                 .cutouts
                 .push(Contour::rect(r.u0, r.v0, r.u1, r.v1)),
+            Err(e) => return CommandResult::err(e),
+        }
+    }
+    for cc in cutout_circles {
+        match parse_cutout_circle(cc) {
+            Ok(c) => board.outline.cutouts.push(c),
+            Err(e) => return CommandResult::err(e),
+        }
+    }
+    for cs in cutout_slots {
+        match parse_cutout_slot(cs) {
+            Ok(c) => board.outline.cutouts.push(c),
             Err(e) => return CommandResult::err(e),
         }
     }
@@ -565,70 +696,85 @@ pub fn cmd_place_set(
         None
     };
 
-    let mut all_diags = Vec::new();
-    let mut updated = Vec::new();
+    let mut batch: Vec<(String, Option<Placement>, Option<PlacementConstraint>)> = Vec::new();
     for spec in specs {
-        let Some((target, rhs)) = spec.split_once('=') else {
-            return CommandResult::err(format!(
-                "Expected 'path=u,v[,rot[,front|back]]', got '{spec}'"
+        if let Some((target, rhs)) = spec.split_once('=') {
+            let fields: Vec<&str> = rhs.split(',').map(str::trim).collect();
+            if fields.len() < 2 || fields.len() > 4 {
+                return CommandResult::err(format!(
+                    "Expected 'u,v[,rot[,front|back]]' in '{spec}'"
+                ));
+            }
+            let Ok(u) = fields[0].parse::<f64>() else {
+                return CommandResult::err(format!("Invalid u in '{spec}'"));
+            };
+            let Ok(v) = fields[1].parse::<f64>() else {
+                return CommandResult::err(format!("Invalid v in '{spec}'"));
+            };
+            let rot = if fields.len() >= 3 {
+                match fields[2].parse::<f64>() {
+                    Ok(r) => r,
+                    Err(_) => return CommandResult::err(format!("Invalid rotation in '{spec}'")),
+                }
+            } else {
+                0.0
+            };
+            let side = if fields.len() == 4 {
+                match fields[3].to_ascii_lowercase().as_str() {
+                    "back" | "b" | "b.cu" => ComponentSide::Back,
+                    _ => ComponentSide::Front,
+                }
+            } else {
+                ComponentSide::Front
+            };
+            batch.push((
+                target.trim().to_string(),
+                Some(Placement::new(u, v, rot, side)),
+                constraint.clone(),
             ));
-        };
-        let fields: Vec<&str> = rhs.split(',').map(str::trim).collect();
-        if fields.len() < 2 || fields.len() > 4 {
-            return CommandResult::err(format!(
-                "Expected 'u,v[,rot[,front|back]]' in '{spec}'"
-            ));
-        }
-        let Ok(u) = fields[0].parse::<f64>() else {
-            return CommandResult::err(format!("Invalid u in '{spec}'"));
-        };
-        let Ok(v) = fields[1].parse::<f64>() else {
-            return CommandResult::err(format!("Invalid v in '{spec}'"));
-        };
-        let rot = if fields.len() >= 3 {
-            match fields[2].parse::<f64>() {
-                Ok(r) => r,
-                Err(_) => return CommandResult::err(format!("Invalid rotation in '{spec}'")),
-            }
         } else {
-            0.0
-        };
-        let side = if fields.len() == 4 {
-            match fields[3].to_ascii_lowercase().as_str() {
-                "back" | "b" | "b.cu" => ComponentSide::Back,
-                _ => ComponentSide::Front,
+            // Coordinate-free constraint update (supports wildcards such as `AUD_*` with `--region`).
+            if constraint.is_none() {
+                return CommandResult::err(format!(
+                    "Expected 'path=u,v[,rot[,front|back]]' (or pass a constraint flag such as --region/--lock/--free/--slide), got '{spec}'"
+                ));
             }
-        } else {
-            ComponentSide::Front
-        };
-
-        match set_placement(
-            &mut board,
-            target.trim(),
-            Placement::new(u, v, rot, side),
-            constraint.clone(),
-        ) {
-            Ok(diags) => {
-                updated.push(target.trim().to_string());
-                all_diags.extend(diags);
-            }
-            Err(e) => {
-                if let Some(d) = e.diagnostic() {
+            let pats = parse_csv_list(std::slice::from_ref(spec));
+            let matched = board.select_components(&pats);
+            if matched.is_empty() {
+                let err = kinection_place::PlaceError::instance_not_found(spec.trim());
+                if let Some(d) = err.diagnostic() {
                     return CommandResult::err_structured(
                         d.format_agent_line(mcp_mode),
                         serde_json::json!({ "diagnostic": d }),
                     );
                 }
-                return CommandResult::err(e.to_string());
+                return CommandResult::err(err.to_string());
+            }
+            for path in matched {
+                batch.push((path, None, constraint.clone()));
             }
         }
     }
+
+    let (updated, all_diags) = match set_placements_batch(&mut board, &batch) {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(d) = e.diagnostic() {
+                return CommandResult::err_structured(
+                    d.format_agent_line(mcp_mode),
+                    serde_json::json!({ "diagnostic": d }),
+                );
+            }
+            return CommandResult::err(e.to_string());
+        }
+    };
 
     if let Err(e) = board.save_to_path(board_path) {
         return CommandResult::err(e.to_string());
     }
     let img = maybe_render_preview(&board, want_render, Vec::new(), None);
-    let mut msg = format!("Placed {} component(s): {}", updated.len(), updated.join(", "));
+    let mut msg = format!("Updated {} component(s): {}", updated.len(), updated.join(", "));
     for d in &all_diags {
         msg.push('\n');
         msg.push_str(&d.format_agent_line(mcp_mode));
@@ -1133,7 +1279,9 @@ pub fn cmd_route_manual(
     gap: Option<f64>,
     block_id: Option<&str>,
     lock: bool,
+    force: bool,
     want_render: bool,
+    mcp_mode: bool,
 ) -> CommandResult {
     let mut board = match BoardState::load_from_path(board_path) {
         Ok(b) => b,
@@ -1162,15 +1310,43 @@ pub fn cmd_route_manual(
             provenance,
             locked: lock,
         };
-        match add_manual_diffpair(&mut board, &spec) {
-            Ok(ids) => {
+        match add_manual_diffpair_checked(&mut board, &spec, force) {
+            Ok(outcome) if !outcome.committed => {
+                let mut msg = format!(
+                    "Manual diffpair rejected: {} clearance violation(s) detected (pass --force to commit anyway)",
+                    outcome.diagnostics.len()
+                );
+                for d in &outcome.diagnostics {
+                    msg.push('\n');
+                    msg.push_str(&d.format_agent_line(mcp_mode));
+                }
+                CommandResult::err_structured(
+                    msg,
+                    serde_json::json!({
+                        "committed": false,
+                        "diagnostics": outcome.diagnostics,
+                    }),
+                )
+            }
+            Ok(outcome) => {
                 if let Err(e) = board.save_to_path(board_path) {
                     return CommandResult::err(e.to_string());
                 }
                 let img = maybe_render_preview(&board, want_render, Vec::new(), None);
+                let mut msg = format!(
+                    "Added {} differential-pair track segments",
+                    outcome.created_ids.len()
+                );
+                for d in &outcome.diagnostics {
+                    msg.push('\n');
+                    msg.push_str(&d.format_agent_line(mcp_mode));
+                }
                 CommandResult::ok(
-                    format!("Added {} differential-pair track segments", ids.len()),
-                    serde_json::json!({ "created_ids": ids }),
+                    msg,
+                    serde_json::json!({
+                        "created_ids": outcome.created_ids,
+                        "diagnostics": outcome.diagnostics,
+                    }),
                 )
                 .with_image(img)
             }
@@ -1208,15 +1384,47 @@ pub fn cmd_route_manual(
             provenance,
             locked: lock,
         };
-        match add_manual_route(&mut board, &spec) {
-            Ok(ids) => {
+        match add_manual_route_checked(&mut board, &spec, force) {
+            Ok(outcome) if !outcome.committed => {
+                let mut msg = format!(
+                    "Manual route on '{}' rejected: {} clearance violation(s) detected (pass --force to commit anyway)",
+                    net_name,
+                    outcome.diagnostics.len()
+                );
+                for d in &outcome.diagnostics {
+                    msg.push('\n');
+                    msg.push_str(&d.format_agent_line(mcp_mode));
+                }
+                CommandResult::err_structured(
+                    msg,
+                    serde_json::json!({
+                        "net": net_name,
+                        "committed": false,
+                        "diagnostics": outcome.diagnostics,
+                    }),
+                )
+            }
+            Ok(outcome) => {
                 if let Err(e) = board.save_to_path(board_path) {
                     return CommandResult::err(e.to_string());
                 }
                 let img = maybe_render_preview(&board, want_render, Vec::new(), None);
+                let mut msg = format!(
+                    "Added {} manual copper item(s) on '{}'",
+                    outcome.created_ids.len(),
+                    net_name
+                );
+                for d in &outcome.diagnostics {
+                    msg.push('\n');
+                    msg.push_str(&d.format_agent_line(mcp_mode));
+                }
                 CommandResult::ok(
-                    format!("Added {} manual copper item(s) on '{}'", ids.len(), net_name),
-                    serde_json::json!({ "net": net_name, "created_ids": ids }),
+                    msg,
+                    serde_json::json!({
+                        "net": net_name,
+                        "created_ids": outcome.created_ids,
+                        "diagnostics": outcome.diagnostics,
+                    }),
                 )
                 .with_image(img)
             }
@@ -1410,6 +1618,47 @@ pub fn cmd_route_clear(
         serde_json::json!({
             "tracks_removed": tracks_removed,
             "vias_removed": vias_removed,
+        }),
+    )
+}
+
+pub fn cmd_route_lock(
+    board_path: &Path,
+    nets: &[String],
+    provenance: Option<&str>,
+    region: Option<&str>,
+    locked: bool,
+) -> CommandResult {
+    let mut board = match BoardState::load_from_path(board_path) {
+        Ok(b) => b,
+        Err(e) => return CommandResult::err(e.to_string()),
+    };
+    let pats = {
+        let p = parse_csv_list(nets);
+        if p.is_empty() {
+            vec!["*".into()]
+        } else {
+            p
+        }
+    };
+    let reg = match region {
+        Some(rs) => match parse_rect_or_wh(rs) {
+            Ok(r) => Some(r),
+            Err(e) => return CommandResult::err(e),
+        },
+        None => None,
+    };
+    let (tracks_updated, vias_updated) = set_routes_locked(&mut board, &pats, provenance, reg, locked);
+    if let Err(e) = board.save_to_path(board_path) {
+        return CommandResult::err(e.to_string());
+    }
+    let verb = if locked { "Locked" } else { "Unlocked" };
+    CommandResult::ok(
+        format!("{verb} {tracks_updated} track segment(s) and {vias_updated} via(s)"),
+        serde_json::json!({
+            "locked": locked,
+            "tracks_updated": tracks_updated,
+            "vias_updated": vias_updated,
         }),
     )
 }
