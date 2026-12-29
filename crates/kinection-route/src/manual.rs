@@ -679,6 +679,80 @@ pub(crate) fn offset_octilinear_polyline(
     Ok(out)
 }
 
+/// Reusable selector for matching copper tracks and vias by net pattern, provenance prefix,
+/// and optional bounding region (shared by `clear_routes` and `set_routes_locked`).
+struct RouteFilter<'a> {
+    match_all_nets: bool,
+    selected_nets: BTreeSet<String>,
+    provenance_prefix: Option<&'a str>,
+    region: Option<Rect2D>,
+}
+
+impl<'a> RouteFilter<'a> {
+    fn new(
+        board: &BoardState,
+        net_patterns: &[String],
+        provenance_prefix: Option<&'a str>,
+        region: Option<Rect2D>,
+    ) -> Self {
+        let match_all_nets =
+            net_patterns.is_empty() || net_patterns.iter().any(|p| p.trim() == "*");
+        let selected_nets = if match_all_nets {
+            BTreeSet::new()
+        } else {
+            let mut s: BTreeSet<String> = board.select_nets(net_patterns).into_iter().collect();
+            for pat in net_patterns {
+                let trimmed = pat.trim();
+                if !trimmed.is_empty() && !trimmed.contains('*') && !trimmed.contains("..") {
+                    s.insert(trimmed.to_string());
+                }
+            }
+            s
+        };
+        let provenance_prefix = provenance_prefix.map(str::trim).filter(|p| !p.is_empty());
+        Self {
+            match_all_nets,
+            selected_nets,
+            provenance_prefix,
+            region,
+        }
+    }
+
+    fn matches_track(&self, seg: &TrackSegment) -> bool {
+        if !self.match_all_nets && !self.selected_nets.contains(&seg.net) {
+            return false;
+        }
+        if let Some(pfx) = self.provenance_prefix {
+            if !seg.provenance.tag_string().starts_with(pfx) {
+                return false;
+            }
+        }
+        if let Some(rect) = self.region {
+            if !rect.intersects_segment(seg.start, seg.end) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_via(&self, via: &Via) -> bool {
+        if !self.match_all_nets && !self.selected_nets.contains(&via.net) {
+            return false;
+        }
+        if let Some(pfx) = self.provenance_prefix {
+            if !via.provenance.tag_string().starts_with(pfx) {
+                return false;
+            }
+        }
+        if let Some(rect) = self.region {
+            if !rect.contains(via.at) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Remove tracks and vias matching `net_patterns`, optional `provenance_prefix`, optional `region`,
 /// and `include_locked`, returning `(tracks_removed, vias_removed)`.
 pub fn clear_routes(
@@ -688,65 +762,18 @@ pub fn clear_routes(
     region: Option<Rect2D>,
     include_locked: bool,
 ) -> (usize, usize) {
-    let match_all_nets =
-        net_patterns.is_empty() || net_patterns.iter().any(|p| p.trim() == "*");
-    let selected_nets: BTreeSet<String> = if match_all_nets {
-        BTreeSet::new()
-    } else {
-        let mut s: BTreeSet<String> = board.select_nets(net_patterns).into_iter().collect();
-        for pat in net_patterns {
-            let trimmed = pat.trim();
-            if !trimmed.is_empty() && !trimmed.contains('*') && !trimmed.contains("..") {
-                s.insert(trimmed.to_string());
-            }
-        }
-        s
-    };
-
-    let prefix = provenance_prefix.map(str::trim).filter(|p| !p.is_empty());
+    let filter = RouteFilter::new(board, net_patterns, provenance_prefix, region);
 
     let tracks_before = board.tracks.len();
-    board.tracks.retain(|seg| {
-        if !include_locked && seg.locked {
-            return true;
-        }
-        if !match_all_nets && !selected_nets.contains(&seg.net) {
-            return true;
-        }
-        if let Some(pfx) = prefix {
-            if !seg.provenance.tag_string().starts_with(pfx) {
-                return true;
-            }
-        }
-        if let Some(rect) = region {
-            if !rect.intersects_segment(seg.start, seg.end) {
-                return true;
-            }
-        }
-        false
-    });
+    board
+        .tracks
+        .retain(|seg| (!include_locked && seg.locked) || !filter.matches_track(seg));
     let tracks_removed = tracks_before - board.tracks.len();
 
     let vias_before = board.vias.len();
-    board.vias.retain(|via| {
-        if !include_locked && via.locked {
-            return true;
-        }
-        if !match_all_nets && !selected_nets.contains(&via.net) {
-            return true;
-        }
-        if let Some(pfx) = prefix {
-            if !via.provenance.tag_string().starts_with(pfx) {
-                return true;
-            }
-        }
-        if let Some(rect) = region {
-            if !rect.contains(via.at) {
-                return true;
-            }
-        }
-        false
-    });
+    board
+        .vias
+        .retain(|via| (!include_locked && via.locked) || !filter.matches_via(via));
     let vias_removed = vias_before - board.vias.len();
 
     (tracks_removed, vias_removed)
@@ -761,39 +788,11 @@ pub fn set_routes_locked(
     region: Option<Rect2D>,
     locked: bool,
 ) -> (usize, usize) {
-    let match_all_nets =
-        net_patterns.is_empty() || net_patterns.iter().any(|p| p.trim() == "*");
-    let selected_nets: BTreeSet<String> = if match_all_nets {
-        BTreeSet::new()
-    } else {
-        let mut s: BTreeSet<String> = board.select_nets(net_patterns).into_iter().collect();
-        for pat in net_patterns {
-            let trimmed = pat.trim();
-            if !trimmed.is_empty() && !trimmed.contains('*') && !trimmed.contains("..") {
-                s.insert(trimmed.to_string());
-            }
-        }
-        s
-    };
-
-    let prefix = provenance_prefix.map(str::trim).filter(|p| !p.is_empty());
+    let filter = RouteFilter::new(board, net_patterns, provenance_prefix, region);
 
     let mut tracks_updated = 0usize;
     for seg in &mut board.tracks {
-        if !match_all_nets && !selected_nets.contains(&seg.net) {
-            continue;
-        }
-        if let Some(pfx) = prefix {
-            if !seg.provenance.tag_string().starts_with(pfx) {
-                continue;
-            }
-        }
-        if let Some(rect) = region {
-            if !rect.intersects_segment(seg.start, seg.end) {
-                continue;
-            }
-        }
-        if seg.locked != locked {
+        if filter.matches_track(seg) && seg.locked != locked {
             seg.locked = locked;
             tracks_updated += 1;
         }
@@ -801,20 +800,7 @@ pub fn set_routes_locked(
 
     let mut vias_updated = 0usize;
     for via in &mut board.vias {
-        if !match_all_nets && !selected_nets.contains(&via.net) {
-            continue;
-        }
-        if let Some(pfx) = prefix {
-            if !via.provenance.tag_string().starts_with(pfx) {
-                continue;
-            }
-        }
-        if let Some(rect) = region {
-            if !rect.contains(via.at) {
-                continue;
-            }
-        }
-        if via.locked != locked {
+        if filter.matches_via(via) && via.locked != locked {
             via.locked = locked;
             vias_updated += 1;
         }
