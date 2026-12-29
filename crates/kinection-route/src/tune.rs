@@ -602,7 +602,7 @@ fn collect_length_and_skew_diagnostics(
     let tuned_set: BTreeSet<&str> = tuned_nets.iter().map(String::as_str).collect();
     let mut diags = Vec::new();
 
-    // 1. Check `board.rules.max_lengths`
+    // 1.Check `board.rules.max_lengths`
     for ml in &board.rules.max_lengths {
         let group_nets = board.select_nets(&ml.nets);
         for net_name in group_nets {
@@ -610,7 +610,10 @@ fn collect_length_and_skew_diagnostics(
                 continue;
             }
             let len = board.net_connectivity(&net_name).total_routed_length_mm;
-            if len > ml.max_length_mm + 1e-4 {
+            if ml.max_length_mm > 0.0
+                && ml.max_length_mm < 100_000.0
+                && len > ml.max_length_mm + 1e-4
+            {
                 diags.push(
                     Diagnostic::error(
                         codes::LENGTH_LIMIT_EXCEEDED,
@@ -619,8 +622,22 @@ fn collect_length_and_skew_diagnostics(
                             ml.name, ml.max_length_mm
                         ),
                     )
-                    .with_nets([net_name]),
+                    .with_nets([net_name.clone()]),
                 );
+            }
+            if let Some(min_mm) = ml.min_length_mm {
+                if len + 1e-4 < min_mm {
+                    diags.push(
+                        Diagnostic::error(
+                            codes::LENGTH_LIMIT_EXCEEDED,
+                            format!(
+                                "Net '{net_name}' routed length {len:.3} mm is below min_length '{}' limit {:.3} mm",
+                                ml.name, min_mm
+                            ),
+                        )
+                        .with_nets([net_name]),
+                    );
+                }
             }
         }
     }

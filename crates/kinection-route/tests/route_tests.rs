@@ -443,3 +443,201 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
         tune_rep.max_skew_after_mm
     );
 }
+
+#[test]
+fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
+    use kinection_model::{DiffPairConstraint, PadDef, PadKind, PadShape, TrackSegment};
+    use kinection_model::geom::point_to_segment_distance;
+
+    let mut board = BoardState::new(
+        "rp2350b_qfn80_mock",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 42.0, 30.0);
+
+    // 5 vertical right-facing QFN-80 pads: 0.78 x 0.22 mm at exact 0.40 mm pitch!
+    let mut qfn_pads = Vec::new();
+    for i in 0..5 {
+        qfn_pads.push(PadDef {
+            number: (i + 1).to_string(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect,
+            local_x: 4.80,
+            local_y: ((i as f64) - 2.0) * 0.40,
+            local_angle_deg: 0.0,
+            size_w: 0.78,
+            size_h: 0.22,
+            drill_mm: None,
+            layers: vec!["F.Cu".into()],
+        });
+    }
+    board.footprints.insert(
+        "FP:QFN80_SIDE".into(),
+        FootprintDef {
+            footprint_id: "FP:QFN80_SIDE".into(),
+            pads: qfn_pads,
+            courtyards: vec![vec![(-5.5, -5.5), (5.5, -5.5), (5.5, 5.5), (-5.5, 5.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+
+    // Target 5-pin 1.27 mm pitch connector on the right
+    board
+        .footprints
+        .insert("FP:HDR5".into(), make_row_footprint("FP:HDR5", 5, 1.27, true));
+
+    let net_specs = [
+        ("1", "SIG_A", NetRole::Signal, None),
+        ("2", "PWR_3V3", NetRole::Power, Some(0.80)),
+        ("3", "SIG_B", NetRole::Signal, None),
+        ("4", "USB_DP", NetRole::Signal, None),
+        ("5", "USB_DM", NetRole::Signal, None),
+    ];
+
+    let mut u1_bindings = Vec::new();
+    let mut j1_bindings = Vec::new();
+    for &(pin, net_name, role, width_opt) in &net_specs {
+        u1_bindings.push(ComponentPadBinding {
+            pad_number: pin.into(),
+            port_name: pin.into(),
+            etype: "passive".into(),
+            net: Some(net_name.into()),
+        });
+        j1_bindings.push(ComponentPadBinding {
+            pad_number: pin.into(),
+            port_name: pin.into(),
+            etype: "passive".into(),
+            net: Some(net_name.into()),
+        });
+        board.nets.push(NetDef {
+            name: net_name.into(),
+            width_mm: width_opt,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role,
+            pads: vec![
+                PadRef {
+                    component_path: "MCU.U1".into(),
+                    component_ref: "U1".into(),
+                    pad_number: pin.into(),
+                    port_name: pin.into(),
+                    etype: "passive".into(),
+                },
+                PadRef {
+                    component_path: "CONN.J1".into(),
+                    component_ref: "J1".into(),
+                    pad_number: pin.into(),
+                    port_name: pin.into(),
+                    etype: "passive".into(),
+                },
+            ],
+        });
+    }
+
+    // Place U1 intentionally OFF the 0.10 mm grid (`u = 10.03, v = 15.05`)!
+    board.components.push(ComponentInstance {
+        uuid: "u_mcu".into(),
+        path: "MCU.U1".into(),
+        module_name: "RP2350B".into(),
+        refdes: "U1".into(),
+        value: "RP2350B".into(),
+        footprint_id: "FP:QFN80_SIDE".into(),
+        mpn: None,
+        dnp: false,
+        properties: Default::default(),
+        pads: u1_bindings,
+        placement: Some(Placement::new(10.03, 15.05, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+    board.components.push(ComponentInstance {
+        uuid: "u_conn".into(),
+        path: "CONN.J1".into(),
+        module_name: "Conn".into(),
+        refdes: "J1".into(),
+        value: "CONN".into(),
+        footprint_id: "FP:HDR5".into(),
+        mpn: None,
+        dnp: false,
+        properties: Default::default(),
+        pads: j1_bindings,
+        placement: Some(Placement::new(33.0, 15.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+
+    board.rules.diffpairs.push(DiffPairConstraint {
+        name: "USB_D".into(),
+        pos_net: "USB_DP".into(),
+        neg_net: "USB_DM".into(),
+        width_mm: 0.20,
+        gap_mm: 0.20,
+        max_skew_mm: 1.5,
+        min_width_mm: Some(0.18),
+        max_width_mm: Some(0.25),
+        min_gap_mm: Some(0.15),
+        max_gap_mm: Some(0.55),
+        pad_escape_mm: Some(2.0),
+        max_uncoupled_mm: Some(0.0),
+    });
+
+    let rep = auto_route(&mut board, &AutoRouteConfig::default()).expect("auto_route offgrid QFN");
+    assert_eq!(
+        rep.status,
+        RouteStatus::Complete,
+        "expected all 5 nets routed on off-grid 0.40 mm QFN, got: {rep:#?}"
+    );
+    assert!(rep.unrouted.is_empty());
+
+    // 1. Wide 0.80 mm PWR_3V3 net must neck down near the 0.40 mm QFN pad AND widen on its open trunk!
+    let pwr_widths: Vec<f64> = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "PWR_3V3")
+        .map(|t| t.width_mm)
+        .collect();
+    assert!(
+        pwr_widths.iter().any(|&w| w <= 0.21),
+        "expected <= 0.20 mm neckdown segment on PWR_3V3, got widths {pwr_widths:?}"
+    );
+    assert!(
+        pwr_widths.iter().any(|&w| w >= 0.60),
+        "expected widened >= 0.60 mm trunk segment on PWR_3V3, got widths {pwr_widths:?}"
+    );
+
+    // 2. Coupled USB_DP / USB_DM must have 0.00 mm uncoupled length outside 2.0 mm pad_escape!
+    let dp_pads: Vec<Point2D> = board
+        .world_pads()
+        .into_iter()
+        .filter(|p| p.net.as_deref() == Some("USB_DP"))
+        .map(|p| p.center)
+        .collect();
+    let dp_segs: Vec<&TrackSegment> = board.tracks.iter().filter(|t| t.net == "USB_DP").collect();
+    let dm_segs: Vec<&TrackSegment> = board.tracks.iter().filter(|t| t.net == "USB_DM").collect();
+    assert!(!dp_segs.is_empty() && !dm_segs.is_empty());
+
+    for seg in &dp_segs {
+        for t in [0.25, 0.50, 0.75] {
+            let pt = seg.start.lerp(seg.end, t);
+            if dp_pads.iter().any(|p| p.dist(pt) <= 2.0) {
+                continue;
+            }
+            let min_edge_gap = dm_segs
+                .iter()
+                .filter(|s| s.layer == seg.layer)
+                .map(|s| point_to_segment_distance(pt, s.start, s.end) - 0.5 * (seg.width_mm + s.width_mm))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (0.149..=0.551).contains(&min_edge_gap),
+                "coupled USB_DP sample at {pt:?} had out-of-range edge gap {min_edge_gap} mm"
+            );
+        }
+    }
+}

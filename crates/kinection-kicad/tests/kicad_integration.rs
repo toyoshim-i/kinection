@@ -633,6 +633,7 @@ fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
     board.rules.max_lengths.push(MaxLengthConstraint {
         name: "sig_max".into(),
         nets: vec!["SIG".into()],
+        min_length_mm: None,
         max_length_mm: 50.0,
     });
     board.rules.skew_groups.push(SkewGroupConstraint {
@@ -1197,4 +1198,240 @@ fn test_rp2350b_multipad_paste_usb_c_null_value_and_lowercase_mpn() {
     );
     assert_eq!(drc.violation_count, 0);
     assert_eq!(drc.unconnected_count, 0);
+}
+
+#[test]
+fn test_kinema_toml_physical_rules_wire_hub_nearby_and_legacy_fp_text_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let pretty_dir = tmp.path().join("TscMock.pretty");
+    fs::create_dir_all(&pretty_dir).unwrap();
+
+    // Edge connector with `(attr allow_soldermask_bridges)`, `F.Cu` + `B.Cu` pads, `B.CrtYd`,
+    // and legacy KiCad 6/7 `(fp_text reference "REF**" ... (hide yes))`.
+    let edge_mod = r#"(footprint "Edge_2x2"
+        (version 20241229)
+        (generator "tsc_gen_footprints")
+        (layer "F.Cu")
+        (attr allow_soldermask_bridges)
+        (pad "1" smd rect (at -1.27 2.0) (size 1.5 3.0) (layers "B.Cu" "B.Mask"))
+        (pad "2" smd rect (at 1.27 2.0) (size 1.5 3.0) (layers "B.Cu" "B.Mask"))
+        (pad "3" smd rect (at -1.27 2.0) (size 1.5 3.0) (layers "F.Cu" "F.Mask"))
+        (pad "4" smd rect (at 1.27 2.0) (size 1.5 3.0) (layers "F.Cu" "F.Mask"))
+        (fp_line (start -3 0.2) (end 3 0.2) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (fp_line (start 3 0.2) (end 3 4.0) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (fp_line (start 3 4.0) (end -3 4.0) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (fp_line (start -3 4.0) (end -3 0.2) (stroke (width 0.05) (type solid)) (layer "F.CrtYd"))
+        (fp_line (start -3 0.2) (end 3 0.2) (stroke (width 0.05) (type solid)) (layer "B.CrtYd"))
+        (fp_line (start 3 0.2) (end 3 4.0) (stroke (width 0.05) (type solid)) (layer "B.CrtYd"))
+        (fp_line (start 3 4.0) (end -3 4.0) (stroke (width 0.05) (type solid)) (layer "B.CrtYd"))
+        (fp_line (start -3 4.0) (end -3 0.2) (stroke (width 0.05) (type solid)) (layer "B.CrtYd"))
+        (fp_text reference "REF**" (at 0 -1) (layer "F.SilkS") (hide yes)
+            (effects (font (size 1 1) (thickness 0.15))))
+        (fp_text value "EDGE" (at 0 1.5) (layer "F.Fab")
+            (effects (font (size 1 1) (thickness 0.15))))
+    )"#;
+    fs::write(pretty_dir.join("Edge_2x2.kicad_mod"), edge_mod).unwrap();
+
+    fs::write(
+        tmp.path().join("fp-lib-table"),
+        "(fp_lib_table\n  (lib (name \"TscMock\")(type \"KiCad\")(uri \"${KIPRJMOD}/TscMock.pretty\")(options \"\")(descr \"\"))\n)\n",
+    )
+    .unwrap();
+
+    let kinema_toml = r#"
+[project]
+name = "tsc_msx_mock"
+
+[rules]
+preset = "jlcpcb-2layer"
+default = { track_width = "0.2mm", clearance = "0.15mm" }
+min_copper_edge_clearance = "0.35mm"
+
+[rules.length.qspi_length]
+netclass = "QSPI"
+exclude = ["MCU.QSPI_SS"]
+max = "17mm"
+
+[rules.skew.qspi_data_skew]
+nets = ["MCU.QSPI_SD0", "MCU.QSPI_SD1"]
+max = "1mm"
+
+[rules.diffpair.rp_usb_d]
+pair = "MCU.RP_USB_D"
+min_width = "0.18mm"
+max_width = "0.25mm"
+min_gap = "0.15mm"
+max_gap = "0.55mm"
+max_skew = "4mm"
+pad_escape = "2mm"
+max_uncoupled = "0mm"
+
+[netclass.QSPI]
+track_width = "0.2mm"
+clearance = "0.15mm"
+
+[netclass.Power3V3]
+track_width = "0.8mm"
+clearance = "0.15mm"
+"#;
+
+    let ir = serde_json::json!({
+        "top_module": "TscMsxMock",
+        "components": [
+            {
+                "path": "CART.J1",
+                "module_name": "EdgeConn",
+                "uuid": "aaaaaaaa-1111-4111-8111-111111111111",
+                "refdes": "J1",
+                "footprint": "TscMock:Edge_2x2",
+                "mpn": null,
+                "value": "SLOT"
+            },
+            {
+                "path": "MCU.C1",
+                "module_name": "Cap",
+                "uuid": "bbbbbbbb-2222-4222-8222-222222222222",
+                "refdes": "C1",
+                "footprint": "Capacitor_SMD:C_0402_1005Metric",
+                "mpn": "CL05A104",
+                "value": "100nF"
+            }
+        ],
+        "nets": [
+            {
+                "name": "MCU.QSPI_SD0",
+                "netclass": "QSPI",
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "1" },
+                    { "component_path": "MCU.C1", "component_ref": "C1", "pad_number": "2" }
+                ]
+            },
+            {
+                "name": "MCU.QSPI_SD1",
+                "netclass": "QSPI",
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "2" }
+                ]
+            },
+            {
+                "name": "MCU.QSPI_SS",
+                "netclass": "QSPI",
+                "pads": []
+            },
+            {
+                "name": "MCU.RP_USB_DP",
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "3" }
+                ]
+            },
+            {
+                "name": "MCU.RP_USB_DM",
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "4" }
+                ]
+            },
+            {
+                "name": "V3V3",
+                "netclass": "Power3V3",
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "3", "etype": "power_in", "decouple_required": true },
+                    { "component_path": "MCU.C1", "component_ref": "C1", "pad_number": "1", "etype": "passive" }
+                ]
+            }
+        ],
+        "diffpairs": [
+            {
+                "name": "MCU.RP_USB_D",
+                "positive_net": "MCU.RP_USB_DP",
+                "negative_net": "MCU.RP_USB_DM"
+            }
+        ],
+        "nearby_groups": [
+            {
+                "hub_wire": "MCU.IOVDD_HUB",
+                "hub_path": "TscMsxMock",
+                "max_distance": "3.5mm",
+                "members": ["MCU.IOVDD_A", "MCU.C1_VDD"],
+                "pads": [
+                    { "component_path": "CART.J1", "component_ref": "J1", "pad_number": "3", "etype": "power_in", "decouple_required": true },
+                    { "component_path": "MCU.C1", "component_ref": "C1", "pad_number": "1", "etype": "passive", "decouple_required": false }
+                ]
+            }
+        ]
+    });
+
+    let search = FootprintSearchConfig {
+        project_dir: Some(tmp.path().to_path_buf()),
+        fp_lib_table: Some(tmp.path().join("fp-lib-table")),
+        ..Default::default()
+    };
+    let mut board = BoardState::new(
+        "default",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+
+    sync_board_from_ir(&mut board, &ir.to_string(), Some(kinema_toml), &search)
+        .expect("sync tsc-style kinema.toml + IR");
+
+    assert_eq!(board.project_name, "tsc_msx_mock");
+    assert!((board.rules.edge_clearance_mm - 0.35).abs() < 1e-6);
+    assert!((board.rules.default_netclass.track_width_mm - 0.20).abs() < 1e-6);
+    assert!((board.rules.netclasses["Power3V3"].track_width_mm - 0.80).abs() < 1e-6);
+
+    // `[rules.length.qspi_length]` selected QSPI nets excluding MCU.QSPI_SS
+    assert_eq!(board.rules.max_lengths.len(), 1);
+    assert_eq!(board.rules.max_lengths[0].name, "qspi_length");
+    assert_eq!(
+        board.rules.max_lengths[0].nets,
+        vec!["MCU.QSPI_SD0".to_string(), "MCU.QSPI_SD1".to_string()]
+    );
+    assert!((board.rules.max_lengths[0].max_length_mm - 17.0).abs() < 1e-6);
+
+    // `[rules.skew.qspi_data_skew]`
+    assert_eq!(board.rules.skew_groups.len(), 1);
+    assert!((board.rules.skew_groups[0].max_skew_mm - 1.0).abs() < 1e-6);
+
+    // `[rules.diffpair.rp_usb_d]` + `ir.diffpairs`
+    assert_eq!(board.rules.diffpairs.len(), 1);
+    let dp = &board.rules.diffpairs[0];
+    assert_eq!(dp.name, "MCU.RP_USB_D");
+    assert_eq!(dp.pos_net, "MCU.RP_USB_DP");
+    assert_eq!(dp.neg_net, "MCU.RP_USB_DM");
+    assert_eq!(dp.min_width_mm, Some(0.18));
+    assert_eq!(dp.max_gap_mm, Some(0.55));
+    assert!((dp.max_skew_mm - 4.0).abs() < 1e-6);
+    assert_eq!(dp.pad_escape_mm, Some(2.0));
+    assert_eq!(dp.max_uncoupled_mm, Some(0.0));
+
+    // Wire-hub `nearby_groups` normalized to component-anchored `CART.J1` -> `["MCU.C1"]` with 3.5 mm limit
+    assert_eq!(board.nearby_groups.len(), 1);
+    assert_eq!(board.nearby_groups[0].hub_path, "CART.J1");
+    assert_eq!(board.nearby_groups[0].members, vec!["MCU.C1".to_string()]);
+    assert_eq!(board.nearby_groups[0].max_distance_mm, Some(3.5));
+
+    board.find_component_mut("CART.J1").unwrap().placement =
+        Some(Placement::new(15.0, 10.0, 0.0, ComponentSide::Front));
+    board.find_component_mut("MCU.C1").unwrap().placement =
+        Some(Placement::new(15.0, 16.0, 0.0, ComponentSide::Front));
+
+    let pcb_text = export_kicad_pcb(&board).unwrap();
+    assert!(pcb_text.contains("allow_soldermask_bridges"));
+    assert!(
+        !pcb_text.contains("(fp_text reference"),
+        "legacy fp_text reference must be converted without duplication:\n{pcb_text}"
+    );
+    assert!(
+        pcb_text.contains("(property \"Reference\" \"J1\"") && pcb_text.contains("(hide yes)"),
+        "hidden Reference flag from legacy fp_text must be preserved"
+    );
+
+    let (pro_json, dru_text) = export_kicad_pro_and_dru(&board).unwrap();
+    assert!(pro_json.contains("\"netclass\": \"Power3V3\""));
+    assert!(dru_text.contains("(constraint diff_pair_gap (min 0.15mm))"));
+    assert!(
+        !dru_text.contains("(max 0.55mm)"),
+        "diff_pair_gap max must be omitted from .kicad_dru when pad_escape > 0"
+    );
 }

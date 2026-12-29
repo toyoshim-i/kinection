@@ -1,12 +1,14 @@
 use crate::RouteError;
 use crate::geom_util::{
     CachedOutline, build_net_clearance_map, circle_hits_keepout, coalesce_collinear_octilinear,
-    copper_sets_conflict, dist_point_to_pad, keepout_forbids_track, keepout_forbids_via,
+    copper_sets_conflict, dist_point_to_pad, is_track_segment_clean, keepout_forbids_track,
+    keepout_forbids_via, octilinearize_polyline,
 };
+use crate::manual::offset_octilinear_polyline;
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{
-    BoardState, Diagnostic, NetRole, Point2D, Provenance, Rect2D, RoutingCorridor, TrackSegment,
-    Via, WorldPad, codes, deterministic_uuid, round4,
+    BoardState, Diagnostic, DiffPairConstraint, NetRole, Point2D, Provenance, Rect2D,
+    RoutingCorridor, TrackSegment, Via, WorldPad, codes, deterministic_uuid, round4,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -182,6 +184,7 @@ struct TerminalSeed {
     ix: usize,
     iy: usize,
     exact_anchor: Point2D,
+    escape_via_pt: Option<(Point2D, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,12 +196,15 @@ struct TerminalCluster {
 #[derive(Debug, Clone)]
 struct RouteJob {
     net: String,
+    nominal_width_mm: f64,
     width_mm: f64,
     clearance_mm: f64,
     via_diam_mm: f64,
     via_drill_mm: f64,
     halo_track_rad_sq_cells: i32,
     halo_track_max_d: i32,
+    extra_probe_max_d: i32,
+    extra_probe_rad_sq_cells: i32,
     halo_via_rad_sq_cells: i32,
     halo_via_max_d: i32,
     /// Precomputed per-cell base step cost (`< 0.0` = blocked for this job).
@@ -225,7 +231,9 @@ struct RoutedSolution {
 #[derive(Debug, Clone)]
 struct SubPath {
     start_anchor: Point2D,
+    start_escape: Option<(Point2D, f64)>,
     end_anchor: Point2D,
+    end_escape: Option<(Point2D, f64)>,
     nodes: Vec<(usize, usize, usize)>,
 }
 
@@ -352,6 +360,8 @@ pub fn auto_route(
         .vias
         .retain(|v| !(selected_set.contains(&v.net) && !v.locked && v.provenance.is_auto()));
 
+    let coupled_dp_nets = route_coupled_diffpairs(board, &selected_set, cfg);
+
     let mut result = execute_negotiation_pass(board, &selected, cfg, false)?;
 
     if cfg.ripup_unlocked && !result.unrouted.is_empty() {
@@ -364,7 +374,11 @@ pub fn auto_route(
                     combined.push(n.clone());
                 }
             }
-            let comb_set: BTreeSet<String> = combined.iter().cloned().collect();
+            let comb_set: BTreeSet<String> = combined
+                .iter()
+                .filter(|n| !coupled_dp_nets.contains(*n) || result.unrouted.contains(*n))
+                .cloned()
+                .collect();
             backup_board
                 .tracks
                 .retain(|t| !(comb_set.contains(&t.net) && !t.locked && t.provenance.is_auto()));
@@ -504,12 +518,14 @@ fn execute_negotiation_pass(
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
     let mut bucket_cache: HashMap<BucketKey, ObstacleBucket> = HashMap::new();
 
-    // Determine max peer half-width among target nets for exact full-halo stamping
-    let max_peer_half_w = target_nets
-        .iter()
-        .filter_map(|n| board.find_net(n))
-        .map(|nd| board.rules.effective_width(nd) * 0.5)
-        .fold(0.10_f64, f64::max);
+    // Baseline signal half-width & clearance so wide power nets do NOT inflate signal-to-signal pitch!
+    let base_signal_w = board
+        .rules
+        .default_netclass
+        .track_width_mm
+        .max(board.rules.min_track_width_mm);
+    let base_signal_hw = base_signal_w * 0.5;
+    let base_min_clr = board.rules.min_clearance_mm;
 
     let plane_size = grid.gw * grid.gh;
     let total_cells = grid.layers.len() * plane_size;
@@ -531,85 +547,136 @@ fn execute_negotiation_pass(
             continue;
         }
 
-        let width_mm = board.rules.effective_width(net_def);
+        let nominal_width_mm = board.rules.effective_width(net_def);
         let clearance_mm = board.rules.effective_clearance(net_def);
         let (via_diam_mm, via_drill_mm) = board.rules.effective_via(net_def);
-        let key = BucketKey {
-            width_um: (width_mm * 1000.0).round() as u32,
-            clr_um: (clearance_mm * 1000.0).round() as u32,
-            via_d_um: (via_diam_mm * 1000.0).round() as u32,
-            via_dr_um: (via_drill_mm * 1000.0).round() as u32,
-        };
-
-        bucket_cache.entry(key).or_insert_with(|| {
-            build_obstacle_bucket(
-                board,
-                &grid,
-                &outline,
-                &all_pads,
-                &net_clr_map,
-                &net_id_map,
-                width_mm,
-                clearance_mm,
-                via_diam_mm,
-                via_drill_mm,
-            )
-        });
-
         let net_id = *net_id_map.get(net_name).unwrap_or(&0);
-        let bucket = bucket_cache.get(&key).unwrap();
-        let clusters = build_terminal_clusters(
-            board,
-            &grid,
-            bucket,
-            net_name,
-            net_id,
-            &conn.pad_clusters,
-        );
-
-        if clusters.iter().any(|c| c.seeds.is_empty()) {
-            let blockers = identify_nearby_blockers(board, &all_pads, net_name);
-            pre_infeasible.push((net_name.clone(), blockers));
-            continue;
-        }
-
+        let corr = board.corridor_for_net(net_name);
         let net_pads: Vec<WorldPad> = all_pads
             .iter()
             .filter(|p| p.net.as_deref() == Some(net_name.as_str()))
             .cloned()
             .collect();
 
-        // Precompute per-cell `base_cost` and `via_allowed` ONCE for this job!
-        let corr = board.corridor_for_net(net_name);
-        let (base_cost, via_allowed, base_via_cost, h_min) =
-            precompute_job_costs(&grid, bucket, net_id, &net_pads, corr, cfg.default_via_cost);
+        // Try nominal width first (with continuous fine-pitch neckdown escape seeds); if a wide
+        // power net still cannot connect across dense fine-pitch decoupling channels, fall back
+        // to `base_signal_w` for A* and post-widen open trunk segments up to `nominal_width_mm`.
+        let mut candidate_widths = vec![nominal_width_mm];
+        if nominal_width_mm > base_signal_w + 1e-4 {
+            if nominal_width_mm > 0.45 && 0.40 > base_signal_w + 0.05 {
+                candidate_widths.push(0.40);
+            }
+            candidate_widths.push(base_signal_w);
+        }
 
-        if !are_clusters_reachable(&grid, &base_cost, &via_allowed, &clusters) {
+        type BuiltJobPrecomp = (f64, Vec<TerminalCluster>, Vec<f32>, Vec<bool>, f32, f32);
+        let mut built_job: Option<BuiltJobPrecomp> = None;
+
+        for &cand_w in &candidate_widths {
+            let key = BucketKey {
+                width_um: (cand_w * 1000.0).round() as u32,
+                clr_um: (clearance_mm * 1000.0).round() as u32,
+                via_d_um: (via_diam_mm * 1000.0).round() as u32,
+                via_dr_um: (via_drill_mm * 1000.0).round() as u32,
+            };
+
+            bucket_cache.entry(key).or_insert_with(|| {
+                build_obstacle_bucket(
+                    board,
+                    &grid,
+                    &outline,
+                    &all_pads,
+                    &net_clr_map,
+                    &net_id_map,
+                    cand_w,
+                    clearance_mm,
+                    via_diam_mm,
+                    via_drill_mm,
+                )
+            });
+
+            let bucket = bucket_cache.get(&key).unwrap();
+            let neck_w = base_signal_w.min(cand_w).min(nominal_width_mm);
+            let clusters = build_terminal_clusters(
+                board,
+                &grid,
+                &outline,
+                &all_pads,
+                &net_clr_map,
+                bucket,
+                net_name,
+                net_id,
+                clearance_mm,
+                neck_w,
+                &conn.pad_clusters,
+            );
+
+            if clusters.iter().any(|c| c.seeds.is_empty()) {
+                continue;
+            }
+
+            let (base_cost, via_allowed, base_via_cost, h_min) = precompute_job_costs(
+                &grid,
+                bucket,
+                net_id,
+                &net_pads,
+                corr,
+                cfg.default_via_cost,
+            );
+
+            if are_clusters_reachable(&grid, &base_cost, &via_allowed, &clusters) {
+                built_job = Some((
+                    cand_w,
+                    clusters,
+                    base_cost,
+                    via_allowed,
+                    base_via_cost,
+                    h_min,
+                ));
+                break;
+            }
+        }
+
+        let Some((width_mm, clusters, base_cost, via_allowed, base_via_cost, h_min)) = built_job
+        else {
             let blockers = identify_nearby_blockers(board, &all_pads, net_name);
             pre_infeasible.push((net_name.clone(), blockers));
             continue;
-        }
+        };
 
-        // Full-halo radius for track-to-track center exclusion: `half_w_self + peer_half_w + clearance`
-        let peer_hw = width_mm.mul_add(0.5, 0.0).max(max_peer_half_w);
-        let halo_track_mm = width_mm * 0.5 + peer_hw + clearance_mm - 1e-4;
+        // Symmetric halo for signal nets (`width_mm <= base_signal_w`) avoids pitch inflation;
+        // wide nets stamp `width_mm` self-halo AND probe `extra_probe_max_d` around their center.
+        let own_hw = width_mm * 0.5;
+        let halo_track_mm = own_hw + own_hw.max(base_signal_hw) + clearance_mm - 1e-4;
         let halo_track_cells_f = halo_track_mm / grid.res;
         let halo_track_max_d = halo_track_cells_f.floor() as i32;
         let halo_track_rad_sq_cells = (halo_track_cells_f * halo_track_cells_f).floor() as i32;
 
-        let halo_via_mm = via_diam_mm * 0.5 + via_diam_mm * 0.5 + clearance_mm - 1e-4;
+        let extra_mm = (own_hw - base_signal_hw).max(0.0) + (clearance_mm - base_min_clr).max(0.0);
+        let (extra_probe_max_d, extra_probe_rad_sq_cells) = if extra_mm > 1e-4 {
+            let ef = extra_mm / grid.res;
+            let ed = ef.ceil() as i32;
+            (ed, (ef * ef).ceil() as i32)
+        } else {
+            (0, 0)
+        };
+
+        let halo_via_mm = via_diam_mm + clearance_mm - 1e-4;
         let halo_via_cells_f = halo_via_mm / grid.res;
         let halo_via_max_d = halo_via_cells_f.floor() as i32;
         let halo_via_rad_sq_cells = (halo_via_cells_f * halo_via_cells_f).floor() as i32;
 
         jobs.push(RouteJob {
             net: net_name.clone(),
+            nominal_width_mm,
             width_mm,
             clearance_mm,
             via_diam_mm,
             via_drill_mm,
             halo_track_rad_sq_cells,
             halo_track_max_d,
+            extra_probe_max_d,
+            extra_probe_rad_sq_cells,
             halo_via_rad_sq_cells,
             halo_via_max_d,
             base_cost,
@@ -658,7 +725,15 @@ fn execute_negotiation_pass(
                 if sol
                     .center_track_cells
                     .iter()
-                    .any(|&idx| halo_track_count[idx] > 1)
+                    .any(|&idx| {
+                        probe_halo_at(
+                            &grid,
+                            &halo_track_count,
+                            idx,
+                            jobs[ji].extra_probe_max_d,
+                            jobs[ji].extra_probe_rad_sq_cells,
+                        ) > 1
+                    })
                     || sol
                         .center_via_cells
                         .iter()
@@ -746,11 +821,17 @@ fn execute_negotiation_pass(
 
         // Bump history cost ONLY on center cells where a job sits inside another job's halo!
         let mut any_conflict = false;
-        for sol in solutions.iter().flatten() {
+        for (ji, sol_opt) in solutions.iter().enumerate() {
+            let Some(sol) = sol_opt else {
+                continue;
+            };
+            let ep_d = jobs[ji].extra_probe_max_d;
+            let ep_sq = jobs[ji].extra_probe_rad_sq_cells;
             for &idx in &sol.center_track_cells {
-                if halo_track_count[idx] > 1 {
+                let hc = probe_halo_at(&grid, &halo_track_count, idx, ep_d, ep_sq);
+                if hc > 1 {
                     any_conflict = true;
-                    history_track[idx] += 1.4 * ((halo_track_count[idx] - 1) as f32);
+                    history_track[idx] += 1.4 * ((hc - 1) as f32);
                 }
             }
             for &idx in &sol.center_via_cells {
@@ -821,6 +902,9 @@ fn execute_negotiation_pass(
             board.vias.extend(sol.vias.clone());
         }
     }
+
+    // Post-widen trunk segments for any wide power/netclass jobs that used narrower routing width
+    widen_committed_power_trunks(board, &outline, &all_pads, &net_clr_map, &jobs, &committed_indices);
 
     let mut routed = already_routed;
     for &ji in &committed_indices {
@@ -1310,12 +1394,18 @@ fn build_obstacle_bucket(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_terminal_clusters(
     board: &BoardState,
     grid: &GridSpec,
+    outline: &CachedOutline,
+    all_pads: &[WorldPad],
+    net_clr_map: &HashMap<String, f64>,
     bucket: &ObstacleBucket,
     net_name: &str,
     net_id: i32,
+    clearance_mm: f64,
+    neck_width_mm: f64,
     pad_clusters: &[Vec<WorldPad>],
 ) -> Vec<TerminalCluster> {
     let plane = grid.gw * grid.gh;
@@ -1340,16 +1430,26 @@ fn build_terminal_clusters(
                 .filter_map(|l| grid.layers.iter().position(|gl| gl == l))
                 .collect();
 
+            let min_pad_dim = pad.size_w.min(pad.size_h);
+            let is_fine_pitch_pad = min_pad_dim <= 0.34;
+
             let pb = pad.bbox().expand(grid.res);
             let (x0, y0, x1, y1) = grid.window_for_bbox(pb, 0.0);
             for &li in &layer_indices {
                 let mut best_for_pad: Option<(f64, usize, usize)> = None;
+                let mut pad_direct_count = 0usize;
                 for iy in y0..y1 {
                     for ix in x0..x1 {
                         if !allowed(li, ix, iy) {
                             continue;
                         }
                         let gp = grid.grid_to_point(ix, iy);
+                        // For narrow fine-pitch pads (e.g. 0.40 mm QFN-80 with 0.22 mm width), only
+                        // accept direct in-pad grid cells that lie within 0.025 mm of the pad's narrow
+                        // centerline; off-grid pads instead use exact continuous axis escape seeds below!
+                        if is_fine_pitch_pad && lateral_offset_from_pad_axis(gp, pad) > 0.025 {
+                            continue;
+                        }
                         let d_pad = dist_point_to_pad(gp, pad);
                         if d_pad <= grid.res * 0.85 {
                             if d_pad <= 1e-4 && seen.insert((li, ix, iy)) {
@@ -1358,7 +1458,9 @@ fn build_terminal_clusters(
                                     ix,
                                     iy,
                                     exact_anchor: pad.center,
+                                    escape_via_pt: None,
                                 });
+                                pad_direct_count += 1;
                             }
                             let dc = gp.dist(pad.center);
                             if best_for_pad.is_none_or(|b| dc < b.0) {
@@ -1374,8 +1476,31 @@ fn build_terminal_clusters(
                             ix: bix,
                             iy: biy,
                             exact_anchor: pad.center,
+                            escape_via_pt: None,
                         });
+                        pad_direct_count += 1;
                     }
+                }
+
+                // If direct grid seeds inside the pad are absent or fine-pitch/wide-trace neckdown
+                // is needed, generate exact continuous pad-axis escape seeds out to clean grid cells!
+                if pad_direct_count == 0 || is_fine_pitch_pad {
+                    add_pad_axis_escape_seeds(
+                        board,
+                        grid,
+                        outline,
+                        all_pads,
+                        net_clr_map,
+                        bucket,
+                        net_name,
+                        net_id,
+                        clearance_mm,
+                        neck_width_mm,
+                        pad,
+                        li,
+                        &mut seen,
+                        &mut seeds,
+                    );
                 }
             }
 
@@ -1407,6 +1532,7 @@ fn build_terminal_clusters(
                                         ix: nx as usize,
                                         iy: ny as usize,
                                         exact_anchor: ep,
+                                        escape_via_pt: None,
                                     });
                                 }
                             }
@@ -1421,6 +1547,162 @@ fn build_terminal_clusters(
         out.push(TerminalCluster { seeds, bbox });
     }
     out
+}
+
+/// Lateral distance from `pt` to the major axis of `pad`.
+fn lateral_offset_from_pad_axis(pt: Point2D, pad: &WorldPad) -> f64 {
+    let loc = if pad.angle_deg.abs() <= 1e-6 {
+        pt
+    } else {
+        pt.rotate_around(pad.center, -pad.angle_deg)
+    };
+    if pad.size_w >= pad.size_h {
+        (loc.v - pad.center.v).abs()
+    } else {
+        (loc.u - pad.center.u).abs()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_pad_axis_escape_seeds(
+    board: &BoardState,
+    grid: &GridSpec,
+    outline: &CachedOutline,
+    all_pads: &[WorldPad],
+    net_clr_map: &HashMap<String, f64>,
+    bucket: &ObstacleBucket,
+    net_name: &str,
+    net_id: i32,
+    clearance_mm: f64,
+    neck_width_mm: f64,
+    pad: &WorldPad,
+    li: usize,
+    seen: &mut BTreeSet<(usize, usize, usize)>,
+    seeds: &mut Vec<TerminalSeed>,
+) {
+    let plane = grid.gw * grid.gh;
+    let allowed = |ix: usize, iy: usize| -> bool {
+        let v = bucket.track_owner[li * plane + iy * grid.gw + ix];
+        v == 0 || v == net_id
+    };
+    let layer_name = &grid.layers[li];
+
+    // Candidate neck widths: nominal neck_width_mm first, then board.rules.min_track_width_mm
+    let min_rule_w = board.rules.min_track_width_mm;
+    let mut try_widths = vec![neck_width_mm.max(min_rule_w)];
+    if min_rule_w + 1e-4 < try_widths[0] {
+        try_widths.push(min_rule_w);
+    }
+
+    // Build major-axis directions (and minor-axis fallback for square/round pads)
+    let rad = pad.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let (maj_dir, half_len) = if pad.size_w >= pad.size_h {
+        ((c, s), pad.size_w * 0.5)
+    } else {
+        ((-s, c), pad.size_h * 0.5)
+    };
+    let mut dirs = vec![maj_dir, (-maj_dir.0, -maj_dir.1)];
+    if (pad.size_w - pad.size_h).abs() <= 0.15 {
+        let min_dir = (-maj_dir.1, maj_dir.0);
+        dirs.push(min_dir);
+        dirs.push((-min_dir.0, -min_dir.1));
+    }
+
+    for &w_esc in &try_widths {
+        let mut added_for_width = 0usize;
+        for &(du, dv) in &dirs {
+            let mut added_for_dir = 0usize;
+            for step in 0..8 {
+                let dist = half_len + 0.25 + (step as f64) * 0.18;
+                let probe_pt = Point2D::new(pad.center.u + du * dist, pad.center.v + dv * dist);
+                let (gx, gy) = grid.to_grid(probe_pt);
+
+                for oy in -1..=1 {
+                    for ox in -1..=1 {
+                        let nx = gx + ox;
+                        let ny = gy + oy;
+                        if nx < 0 || (nx as usize) >= grid.gw || ny < 0 || (ny as usize) >= grid.gh
+                        {
+                            continue;
+                        }
+                        let ux = nx as usize;
+                        let uy = ny as usize;
+                        if !allowed(ux, uy) || seen.contains(&(li, ux, uy)) {
+                            continue;
+                        }
+                        let gp = grid.grid_to_point(ux, uy).round4();
+
+                        // Construct exact octilinear knee `esc_pt` along the pad's continuous axis
+                        // so `pad.center -> esc_pt` exits straight between neighbor pads and
+                        // `esc_pt -> gp` makes a clean 45-degree step onto the grid outside the pads!
+                        let esc_pt = if du.abs() > 0.99 && dv.abs() < 1e-3 {
+                            let lat = (gp.v - pad.center.v).abs();
+                            let eu = gp.u - du.signum() * lat;
+                            if (eu - pad.center.u) * du.signum() < half_len + 0.08 {
+                                continue;
+                            }
+                            Point2D::new(round4(eu), round4(pad.center.v))
+                        } else if dv.abs() > 0.99 && du.abs() < 1e-3 {
+                            let lat = (gp.u - pad.center.u).abs();
+                            let ev = gp.v - dv.signum() * lat;
+                            if (ev - pad.center.v) * dv.signum() < half_len + 0.08 {
+                                continue;
+                            }
+                            Point2D::new(round4(pad.center.u), round4(ev))
+                        } else {
+                            probe_pt.round4()
+                        };
+
+                        let seg1 = octilinearize_polyline(&[pad.center.round4(), esc_pt]);
+                        let seg2 = octilinearize_polyline(&[esc_pt, gp]);
+                        let clean = seg1
+                            .windows(2)
+                            .chain(seg2.windows(2))
+                            .all(|seg_w| {
+                                seg_w[0].dist(seg_w[1]) <= 1e-5
+                                    || is_track_segment_clean(
+                                        board,
+                                        outline,
+                                        all_pads,
+                                        net_clr_map,
+                                        net_name,
+                                        clearance_mm,
+                                        layer_name,
+                                        seg_w[0],
+                                        seg_w[1],
+                                        w_esc,
+                                    )
+                            });
+
+                        if clean && seen.insert((li, ux, uy)) {
+                            seeds.push(TerminalSeed {
+                                layer: li,
+                                ix: ux,
+                                iy: uy,
+                                exact_anchor: pad.center.round4(),
+                                escape_via_pt: Some((esc_pt, w_esc)),
+                            });
+                            added_for_dir += 1;
+                            added_for_width += 1;
+                            if added_for_dir >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if added_for_dir >= 2 {
+                        break;
+                    }
+                }
+                if added_for_dir >= 2 {
+                    break;
+                }
+            }
+        }
+        if added_for_width > 0 {
+            break;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,6 +1813,7 @@ fn route_single_job(
                 ix,
                 iy,
                 exact_anchor: pt,
+                escape_via_pt: None,
             });
         }
         tree_seeds.extend(target_cluster.seeds.iter().cloned());
@@ -1713,7 +1996,14 @@ fn astar_connect(
                 continue;
             }
 
-            let cm = (base + history_track[n_cell]) * (1.0 + (halo_track_count[n_cell] as f32) * pressure);
+            let hc = probe_halo_at(
+                grid,
+                halo_track_count,
+                n_cell,
+                job.extra_probe_max_d,
+                job.extra_probe_rad_sq_cells,
+            );
+            let cm = (base + history_track[n_cell]) * (1.0 + (hc as f32) * pressure);
             let step_len = if (nd & 1) == 1 { SQRT_2 } else { 1.0 };
             let ng = gs + step_len * cm + bend;
 
@@ -1805,9 +2095,49 @@ fn astar_connect(
 
     Some(SubPath {
         start_anchor: starts[start_i].exact_anchor,
+        start_escape: starts[start_i].escape_via_pt,
         end_anchor: targets[target_i].exact_anchor,
+        end_escape: targets[target_i].escape_via_pt,
         nodes: rev_nodes,
     })
+}
+
+#[inline]
+fn probe_halo_at(
+    grid: &GridSpec,
+    halo_track_count: &[u16],
+    g_cell: usize,
+    extra_max_d: i32,
+    extra_rad_sq: i32,
+) -> u16 {
+    if extra_max_d <= 0 {
+        return halo_track_count[g_cell];
+    }
+    let plane = grid.gw * grid.gh;
+    let l = g_cell / plane;
+    let p_idx = g_cell % plane;
+    let iy = (p_idx / grid.gw) as i32;
+    let ix = (p_idx % grid.gw) as i32;
+    let mut best = halo_track_count[g_cell];
+    for dy in -extra_max_d..=extra_max_d {
+        let ny = iy + dy;
+        if ny < 0 || ny >= grid.gh as i32 {
+            continue;
+        }
+        for dx in -extra_max_d..=extra_max_d {
+            if dx * dx + dy * dy > extra_rad_sq {
+                continue;
+            }
+            let nx = ix + dx;
+            if nx >= 0 && nx < grid.gw as i32 {
+                let c = halo_track_count[l * plane + (ny as usize) * grid.gw + (nx as usize)];
+                if c > best {
+                    best = c;
+                }
+            }
+        }
+    }
+    best
 }
 
 fn compute_stamped_cells(
@@ -1827,6 +2157,38 @@ fn compute_stamped_cells(
     let rv_sq = job.halo_via_rad_sq_cells;
 
     for sp in subpaths {
+        if !sp.nodes.is_empty() {
+            let start_l = sp.nodes[0].0;
+            let first_gp = grid.grid_to_point(sp.nodes[0].1, sp.nodes[0].2);
+            if let Some((esc_pt, esc_w)) = sp.start_escape {
+                stamp_escape_segment_halo(
+                    grid,
+                    start_l,
+                    sp.start_anchor,
+                    esc_pt,
+                    first_gp,
+                    esc_w,
+                    job.clearance_mm,
+                    &mut center_track,
+                    &mut halo_track,
+                );
+            }
+            let &(end_l, eix, eiy) = sp.nodes.last().unwrap();
+            let last_gp = grid.grid_to_point(eix, eiy);
+            if let Some((esc_pt, esc_w)) = sp.end_escape {
+                stamp_escape_segment_halo(
+                    grid,
+                    end_l,
+                    last_gp,
+                    esc_pt,
+                    sp.end_anchor,
+                    esc_w,
+                    job.clearance_mm,
+                    &mut center_track,
+                    &mut halo_track,
+                );
+            }
+        }
         for (idx, &(l, ix, iy)) in sp.nodes.iter().enumerate() {
             center_track.push(l * plane + iy * grid.gw + ix);
 
@@ -1889,6 +2251,52 @@ fn compute_stamped_cells(
     (center_track, center_via, halo_track, halo_via)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stamp_escape_segment_halo(
+    grid: &GridSpec,
+    layer: usize,
+    p0: Point2D,
+    p1: Point2D,
+    p2: Point2D,
+    esc_w: f64,
+    clr_mm: f64,
+    center_track: &mut Vec<usize>,
+    halo_track: &mut Vec<usize>,
+) {
+    let plane = grid.gw * grid.gh;
+    let halo_mm = esc_w + clr_mm - 1e-4;
+    let hf = halo_mm / grid.res;
+    let max_d = hf.floor() as i32;
+    let rad_sq = (hf * hf).floor() as i32;
+
+    for (a, b) in [(p0, p1), (p1, p2)] {
+        let len = a.dist(b);
+        let steps = ((len / (grid.res * 0.5)).ceil() as usize).max(1);
+        for k in 0..=steps {
+            let pt = a.lerp(b, (k as f64) / (steps as f64));
+            let (gx, gy) = grid.to_grid(pt);
+            if gx >= 0 && (gx as usize) < grid.gw && gy >= 0 && (gy as usize) < grid.gh {
+                center_track.push(layer * plane + (gy as usize) * grid.gw + (gx as usize));
+            }
+            for dy in -max_d..=max_d {
+                let ny = gy + dy;
+                if ny < 0 || ny >= grid.gh as i32 {
+                    continue;
+                }
+                for dx in -max_d..=max_d {
+                    if dx * dx + dy * dy > rad_sq {
+                        continue;
+                    }
+                    let nx = gx + dx;
+                    if nx >= 0 && nx < grid.gw as i32 {
+                        halo_track.push(layer * plane + (ny as usize) * grid.gw + (nx as usize));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn materialize_solution_copper(
     grid: &GridSpec,
     job: &RouteJob,
@@ -1908,13 +2316,42 @@ fn materialize_solution_copper(
         if sp.nodes.is_empty() {
             continue;
         }
-        let mut run_layer = sp.nodes[0].0;
-        let mut run_pts: Vec<Point2D> = Vec::new();
-        let first_gp = grid.grid_to_point(sp.nodes[0].1, sp.nodes[0].2);
-        if sp.start_anchor.dist(first_gp) > 1e-4 {
-            run_pts.push(sp.start_anchor.round4());
+        let first_layer_idx = sp.nodes[0].0;
+        let first_gp = grid.grid_to_point(sp.nodes[0].1, sp.nodes[0].2).round4();
+
+        if let Some((esc_pt, neck_w)) = sp.start_escape {
+            let p1 = octilinearize_polyline(&[sp.start_anchor.round4(), esc_pt]);
+            let p2 = octilinearize_polyline(&[esc_pt, first_gp]);
+            emit_simplified_segments(
+                &job.net,
+                &grid.layers[first_layer_idx],
+                neck_w,
+                provenance,
+                locked,
+                &p1,
+                &mut seg_counter,
+                &mut sol.tracks,
+            );
+            emit_simplified_segments(
+                &job.net,
+                &grid.layers[first_layer_idx],
+                neck_w,
+                provenance,
+                locked,
+                &p2,
+                &mut seg_counter,
+                &mut sol.tracks,
+            );
         }
-        run_pts.push(first_gp.round4());
+
+        let mut run_layer = first_layer_idx;
+        let mut run_pts: Vec<Point2D> = Vec::new();
+        if sp.start_escape.is_none() && sp.start_anchor.dist(first_gp) > 1e-4 {
+            let entry = octilinearize_polyline(&[sp.start_anchor.round4(), first_gp]);
+            run_pts.extend(entry);
+        } else {
+            run_pts.push(first_gp);
+        }
 
         for &(l, ix, iy) in &sp.nodes[1..] {
             let gp = grid.grid_to_point(ix, iy).round4();
@@ -1954,8 +2391,9 @@ fn materialize_solution_copper(
         }
 
         let last_gp = *run_pts.last().unwrap();
-        if sp.end_anchor.dist(last_gp) > 1e-4 {
-            run_pts.push(sp.end_anchor.round4());
+        if sp.end_escape.is_none() && sp.end_anchor.dist(last_gp) > 1e-4 {
+            let exit = octilinearize_polyline(&[last_gp, sp.end_anchor.round4()]);
+            run_pts.extend(exit.into_iter().skip(1));
         }
         emit_simplified_segments(
             &job.net,
@@ -1967,6 +2405,31 @@ fn materialize_solution_copper(
             &mut seg_counter,
             &mut sol.tracks,
         );
+
+        if let Some((esc_pt, neck_w)) = sp.end_escape {
+            let p1 = octilinearize_polyline(&[last_gp, esc_pt]);
+            let p2 = octilinearize_polyline(&[esc_pt, sp.end_anchor.round4()]);
+            emit_simplified_segments(
+                &job.net,
+                &grid.layers[run_layer],
+                neck_w,
+                provenance,
+                locked,
+                &p1,
+                &mut seg_counter,
+                &mut sol.tracks,
+            );
+            emit_simplified_segments(
+                &job.net,
+                &grid.layers[run_layer],
+                neck_w,
+                provenance,
+                locked,
+                &p2,
+                &mut seg_counter,
+                &mut sol.tracks,
+            );
+        }
     }
 }
 
@@ -2301,4 +2764,764 @@ fn nearest_components_to_rect(board: &BoardState, rect: Rect2D, count: usize) ->
         .collect();
     dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     dists.into_iter().take(count).map(|(_, p)| p).collect()
+}
+
+/// Post-widen open trunk segments of wide power/netclass jobs that fell back to narrower width
+/// so they still achieve maximum safe copper width up to `nominal_width_mm`.
+fn widen_committed_power_trunks(
+    board: &mut BoardState,
+    outline: &CachedOutline,
+    all_pads: &[WorldPad],
+    net_clr_map: &HashMap<String, f64>,
+    jobs: &[RouteJob],
+    committed_indices: &[usize],
+) {
+    for &ji in committed_indices {
+        let job = &jobs[ji];
+        if job.nominal_width_mm <= job.width_mm + 1e-4 {
+            continue;
+        }
+        let nom = job.nominal_width_mm;
+        let cur = job.width_mm;
+        let candidates = [
+            nom,
+            round4(cur + (nom - cur) * 0.75),
+            round4(cur + (nom - cur) * 0.50),
+            round4(cur + (nom - cur) * 0.25),
+        ];
+
+        for idx in 0..board.tracks.len() {
+            if board.tracks[idx].net != job.net
+                || board.tracks[idx].locked
+                || !board.tracks[idx].provenance.is_auto()
+                || board.tracks[idx].width_mm >= nom - 1e-4
+                || board.tracks[idx].length_mm() < 0.35
+            {
+                continue;
+            }
+            let seg_layer = board.tracks[idx].layer.clone();
+            let a = board.tracks[idx].start;
+            let b = board.tracks[idx].end;
+
+            for &cand_w in &candidates {
+                if cand_w <= board.tracks[idx].width_mm + 1e-4 {
+                    continue;
+                }
+                if is_track_segment_clean(
+                    board,
+                    outline,
+                    all_pads,
+                    net_clr_map,
+                    &job.net,
+                    job.clearance_mm,
+                    &seg_layer,
+                    a,
+                    b,
+                    cand_w,
+                ) {
+                    board.tracks[idx].width_mm = round4(cand_w);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Route coupled differential pairs (`board.rules.diffpairs`) together before single-ended
+/// PathFinder negotiation so same-layer coupled gap, width, and intra-pair skew satisfy
+/// `kinema check --strict` (`max_uncoupled = 0mm`) and KiCad DRC.
+fn route_coupled_diffpairs(
+    board: &mut BoardState,
+    selected_set: &BTreeSet<String>,
+    cfg: &AutoRouteConfig,
+) -> BTreeSet<String> {
+    let mut routed_dp_nets = BTreeSet::new();
+    if board.rules.diffpairs.is_empty() {
+        return routed_dp_nets;
+    }
+
+    let grid = GridSpec::from_board(board, cfg.grid_res_mm);
+    let outline = CachedOutline::from_board_outline(&board.outline);
+    let net_clr_map = build_net_clearance_map(board);
+    let provenance = Provenance::Auto {
+        group: format!("{}:diffpair", cfg.group_name),
+        phase: cfg.phase,
+    };
+
+    let diffpairs: Vec<DiffPairConstraint> = board.rules.diffpairs.clone();
+    for dp in &diffpairs {
+        if !selected_set.contains(&dp.pos_net) || !selected_set.contains(&dp.neg_net) {
+            continue;
+        }
+        let pos_conn = board.net_connectivity(&dp.pos_net);
+        let neg_conn = board.net_connectivity(&dp.neg_net);
+        if pos_conn.is_fully_routed() && neg_conn.is_fully_routed() {
+            continue;
+        }
+        if pos_conn.pad_clusters.len() < 2 || neg_conn.pad_clusters.len() < 2 {
+            continue;
+        }
+
+        if try_route_one_coupled_diffpair(
+            board,
+            &grid,
+            &outline,
+            &net_clr_map,
+            dp,
+            cfg,
+            &provenance,
+        ) {
+            routed_dp_nets.insert(dp.pos_net.clone());
+            routed_dp_nets.insert(dp.neg_net.clone());
+        }
+    }
+
+    routed_dp_nets
+}
+
+fn try_route_one_coupled_diffpair(
+    board: &mut BoardState,
+    grid: &GridSpec,
+    outline: &CachedOutline,
+    net_clr_map: &HashMap<String, f64>,
+    dp: &DiffPairConstraint,
+    cfg: &AutoRouteConfig,
+    provenance: &Provenance,
+) -> bool {
+    let all_pads = board.world_pads();
+    let pos_pads: Vec<WorldPad> = all_pads
+        .iter()
+        .filter(|p| p.net.as_deref() == Some(dp.pos_net.as_str()))
+        .cloned()
+        .collect();
+    let neg_pads: Vec<WorldPad> = all_pads
+        .iter()
+        .filter(|p| p.net.as_deref() == Some(dp.neg_net.as_str()))
+        .cloned()
+        .collect();
+    if pos_pads.len() < 2 || neg_pads.len() < 2 {
+        return false;
+    }
+
+    // Pair adjacent (pos, neg) pads at each component/endpoint (`dist <= 4.0 mm`), picking the
+    // two farthest endpoint pairs across the board (so duplicate USB-C A6/B6 pads pair cleanly).
+    let mut pairs: Vec<(WorldPad, WorldPad)> = Vec::new();
+    for pp in &pos_pads {
+        if let Some(np) = neg_pads
+            .iter()
+            .filter(|np| np.component_path == pp.component_path && np.center.dist(pp.center) <= 4.0)
+            .min_by(|a, b| a.center.dist(pp.center).total_cmp(&b.center.dist(pp.center)))
+        {
+            pairs.push((pp.clone(), np.clone()));
+        }
+    }
+    if pairs.len() < 2 {
+        for pp in &pos_pads {
+            if let Some(np) = neg_pads
+                .iter()
+                .filter(|np| np.center.dist(pp.center) <= 4.5)
+                .min_by(|a, b| a.center.dist(pp.center).total_cmp(&b.center.dist(pp.center)))
+            {
+                if !pairs.iter().any(|(ep, _)| ep.center.dist(pp.center) < 0.05) {
+                    pairs.push((pp.clone(), np.clone()));
+                }
+            }
+        }
+    }
+    if pairs.len() < 2 {
+        return false;
+    }
+
+    let mut best_pair_indices: Option<(usize, usize, f64)> = None;
+    for i in 0..pairs.len() {
+        for j in (i + 1)..pairs.len() {
+            if pairs[i].0.component_path == pairs[j].0.component_path
+                && pairs[i].0.pad_number != pairs[j].0.pad_number
+                && pairs[i].0.center.dist(pairs[j].0.center) < 2.5
+            {
+                continue;
+            }
+            let mid_i = pairs[i].0.center.lerp(pairs[i].1.center, 0.5);
+            let mid_j = pairs[j].0.center.lerp(pairs[j].1.center, 0.5);
+            let d = mid_i.dist(mid_j);
+            if d > 0.5 && best_pair_indices.is_none_or(|b| d > b.2) {
+                best_pair_indices = Some((i, j, d));
+            }
+        }
+    }
+    let Some((ia, ib, _)) = best_pair_indices else {
+        return false;
+    };
+    let (pos_a, neg_a) = (&pairs[ia].0, &pairs[ia].1);
+    let (pos_b, neg_b) = (&pairs[ib].0, &pairs[ib].1);
+
+    let width_mm = dp.width_mm.max(board.rules.min_track_width_mm);
+    let gap_mm = dp.gap_mm.max(board.rules.min_clearance_mm);
+    let min_gap = dp.min_gap_mm.unwrap_or(gap_mm).max(board.rules.min_clearance_mm);
+    let half_pitch = (width_mm + gap_mm) * 0.5;
+    let bundle_width = 2.0 * width_mm + gap_mm + 0.02;
+
+    let (Some(pos_def), Some(neg_def)) =
+        (board.find_net(&dp.pos_net), board.find_net(&dp.neg_net))
+    else {
+        return false;
+    };
+    let ext_clr = board
+        .rules
+        .effective_clearance(pos_def)
+        .max(board.rules.effective_clearance(neg_def));
+    let (via_diam, via_drill) = board.rules.effective_via(pos_def);
+    let pad_escape = dp.pad_escape_mm.unwrap_or(2.0).clamp(0.9, 2.0);
+
+    // Map BOTH pos_net and neg_net to the same friendly owner ID `1` in the bundle ObstacleBucket
+    let mut dp_id_map: HashMap<String, i32> = HashMap::with_capacity(board.nets.len());
+    for (idx, net) in board.nets.iter().enumerate() {
+        if net.name == dp.pos_net || net.name == dp.neg_net {
+            dp_id_map.insert(net.name.clone(), 1);
+        } else {
+            dp_id_map.insert(net.name.clone(), (idx + 2) as i32);
+        }
+    }
+
+    let bucket = build_obstacle_bucket(
+        board,
+        grid,
+        outline,
+        &all_pads,
+        net_clr_map,
+        &dp_id_map,
+        bundle_width,
+        ext_clr,
+        via_diam,
+        via_drill,
+    );
+
+    let corr = board
+        .corridor_for_net(&dp.pos_net)
+        .or_else(|| board.corridor_for_net(&dp.neg_net));
+
+    // Order candidate layers: corridor-preferred first, then F.Cu (0), then B.Cu / inner layers
+    let mut layer_order: Vec<usize> = (0..grid.layers.len()).collect();
+    layer_order.sort_by(|&a, &b| {
+        let ca = corr
+            .and_then(|c| c.layer_costs.get(&grid.layers[a]).copied())
+            .unwrap_or(1.0 + (a as f64) * 0.2);
+        let cb = corr
+            .and_then(|c| c.layer_costs.get(&grid.layers[b]).copied())
+            .unwrap_or(1.0 + (b as f64) * 0.2);
+        let ba = if ca < 0.0 { 999.0 } else { ca };
+        let bb = if cb < 0.0 { 999.0 } else { cb };
+        ba.total_cmp(&bb)
+    });
+
+    let plane = grid.gw * grid.gh;
+    let total_cells = grid.layers.len() * plane;
+    let zero_u16 = vec![0u16; total_cells];
+    let zero_via_u16 = vec![0u16; plane];
+    let zero_f32 = vec![0.0f32; total_cells];
+    let zero_via_f32 = vec![0.0f32; plane];
+    let mut scratch = AstarScratch::new(total_cells);
+
+    let mid_a = pos_a.center.lerp(neg_a.center, 0.5);
+    let mid_b = pos_b.center.lerp(neg_b.center, 0.5);
+
+    for &li in &layer_order {
+        let lname = &grid.layers[li];
+        if corr.is_some_and(|c| {
+            c.layer_costs.get(lname).is_some_and(|&v| v < 0.0) && c.regions.is_empty()
+        }) {
+            continue;
+        }
+
+        // Collect clean bundle launch seeds around `mid_a` and `mid_b` within `pad_escape * 0.82`
+        let launch_rad = (pad_escape * 0.82).max(0.95);
+        let collect_bundle_seeds = |mid: Point2D, pa: &WorldPad, na: &WorldPad| -> Vec<TerminalSeed> {
+            let mut out = Vec::new();
+            let pair_pitch = pa.center.dist(na.center);
+            let ideal_dist = if pair_pitch <= 0.65 { 0.85 } else { 0.60 };
+            let min_dist = if pair_pitch <= 0.65 { 0.55 } else { 0.20 };
+            let sb = Rect2D::new(mid.u, mid.v, mid.u, mid.v).expand(launch_rad);
+            let (x0, y0, x1, y1) = grid.window_for_bbox(sb, 0.0);
+            for iy in y0..y1 {
+                for ix in x0..x1 {
+                    let own = bucket.track_owner[li * plane + iy * grid.gw + ix];
+                    if own != 0 && own != 1 {
+                        continue;
+                    }
+                    let gp = grid.grid_to_point(ix, iy);
+                    let dm = gp.dist(mid);
+                    if dm >= min_dist
+                        && dm <= launch_rad
+                        && gp.dist(pa.center) <= pad_escape - 0.05
+                        && gp.dist(na.center) <= pad_escape - 0.05
+                    {
+                        out.push(TerminalSeed {
+                            layer: li,
+                            ix,
+                            iy,
+                            exact_anchor: gp,
+                            escape_via_pt: None,
+                        });
+                    }
+                }
+            }
+            out.sort_by(|s1, s2| {
+                let d1 = (grid.grid_to_point(s1.ix, s1.iy).dist(mid) - ideal_dist).abs();
+                let d2 = (grid.grid_to_point(s2.ix, s2.iy).dist(mid) - ideal_dist).abs();
+                d1.total_cmp(&d2)
+            });
+            out.truncate(28);
+            out
+        };
+
+        let starts = collect_bundle_seeds(mid_a, pos_a, neg_a);
+        let targets = collect_bundle_seeds(mid_b, pos_b, neg_b);
+        if starts.is_empty() || targets.is_empty() {
+            continue;
+        }
+
+        // Build single-layer `base_cost` (`via_allowed = false` so the pair stays coupled on `li`)
+        let mut base_cost = vec![-1.0_f32; total_cells];
+        for iy in 0..grid.gh {
+            for ix in 0..grid.gw {
+                let g_idx = li * plane + iy * grid.gw + ix;
+                let own = bucket.track_owner[g_idx];
+                if own == 0 || own == 1 {
+                    let c = corr.map_or(1.0, |cr| cr.cell_cost(lname, grid.grid_to_point(ix, iy)));
+                    if c >= 0.0 {
+                        base_cost[g_idx] = c as f32;
+                    }
+                }
+            }
+        }
+        let via_allowed = vec![false; plane];
+        let target_bbox =
+            Rect2D::new(mid_b.u, mid_b.v, mid_b.u, mid_b.v).expand(launch_rad);
+
+        let dummy_job = RouteJob {
+            net: dp.name.clone(),
+            nominal_width_mm: bundle_width,
+            width_mm: bundle_width,
+            clearance_mm: ext_clr,
+            via_diam_mm: via_diam,
+            via_drill_mm: via_drill,
+            halo_track_rad_sq_cells: 0,
+            halo_track_max_d: 0,
+            extra_probe_max_d: 0,
+            extra_probe_rad_sq_cells: 0,
+            halo_via_rad_sq_cells: 0,
+            halo_via_max_d: 0,
+            base_cost,
+            via_allowed,
+            base_via_cost: 50.0,
+            h_min: 0.5,
+            clusters: Vec::new(),
+            pads: Vec::new(),
+        };
+
+        let Some(sp) = astar_connect(
+            grid,
+            &dummy_job,
+            cfg,
+            &mut scratch,
+            &starts,
+            &targets,
+            target_bbox,
+            (0, 0, grid.gw, grid.gh),
+            &zero_u16,
+            &zero_via_u16,
+            &zero_f32,
+            &zero_via_f32,
+            0.0,
+        ) else {
+            continue;
+        };
+        if sp.nodes.len() < 2 {
+            continue;
+        }
+
+        let raw_center: Vec<Point2D> = sp
+            .nodes
+            .iter()
+            .map(|&(_, ix, iy)| grid.grid_to_point(ix, iy).round4())
+            .collect();
+        let centerline = smooth_centerline_for_offset(
+            &coalesce_collinear_octilinear(&raw_center),
+            (half_pitch * 2.6).max(0.45),
+            pos_a.center,
+            neg_a.center,
+            pos_b.center,
+            neg_b.center,
+            pad_escape,
+        );
+        if centerline.len() < 2 {
+            continue;
+        }
+
+        let (Ok(off_plus), Ok(off_minus)) = (
+            offset_octilinear_polyline(&centerline, half_pitch),
+            offset_octilinear_polyline(&centerline, -half_pitch),
+        ) else {
+            continue;
+        };
+
+        // Pick non-crossing polarity assignment (`+half_pitch` vs `-half_pitch`)
+        let d_direct = off_plus[0].dist(pos_a.center) + off_minus[0].dist(neg_a.center);
+        let d_swapped = off_minus[0].dist(pos_a.center) + off_plus[0].dist(neg_a.center);
+        let (pos_trunk, neg_trunk) = if d_direct <= d_swapped {
+            (off_plus, off_minus)
+        } else {
+            (off_minus, off_plus)
+        };
+
+        if let Some((pos_tracks, pos_vias, neg_tracks, neg_vias)) = build_and_verify_diffpair_copper(
+            board,
+            outline,
+            &all_pads,
+            net_clr_map,
+            dp,
+            lname,
+            width_mm,
+            min_gap,
+            ext_clr,
+            via_diam,
+            via_drill,
+            pos_a,
+            pos_b,
+            &pos_trunk,
+            neg_a,
+            neg_b,
+            &neg_trunk,
+            provenance,
+            cfg.lock_routed,
+        ) {
+            board.tracks.extend(pos_tracks);
+            board.vias.extend(pos_vias);
+            board.tracks.extend(neg_tracks);
+            board.vias.extend(neg_vias);
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Remove sub-miter grid staircase steps (`< min_seg_len`) from an octilinear centerline so
+/// `offset_octilinear_polyline(±half_pitch)` never folds backwards on 1-cell corners.
+fn smooth_centerline_for_offset(
+    pts: &[Point2D],
+    min_seg_len: f64,
+    pos_a: Point2D,
+    neg_a: Point2D,
+    pos_b: Point2D,
+    neg_b: Point2D,
+    pad_escape: f64,
+) -> Vec<Point2D> {
+    let mut cur = coalesce_collinear_octilinear(pts);
+    for _ in 0..24 {
+        if cur.len() <= 2 {
+            break;
+        }
+        // Trim short leading stub if `cur[1]` still lies inside `pad_escape`
+        if cur[0].dist(cur[1]) < min_seg_len {
+            if cur[1].dist(pos_a) <= pad_escape && cur[1].dist(neg_a) <= pad_escape {
+                cur.remove(0);
+                continue;
+            } else {
+                let rep = octilinearize_polyline(&[cur[0], cur[2]]);
+                cur.splice(0..=2, rep);
+                cur = coalesce_collinear_octilinear(&cur);
+                continue;
+            }
+        }
+        // Trim short trailing stub if `cur[n-2]` still lies inside `pad_escape`
+        let n = cur.len();
+        if cur[n - 2].dist(cur[n - 1]) < min_seg_len {
+            if cur[n - 2].dist(pos_b) <= pad_escape && cur[n - 2].dist(neg_b) <= pad_escape {
+                cur.pop();
+                continue;
+            } else {
+                let rep = octilinearize_polyline(&[cur[n - 3], cur[n - 1]]);
+                cur.splice((n - 3)..n, rep);
+                cur = coalesce_collinear_octilinear(&cur);
+                continue;
+            }
+        }
+        // Replace first short interior segment `cur[i]..cur[i+1]` with clean 2-segment octilinear bridge
+        let mut changed = false;
+        for i in 1..(cur.len() - 2) {
+            if cur[i].dist(cur[i + 1]) < min_seg_len {
+                let rep = octilinearize_polyline(&[cur[i - 1], cur[i + 2]]);
+                cur.splice((i - 1)..=(i + 2), rep);
+                cur = coalesce_collinear_octilinear(&cur);
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+type DiffPairCopper = (Vec<TrackSegment>, Vec<Via>, Vec<TrackSegment>, Vec<Via>);
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_verify_diffpair_copper(
+    board: &BoardState,
+    outline: &CachedOutline,
+    all_pads: &[WorldPad],
+    net_clr_map: &HashMap<String, f64>,
+    dp: &DiffPairConstraint,
+    trunk_layer: &str,
+    width_mm: f64,
+    min_gap: f64,
+    ext_clr: f64,
+    via_diam: f64,
+    via_drill: f64,
+    pos_a: &WorldPad,
+    pos_b: &WorldPad,
+    pos_trunk: &[Point2D],
+    neg_a: &WorldPad,
+    neg_b: &WorldPad,
+    neg_trunk: &[Point2D],
+    provenance: &Provenance,
+    locked: bool,
+) -> Option<DiffPairCopper> {
+    let first_layer = board
+        .stackup
+        .copper_layers
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "F.Cu".into());
+    let last_layer = board
+        .stackup
+        .copper_layers
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "B.Cu".into());
+
+    let mut pos_tracks = Vec::new();
+    let mut pos_vias = Vec::new();
+    let mut neg_tracks = Vec::new();
+    let mut neg_vias = Vec::new();
+    let mut p_cnt = 0usize;
+    let mut n_cnt = 0usize;
+
+    // Emit main coupled trunks on `trunk_layer`
+    emit_simplified_segments(
+        &dp.pos_net,
+        trunk_layer,
+        width_mm,
+        provenance,
+        locked,
+        pos_trunk,
+        &mut p_cnt,
+        &mut pos_tracks,
+    );
+    emit_simplified_segments(
+        &dp.neg_net,
+        trunk_layer,
+        width_mm,
+        provenance,
+        locked,
+        neg_trunk,
+        &mut n_cnt,
+        &mut neg_tracks,
+    );
+
+    // Check main trunks do not violate `min_gap` against each other
+    if copper_sets_conflict(
+        board,
+        &pos_tracks,
+        &pos_vias,
+        min_gap - 1e-3,
+        &neg_tracks,
+        &neg_vias,
+        min_gap - 1e-3,
+    ) {
+        return None;
+    }
+
+    // Helper to connect a pad to a trunk endpoint (directly on `trunk_layer` if the pad carries
+    // `trunk_layer`, or dropping a via at the trunk endpoint if switching layers!).
+    let attach_endpoint = |net_name: &str,
+                               pad: &WorldPad,
+                               trunk_ep: Point2D,
+                               is_start: bool,
+                               tracks_out: &mut Vec<TrackSegment>,
+                               vias_out: &mut Vec<Via>,
+                               cnt: &mut usize|
+     -> bool {
+        let pad_layer = if pad.copper_layers.iter().any(|l| l == trunk_layer) {
+            trunk_layer.to_string()
+        } else if let Some(first_cu) = pad.copper_layers.first() {
+            first_cu.clone()
+        } else {
+            return false;
+        };
+
+        if pad_layer != trunk_layer {
+            // Check via at `trunk_ep` is clean against board obstacles
+            if !outline.circle_inside(trunk_ep, via_diam * 0.5, board.rules.edge_clearance_mm) {
+                return false;
+            }
+            for op in all_pads {
+                if op.net.as_deref() == Some(net_name) {
+                    if op.drill_mm.is_none() && dist_point_to_pad(trunk_ep, op) < via_diam * 0.5 + 0.05 {
+                        return false;
+                    }
+                    continue;
+                }
+                let p_clr = op
+                    .net
+                    .as_ref()
+                    .and_then(|n| net_clr_map.get(n).copied())
+                    .unwrap_or(board.rules.min_clearance_mm)
+                    .max(ext_clr);
+                if (op.copper_layers.iter().any(|l| l == trunk_layer || l == &pad_layer)
+                    && dist_point_to_pad(trunk_ep, op) < via_diam * 0.5 + p_clr - 1e-4)
+                    || op.drill_mm.is_some_and(|dr| {
+                        trunk_ep.dist(op.center)
+                            < dr * 0.5 + via_drill * 0.5 + board.rules.min_hole_to_hole_mm - 1e-4
+                    })
+                {
+                    return false;
+                }
+            }
+            vias_out.push(Via {
+                id: deterministic_uuid(&[
+                    "dp_via",
+                    net_name,
+                    &format!("{:.4},{:.4}", trunk_ep.u, trunk_ep.v),
+                ]),
+                net: net_name.to_string(),
+                at: trunk_ep.round4(),
+                diameter_mm: round4(via_diam),
+                drill_mm: round4(via_drill),
+                layers: (first_layer.clone(), last_layer.clone()),
+                provenance: provenance.clone(),
+                locked,
+            });
+        }
+
+        if pad.center.dist(trunk_ep) <= 1e-4 {
+            return true;
+        }
+
+        // Try both octilinear knee orientations (`octilinearize_polyline` and mirrored knee)
+        let (a, b) = if is_start {
+            (pad.center.round4(), trunk_ep.round4())
+        } else {
+            (trunk_ep.round4(), pad.center.round4())
+        };
+        let cand_a = octilinearize_polyline(&[a, b]);
+        let cand_b = {
+            let mut rev = octilinearize_polyline(&[b, a]);
+            rev.reverse();
+            rev
+        };
+        for pts in [cand_a, cand_b] {
+            let ok = pts.windows(2).all(|w| {
+                w[0].dist(w[1]) <= 1e-5
+                    || is_track_segment_clean(
+                        board,
+                        outline,
+                        all_pads,
+                        net_clr_map,
+                        net_name,
+                        ext_clr,
+                        &pad_layer,
+                        w[0],
+                        w[1],
+                        width_mm,
+                    )
+            });
+            if ok {
+                emit_simplified_segments(
+                    net_name,
+                    &pad_layer,
+                    width_mm,
+                    provenance,
+                    locked,
+                    &pts,
+                    cnt,
+                    tracks_out,
+                );
+                return true;
+            }
+        }
+        false
+    };
+
+    let p_last = *pos_trunk.last()?;
+    let n_last = *neg_trunk.last()?;
+    if !attach_endpoint(
+        &dp.pos_net,
+        pos_a,
+        pos_trunk[0],
+        true,
+        &mut pos_tracks,
+        &mut pos_vias,
+        &mut p_cnt,
+    ) || !attach_endpoint(
+        &dp.pos_net,
+        pos_b,
+        p_last,
+        false,
+        &mut pos_tracks,
+        &mut pos_vias,
+        &mut p_cnt,
+    ) || !attach_endpoint(
+        &dp.neg_net,
+        neg_a,
+        neg_trunk[0],
+        true,
+        &mut neg_tracks,
+        &mut neg_vias,
+        &mut n_cnt,
+    ) || !attach_endpoint(
+        &dp.neg_net,
+        neg_b,
+        n_last,
+        false,
+        &mut neg_tracks,
+        &mut neg_vias,
+        &mut n_cnt,
+    ) {
+        return None;
+    }
+
+    // Verify all segments on both nets against board obstacles AND against each other
+    for seg in pos_tracks.iter().chain(neg_tracks.iter()) {
+        if !is_track_segment_clean(
+            board,
+            outline,
+            all_pads,
+            net_clr_map,
+            &seg.net,
+            ext_clr,
+            &seg.layer,
+            seg.start,
+            seg.end,
+            seg.width_mm,
+        ) {
+            return None;
+        }
+    }
+    let min_board_clr = board.rules.min_clearance_mm;
+    if copper_sets_conflict(
+        board,
+        &pos_tracks,
+        &pos_vias,
+        min_board_clr,
+        &neg_tracks,
+        &neg_vias,
+        min_board_clr,
+    ) {
+        return None;
+    }
+
+    Some((pos_tracks, pos_vias, neg_tracks, neg_vias))
 }

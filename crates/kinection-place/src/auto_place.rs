@@ -2,7 +2,7 @@ use crate::error::PlaceError;
 use crate::validate::{
     PlacementValidation, resolve_nearby_pad_numbers, validate_placement,
 };
-use kinection_model::geom::{polygon_contained_in, polygons_overlap};
+use kinection_model::geom::{point_in_polygon, polygon_contained_in, polygons_overlap};
 use kinection_model::{
     BoardState, ComponentSide, DeterministicRng, NetRole, Placement, PlacementConstraint, Point2D,
     Rect2D, normalize_angle_deg, round4,
@@ -52,6 +52,7 @@ struct CompStatic {
     movable: bool,
     pad_count: usize,
     local_courtyard: Vec<(f64, f64)>,
+    local_opp_obstacles: Vec<Vec<(f64, f64)>>,
     courtyard_area: f64,
     local_pads: Vec<(f64, f64)>,
     pad_num_to_idx: BTreeMap<String, usize>,
@@ -73,6 +74,7 @@ struct CompGeomCache {
     true_bbox: Rect2D,
     inflated_bbox: Rect2D,
     pad_centers: Vec<Point2D>,
+    opp_obstacles: Vec<(Rect2D, Vec<Point2D>)>,
 }
 
 struct NetBinding {
@@ -120,6 +122,7 @@ impl SolverCtx {
                 true_bbox: Rect2D::default(),
                 inflated_bbox: Rect2D::default(),
                 pad_centers: Vec::new(),
+                opp_obstacles: Vec::new(),
             };
         }
         // Fast unrounded Placement transform for SA inner loop
@@ -147,12 +150,24 @@ impl SolverCtx {
             .iter()
             .map(|&(lx, ly)| pl.local_to_board(lx, ly))
             .collect();
+        let opp_obstacles = cs
+            .local_opp_obstacles
+            .iter()
+            .filter_map(|ring| {
+                let poly: Vec<Point2D> = ring
+                    .iter()
+                    .map(|&(lx, ly)| pl.local_to_board(lx, ly))
+                    .collect();
+                Rect2D::from_points(&poly).map(|r| (r.expand(SAFETY_COURTYARD_PAD_MM), poly))
+            })
+            .collect();
 
         CompGeomCache {
             true_poly,
             true_bbox,
             inflated_bbox,
             pad_centers,
+            opp_obstacles,
         }
     }
 
@@ -189,19 +204,32 @@ impl SolverCtx {
         let mut penalty = 0.0;
 
         if self.has_outline && !matches!(self.comps[idx].constraint, PlacementConstraint::Locked) {
-            let inside_bbox = self
-                .outer_bbox
-                .expand(-SAFETY_OUTLINE_MARGIN_MM)
-                .contains_rect(geom.true_bbox);
-            let inside_poly =
-                polygon_contained_in(&geom.true_poly, &self.outer_poly, SAFETY_OUTLINE_MARGIN_MM);
-            if !inside_bbox || !inside_poly {
-                let over_u = (self.outer_bbox.u0 - geom.true_bbox.u0).max(0.0)
-                    + (geom.true_bbox.u1 - self.outer_bbox.u1).max(0.0);
-                let over_v = (self.outer_bbox.v0 - geom.true_bbox.v0).max(0.0)
-                    + (geom.true_bbox.v1 - self.outer_bbox.v1).max(0.0);
-                let dist_center = geom.true_bbox.center().dist(self.outer_bbox.center()) * 0.05;
-                penalty += 12_000.0 + 6_000.0 * (over_u + over_v + dist_center);
+            if matches!(self.comps[idx].constraint, PlacementConstraint::SlideSegment { .. }) {
+                let anchor_pt = Point2D::new(pose.u, pose.v);
+                if !point_in_polygon(anchor_pt, &self.outer_poly) {
+                    penalty += 12_000.0;
+                }
+                for &pc in &geom.pad_centers {
+                    if !point_in_polygon(pc, &self.outer_poly) {
+                        let over = self.outer_bbox.dist_to_point(pc).max(0.05);
+                        penalty += 12_000.0 + 6_000.0 * over;
+                    }
+                }
+            } else {
+                let inside_bbox = self
+                    .outer_bbox
+                    .expand(-SAFETY_OUTLINE_MARGIN_MM)
+                    .contains_rect(geom.true_bbox);
+                let inside_poly =
+                    polygon_contained_in(&geom.true_poly, &self.outer_poly, SAFETY_OUTLINE_MARGIN_MM);
+                if !inside_bbox || !inside_poly {
+                    let over_u = (self.outer_bbox.u0 - geom.true_bbox.u0).max(0.0)
+                        + (geom.true_bbox.u1 - self.outer_bbox.u1).max(0.0);
+                    let over_v = (self.outer_bbox.v0 - geom.true_bbox.v0).max(0.0)
+                        + (geom.true_bbox.v1 - self.outer_bbox.v1).max(0.0);
+                    let dist_center = geom.true_bbox.center().dist(self.outer_bbox.center()) * 0.05;
+                    penalty += 12_000.0 + 6_000.0 * (over_u + over_v + dist_center);
+                }
             }
             for (cut_poly, cut_bbox) in &self.cutouts {
                 if cut_bbox.intersects(geom.true_bbox)
@@ -239,8 +267,28 @@ impl SolverCtx {
         pose_j: CompPose,
         geom_j: &CompGeomCache,
     ) -> f64 {
-        if !pose_i.placed || !pose_j.placed || pose_i.side != pose_j.side {
+        if !pose_i.placed || !pose_j.placed {
             return 0.0;
+        }
+        if pose_i.side != pose_j.side {
+            let mut opp_pen = 0.0;
+            for (ob_box, ob_poly) in &geom_j.opp_obstacles {
+                if geom_i.true_bbox.intersects(*ob_box)
+                    && polygons_overlap(&geom_i.true_poly, ob_poly, 0.0)
+                {
+                    let area = geom_i.true_bbox.overlap_area(*ob_box).max(0.02);
+                    opp_pen += 15_000.0 + 8_000.0 * area;
+                }
+            }
+            for (ob_box, ob_poly) in &geom_i.opp_obstacles {
+                if geom_j.true_bbox.intersects(*ob_box)
+                    && polygons_overlap(&geom_j.true_poly, ob_poly, 0.0)
+                {
+                    let area = geom_j.true_bbox.overlap_area(*ob_box).max(0.02);
+                    opp_pen += 15_000.0 + 8_000.0 * area;
+                }
+            }
+            return opp_pen;
         }
         if !geom_i.inflated_bbox.intersects(geom_j.inflated_bbox) {
             return 0.0;
@@ -527,16 +575,42 @@ fn build_solver_ctx(
     let mut total_area = 0.0;
 
     for (idx, comp) in board.components.iter().enumerate() {
-        let (local_courtyard, local_pads, pad_num_to_idx) =
+        let (local_courtyard, local_opp_obstacles, local_pads, pad_num_to_idx) =
             if let Some(fp) = board.footprints.get(&comp.footprint_id) {
                 let lc = fp.local_courtyard_polygon();
+                let has_explicit_back_crtyd = fp.raw_kicad_mod.as_deref().is_some_and(|raw| {
+                    raw.contains("\"B.CrtYd\"")
+                        || raw.contains(" B.CrtYd)")
+                        || raw.contains("\"B.Courtyard\"")
+                });
+                let mut opp = Vec::new();
+                if has_explicit_back_crtyd {
+                    opp.push(lc.clone());
+                } else {
+                    for p in &fp.pads {
+                        let touches_opp_or_drill = p.drill_mm.is_some()
+                            || p.layers
+                                .iter()
+                                .any(|l| l == "*.Cu" || l == "B.Cu");
+                        if touches_opp_or_drill {
+                            let hw = p.size_w * 0.5 + 0.20;
+                            let hh = p.size_h * 0.5 + 0.20;
+                            opp.push(vec![
+                                (p.local_x - hw, p.local_y - hh),
+                                (p.local_x + hw, p.local_y - hh),
+                                (p.local_x + hw, p.local_y + hh),
+                                (p.local_x - hw, p.local_y + hh),
+                            ]);
+                        }
+                    }
+                }
                 let mut lp = Vec::with_capacity(fp.pads.len());
                 let mut pmap = BTreeMap::new();
                 for (pi, p) in fp.pads.iter().enumerate() {
                     lp.push((p.local_x, p.local_y));
                     pmap.insert(p.number.clone(), pi);
                 }
-                (lc, lp, pmap)
+                (lc, opp, lp, pmap)
             } else {
                 let lc = vec![(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
                 let mut lp = Vec::new();
@@ -545,7 +619,7 @@ fn build_solver_ctx(
                     lp.push((0.0, 0.0));
                     pmap.insert(p.pad_number.clone(), pi);
                 }
-                (lc, lp, pmap)
+                (lc, Vec::new(), lp, pmap)
             };
 
         let courtyard_area = polygon_abs_area(&local_courtyard);
@@ -594,6 +668,7 @@ fn build_solver_ctx(
             movable,
             pad_count,
             local_courtyard,
+            local_opp_obstacles,
             courtyard_area,
             local_pads,
             pad_num_to_idx,

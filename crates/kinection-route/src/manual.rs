@@ -235,7 +235,7 @@ pub fn add_manual_diffpair(
 }
 
 /// Compute exact mitered parallel offset of a strictly octilinear polyline.
-fn offset_octilinear_polyline(
+pub(crate) fn offset_octilinear_polyline(
     center_pts: &[Point2D],
     signed_offset: f64,
 ) -> Result<Vec<Point2D>, RouteError> {

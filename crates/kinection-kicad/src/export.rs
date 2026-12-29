@@ -760,7 +760,25 @@ fn transform_raw_kicad_mod(
     let mut pad_idx = 0usize;
     let mut child_idx = 0usize;
 
+    let raw_has_ref_prop = orig_items.iter().skip(2).any(|it| {
+        it.head() == Some("property")
+            && it
+                .as_list()
+                .and_then(|l| l.get(1))
+                .and_then(Sexpr::as_atom)
+                == Some("Reference")
+    });
+    let raw_has_val_prop = orig_items.iter().skip(2).any(|it| {
+        it.head() == Some("property")
+            && it
+                .as_list()
+                .and_then(|l| l.get(1))
+                .and_then(Sexpr::as_atom)
+                == Some("Value")
+    });
+
     let mut body_children: Vec<Sexpr> = Vec::new();
+    let mut extra_props: Vec<Sexpr> = Vec::new();
 
     for item in orig_items.iter().skip(2) {
         let Some(tag) = item.head() else {
@@ -844,22 +862,73 @@ fn transform_raw_kicad_mod(
                     .and_then(Sexpr::as_atom)
                     .unwrap_or("")
                     .to_string();
+                let orig_hidden = node.find_child("hide").is_some()
+                    || node
+                        .as_list()
+                        .is_some_and(|l| l.iter().any(|x| x.as_atom() == Some("hide")));
+
                 transform_text_like_node(&mut node, pl, is_back);
+
+                if kind == "reference" {
+                    if raw_has_ref_prop {
+                        // Avoid duplicate Reference label when KiCad 8+ `(property "Reference" ...)` already exists.
+                        continue;
+                    }
+                    seen_reference = true;
+                    let layer = node
+                        .child_str("layer")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| pl.map_layer("F.SilkS"));
+                    let (mut cx, mut cy, mut ang) = extract_at_xya(&node);
+                    let mut hidden = orig_hidden;
+                    if let Some(silk) = comp.silk {
+                        let (sx, sy, sa) =
+                            silk_override_in_pcb_local(pl, silk.du, silk.dv, silk.rot_deg);
+                        cx = sx;
+                        cy = sy;
+                        ang = sa;
+                        hidden = silk.hidden;
+                    }
+                    extra_props.push(make_property_node(
+                        "Reference",
+                        &comp.refdes,
+                        cx,
+                        cy,
+                        ang,
+                        &layer,
+                        hidden,
+                        is_back,
+                        &deterministic_uuid(&["fp-prop", &comp.uuid, "Reference"]),
+                    ));
+                    continue;
+                } else if kind == "value" {
+                    if raw_has_val_prop {
+                        continue;
+                    }
+                    seen_value = true;
+                    let layer = node
+                        .child_str("layer")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| fab_layer.clone());
+                    let (cx, cy, ang) = extract_at_xya(&node);
+                    extra_props.push(make_property_node(
+                        "Value",
+                        &comp.value,
+                        cx,
+                        cy,
+                        ang,
+                        &layer,
+                        orig_hidden,
+                        is_back,
+                        &deterministic_uuid(&["fp-prop", &comp.uuid, "Value"]),
+                    ));
+                    continue;
+                }
+
                 set_or_replace_child_uuid(
                     &mut node,
                     &deterministic_uuid(&["fp-text", &comp.uuid, &child_idx.to_string()]),
                 );
-                if kind == "reference" {
-                    set_third_arg_str(&mut node, &comp.refdes);
-                    if let Some(silk) = comp.silk {
-                        let (cx, cy, ang) =
-                            silk_override_in_pcb_local(pl, silk.du, silk.dv, silk.rot_deg);
-                        set_at_child(&mut node, cx, cy, Some(ang));
-                        set_hide_flag(&mut node, silk.hidden);
-                    }
-                } else if kind == "value" {
-                    set_third_arg_str(&mut node, &comp.value);
-                }
                 body_children.push(node);
             }
             "attr" => {
@@ -901,7 +970,6 @@ fn transform_raw_kicad_mod(
     }
 
     // Insert any missing standard/custom properties right after header
-    let mut extra_props: Vec<Sexpr> = Vec::new();
     if !seen_reference {
         let silk_layer = pl.map_layer("F.SilkS");
         let (cx, cy, ang, hidden) = match comp.silk {
@@ -1597,6 +1665,18 @@ fn remap_child_layer(node: &mut Sexpr, pl: Placement) {
     }
 }
 
+fn extract_at_xya(node: &Sexpr) -> (f64, f64, f64) {
+    if let Some(at_node) = node.find_child("at") {
+        if let Some(items) = at_node.as_list() {
+            let x = items.get(1).and_then(Sexpr::as_f64).unwrap_or(0.0);
+            let y = items.get(2).and_then(Sexpr::as_f64).unwrap_or(0.0);
+            let a = items.get(3).and_then(Sexpr::as_f64).unwrap_or(0.0);
+            return (round4(x), round4(y), normalize_angle_deg(a));
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
 fn set_first_arg_str(node: &mut Sexpr, val: &str) {
     if let Some(items) = node.as_list_mut() {
         if items.len() > 1 {
@@ -1606,14 +1686,6 @@ fn set_first_arg_str(node: &mut Sexpr, val: &str) {
 }
 
 fn set_second_arg_str(node: &mut Sexpr, val: &str) {
-    if let Some(items) = node.as_list_mut() {
-        if items.len() > 2 {
-            items[2] = Sexpr::str(val);
-        }
-    }
-}
-
-fn set_third_arg_str(node: &mut Sexpr, val: &str) {
     if let Some(items) = node.as_list_mut() {
         if items.len() > 2 {
             items[2] = Sexpr::str(val);
@@ -1712,10 +1784,15 @@ fn build_kicad_pro_json(board: &BoardState) -> Result<String, KicadError> {
     }
 
     let mut assignments = serde_json::Map::new();
+    let mut netclass_patterns = Vec::new();
     for net in &board.nets {
         if let Some(nc) = &net.netclass {
             if !nc.is_empty() && !nc.eq_ignore_ascii_case("default") {
                 assignments.insert(net.name.clone(), serde_json::json!([nc]));
+                netclass_patterns.push(serde_json::json!({
+                    "netclass": nc,
+                    "pattern": net.name,
+                }));
             }
         }
     }
@@ -1781,7 +1858,7 @@ fn build_kicad_pro_json(board: &BoardState) -> Result<String, KicadError> {
             } else {
                 serde_json::Value::Object(assignments)
             },
-            "netclass_patterns": []
+            "netclass_patterns": netclass_patterns
         }
     });
 
@@ -1806,22 +1883,39 @@ fn build_kicad_dru(board: &BoardState) -> String {
 
     for dp in &board.rules.diffpairs {
         let cond = build_net_list_condition(&[dp.pos_net.clone(), dp.neg_net.clone()]);
-        let gap = fmt_f64(dp.gap_mm);
-        let width = fmt_f64(dp.width_mm);
+        let pad_escape = dp.pad_escape_mm.unwrap_or(2.0);
+        let max_uncoupled = dp.max_uncoupled_mm.unwrap_or(0.0);
+        let min_gap = fmt_f64(dp.min_gap_mm.unwrap_or(dp.gap_mm));
         let skew = fmt_f64(dp.max_skew_mm);
 
+        // Follow Kinema `rules_gen.rs`: omit uniform `track_width` and `diff_pair_gap (max ...)`
+        // from `.kicad_dru` when `pad_escape > 0` or `max_uncoupled > 0`, because KiCad DRC does
+        // not exempt pad-escape fanouts (enforced accurately by `kinema check --strict` instead).
         lines.push(String::new());
-        lines.push(format!("(rule \"diffpair_{}_width_gap\"", dp.name));
+        lines.push(format!("(rule \"diffpair_{}\"", dp.name));
         lines.push(format!("\t(condition \"{cond}\")"));
-        lines.push(format!(
-            "\t(constraint track_width (min {width}mm) (opt {width}mm))"
-        ));
-        lines.push(format!(
-            "\t(constraint diff_pair_gap (min {gap}mm) (opt {gap}mm) (max {gap}mm)))"
-        ));
-
-        lines.push(format!("(rule \"diffpair_{}_skew\"", dp.name));
-        lines.push(format!("\t(condition \"{cond}\")"));
+        if pad_escape <= 0.0 {
+            let min_w = fmt_f64(dp.min_width_mm.unwrap_or(dp.width_mm));
+            let opt_w = fmt_f64(dp.width_mm);
+            if let Some(max_w_val) = dp.max_width_mm {
+                let max_w = fmt_f64(max_w_val);
+                lines.push(format!(
+                    "\t(constraint track_width (min {min_w}mm) (opt {opt_w}mm) (max {max_w}mm))"
+                ));
+            } else {
+                lines.push(format!(
+                    "\t(constraint track_width (min {min_w}mm) (opt {opt_w}mm))"
+                ));
+            }
+        }
+        if pad_escape <= 0.0 && max_uncoupled <= 0.0 {
+            let max_gap = fmt_f64(dp.max_gap_mm.unwrap_or(dp.gap_mm));
+            lines.push(format!(
+                "\t(constraint diff_pair_gap (min {min_gap}mm) (max {max_gap}mm))"
+            ));
+        } else {
+            lines.push(format!("\t(constraint diff_pair_gap (min {min_gap}mm))"));
+        }
         lines.push(format!("\t(constraint skew (max {skew}mm)))"));
     }
 
@@ -1836,11 +1930,20 @@ fn build_kicad_dru(board: &BoardState) -> String {
             continue;
         }
         let cond = build_net_list_condition(targets);
-        let max_l = fmt_f64(ml.max_length_mm);
+        let mut bounds = Vec::new();
+        if let Some(lo) = ml.min_length_mm {
+            bounds.push(format!("(min {}mm)", fmt_f64(lo)));
+        }
+        if ml.max_length_mm.is_finite() && ml.max_length_mm > 0.0 && ml.max_length_mm < 100_000.0 {
+            bounds.push(format!("(max {}mm)", fmt_f64(ml.max_length_mm)));
+        }
+        if bounds.is_empty() {
+            continue;
+        }
         lines.push(String::new());
         lines.push(format!("(rule \"max_length_{}\"", ml.name));
         lines.push(format!("\t(condition \"{cond}\")"));
-        lines.push(format!("\t(constraint length (max {max_l}mm)))"));
+        lines.push(format!("\t(constraint length {}))", bounds.join(" ")));
     }
 
     for sg in &board.rules.skew_groups {

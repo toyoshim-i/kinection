@@ -276,6 +276,7 @@ pub fn validate_placement(board: &BoardState) -> PlacementValidation {
         pos: Point2D,
         courtyard: Vec<Point2D>,
         bbox: Rect2D,
+        opp_obstacles: Vec<(Rect2D, Vec<Point2D>)>,
     }
 
     let mut placed: Vec<PlacedEntry<'_>> = Vec::new();
@@ -287,38 +288,80 @@ pub fn validate_placement(board: &BoardState) -> PlacementValidation {
         let courtyard = effective_world_courtyard(board, comp).unwrap_or_default();
         let bbox = Rect2D::from_points(&courtyard)
             .unwrap_or_else(|| Rect2D::new(pl.u - 0.5, pl.v - 0.5, pl.u + 0.5, pl.v + 0.5));
+        let opp_obstacles = board
+            .component_opposite_side_obstacles(comp, pl.side.flipped())
+            .into_iter()
+            .filter_map(|poly| Rect2D::from_points(&poly).map(|r| (r, poly)))
+            .collect();
         placed.push(PlacedEntry {
             comp,
             side: pl.side,
             pos: pl.position(),
             courtyard,
             bbox,
+            opp_obstacles,
         });
     }
     placed.sort_by(|a, b| a.comp.path.cmp(&b.comp.path));
     unplaced_components.sort();
 
-    // 1. Same-side courtyard overlaps
+    // 1. Same-side courtyard overlaps AND opposite-side double-sided/THT footprint overlaps
     let crtyd_clr = board.rules.courtyard_clearance_mm;
     for i in 0..placed.len() {
         for j in (i + 1)..placed.len() {
-            if placed[i].side != placed[j].side {
-                continue;
+            let mut hit_info: Option<(ComponentSide, Rect2D)> = None;
+            if placed[i].side == placed[j].side {
+                if placed[i].bbox.dist_to_rect(placed[j].bbox) <= crtyd_clr.max(0.0) + 1e-3 {
+                    let is_overlapping =
+                        polygons_overlap(&placed[i].courtyard, &placed[j].courtyard, 1e-3)
+                            || (crtyd_clr > 1e-6
+                                && polygon_to_polygon_distance(
+                                    &placed[i].courtyard,
+                                    &placed[j].courtyard,
+                                ) < crtyd_clr - 1e-3);
+                    if is_overlapping {
+                        let region = placed[i]
+                            .bbox
+                            .overlap_rect(placed[j].bbox)
+                            .unwrap_or_else(|| placed[i].bbox.union(placed[j].bbox))
+                            .round4();
+                        hit_info = Some((placed[i].side, region));
+                    }
+                }
+            } else {
+                // Check `placed[i]` on `placed[i].side` against `placed[j]`'s opposite-side obstacles
+                for (ob_box, ob_poly) in &placed[j].opp_obstacles {
+                    if placed[i].bbox.dist_to_rect(*ob_box) <= crtyd_clr.max(0.0) + 1e-3
+                        && polygons_overlap(&placed[i].courtyard, ob_poly, 1e-3)
+                    {
+                        let region = placed[i]
+                            .bbox
+                            .overlap_rect(*ob_box)
+                            .unwrap_or(*ob_box)
+                            .round4();
+                        hit_info = Some((placed[i].side, region));
+                        break;
+                    }
+                }
+                // Check `placed[j]` on `placed[j].side` against `placed[i]`'s opposite-side obstacles
+                if hit_info.is_none() {
+                    for (ob_box, ob_poly) in &placed[i].opp_obstacles {
+                        if placed[j].bbox.dist_to_rect(*ob_box) <= crtyd_clr.max(0.0) + 1e-3
+                            && polygons_overlap(&placed[j].courtyard, ob_poly, 1e-3)
+                        {
+                            let region = placed[j]
+                                .bbox
+                                .overlap_rect(*ob_box)
+                                .unwrap_or(*ob_box)
+                                .round4();
+                            hit_info = Some((placed[j].side, region));
+                            break;
+                        }
+                    }
+                }
             }
-            if placed[i].bbox.dist_to_rect(placed[j].bbox) > crtyd_clr.max(0.0) + 1e-3 {
-                continue;
-            }
-            let is_overlapping = polygons_overlap(&placed[i].courtyard, &placed[j].courtyard, 1e-3)
-                || (crtyd_clr > 1e-6
-                    && polygon_to_polygon_distance(&placed[i].courtyard, &placed[j].courtyard)
-                        < crtyd_clr - 1e-3);
-            if is_overlapping {
-                let region = placed[i]
-                    .bbox
-                    .overlap_rect(placed[j].bbox)
-                    .unwrap_or_else(|| placed[i].bbox.union(placed[j].bbox))
-                    .round4();
-                let side = placed[i].side;
+
+            if let Some((side, region)) = hit_info {
                 let a_path = placed[i].comp.path.clone();
                 let b_path = placed[j].comp.path.clone();
                 overlaps.push(OverlapPair {
@@ -364,22 +407,33 @@ pub fn validate_placement(board: &BoardState) -> PlacementValidation {
                     .iter()
                     .any(|cut| polygons_overlap(&entry.courtyard, cut, 1e-3));
 
-                let inside_outer = if matches!(entry.comp.constraint, PlacementConstraint::Locked) {
-                    let anchor_in = point_in_polygon(entry.pos, &outer_poly);
-                    if anchor_in {
-                        true
-                    } else {
-                        let pads = board.component_world_pads(entry.comp);
-                        !pads.is_empty() && {
-                            let in_cnt = pads
-                                .iter()
-                                .filter(|p| point_in_polygon(p.center, &outer_poly))
-                                .count();
-                            in_cnt * 2 >= pads.len()
+                let inside_outer = match entry.comp.constraint {
+                    PlacementConstraint::Locked => {
+                        let anchor_in = point_in_polygon(entry.pos, &outer_poly);
+                        if anchor_in {
+                            true
+                        } else {
+                            let pads = board.component_world_pads(entry.comp);
+                            !pads.is_empty() && {
+                                let in_cnt = pads
+                                    .iter()
+                                    .filter(|p| point_in_polygon(p.center, &outer_poly))
+                                    .count();
+                                in_cnt * 2 >= pads.len()
+                            }
                         }
                     }
-                } else {
-                    polygon_contained_in(&entry.courtyard, &outer_poly, 0.0)
+                    PlacementConstraint::SlideSegment { .. } => {
+                        polygon_contained_in(&entry.courtyard, &outer_poly, 0.0) || {
+                            let anchor_in = point_in_polygon(entry.pos, &outer_poly);
+                            let pads = board.component_world_pads(entry.comp);
+                            anchor_in
+                                && pads
+                                    .iter()
+                                    .all(|p| point_in_polygon(p.center, &outer_poly))
+                        }
+                    }
+                    _ => polygon_contained_in(&entry.courtyard, &outer_poly, 0.0),
                 };
 
                 if !inside_outer || hits_cutout {

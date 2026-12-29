@@ -1469,3 +1469,144 @@ fn test_estimate_mcu_north_pads_bus_and_locked_track_keepout_capacity_reduction(
     assert_eq!(est_after.deficit_cuts, 0);
 }
 
+#[test]
+fn test_double_sided_edge_connector_back_collision_and_slide_overhang() {
+    let mut board = BoardState::new(
+        "edge_and_slide",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
+
+    // 1. Double-sided edge connector (`F.CrtYd` + `B.CrtYd` in `raw_kicad_mod`)
+    let mut edge_fp = make_two_pad_smd_footprint("FP:EDGE_2SIDE", 2.54, 10.0, 6.0);
+    edge_fp.raw_kicad_mod = Some("(footprint \"EDGE\" (fp_line (start -5 -3) (end 5 3) (layer \"B.CrtYd\")))".into());
+    board.footprints.insert("FP:EDGE_2SIDE".into(), edge_fp);
+
+    // 2. Overhanging USB-C connector: pads at y = +1.0 (inside board), courtyard overhangs to y = -2.5 (outside board!)
+    board.footprints.insert(
+        "FP:USBC_OVERHANG".into(),
+        FootprintDef {
+            footprint_id: "FP:USBC_OVERHANG".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -1.0,
+                    local_y: -1.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.8,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 1.0,
+                    local_y: -1.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.8,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            courtyards: vec![vec![(-4.0, -1.8), (4.0, -1.8), (4.0, 2.5), (-4.0, 2.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+    board.footprints.insert(
+        "FP:C0402".into(),
+        make_two_pad_smd_footprint("FP:C0402", 1.0, 1.8, 1.1),
+    );
+
+    board.components.push(ComponentInstance {
+        uuid: "u_edge".into(),
+        path: "CART.J_EDGE".into(),
+        module_name: "Edge".into(),
+        refdes: "J1".into(),
+        value: "EDGE".into(),
+        footprint_id: "FP:EDGE_2SIDE".into(),
+        mpn: None,
+        dnp: false,
+        properties: Default::default(),
+        pads: Vec::new(),
+        placement: Some(Placement::new(20.0, 4.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+
+    // USB-C placed on SlideSegment along bottom edge v = 1.0 -> courtyard overhangs down to v = -1.5,
+    // while anchor (20.0, 1.0) and pads (v = 2.0) lie strictly inside [0..40, 0..30]!
+    board.components.push(ComponentInstance {
+        uuid: "u_usb".into(),
+        path: "USB.J_USB".into(),
+        module_name: "USBC".into(),
+        refdes: "J2".into(),
+        value: "USBC".into(),
+        footprint_id: "FP:USBC_OVERHANG".into(),
+        mpn: None,
+        dnp: false,
+        properties: Default::default(),
+        pads: Vec::new(),
+        placement: Some(Placement::new(32.0, 1.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::SlideSegment {
+            a: Point2D::new(30.0, 1.0),
+            b: Point2D::new(35.0, 1.0),
+            rot_deg: Some(0.0),
+        },
+        block_id: None,
+        silk: None,
+    });
+
+    // Back-side capacitor overlapping J_EDGE's B.CrtYd at (20.0, 4.0)
+    board.components.push(ComponentInstance {
+        uuid: "u_cap".into(),
+        path: "DEC.C_BACK".into(),
+        module_name: "Cap".into(),
+        refdes: "C1".into(),
+        value: "100nF".into(),
+        footprint_id: "FP:C0402".into(),
+        mpn: None,
+        dnp: false,
+        properties: Default::default(),
+        pads: Vec::new(),
+        placement: Some(Placement::new(20.0, 4.0, 0.0, ComponentSide::Back)),
+        constraint: PlacementConstraint::Free,
+        block_id: None,
+        silk: None,
+    });
+
+    let val = validate_placement(&board);
+    assert!(
+        val.out_of_outline.is_empty(),
+        "SlideSegment overhanging connector with in-board pads must not trigger OUT_OF_OUTLINE: {:?}",
+        val.out_of_outline
+    );
+    assert_eq!(
+        val.overlaps.len(),
+        1,
+        "Back component over double-sided B.CrtYd edge connector must trigger overlap"
+    );
+
+    // Move C_BACK off the edge connector tongue -> completely clean!
+    move_component(
+        &mut board,
+        "DEC.C_BACK",
+        Point2D::new(20.0, 15.0),
+        None,
+        false,
+        false,
+    )
+    .unwrap();
+    let val_clean = validate_placement(&board);
+    assert!(val_clean.is_clean(), "expected clean validation, got: {val_clean:?}");
+}
+
+

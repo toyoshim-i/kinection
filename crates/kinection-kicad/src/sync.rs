@@ -33,6 +33,17 @@ pub struct KinemaIr {
     pub nearby_groups: Vec<NearbyGroup>,
     #[serde(default)]
     pub join_nodes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub diffpairs: Vec<IrDiffPair>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrDiffPair {
+    pub name: String,
+    #[serde(alias = "pos_net")]
+    pub positive_net: String,
+    #[serde(alias = "neg_net")]
+    pub negative_net: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +98,8 @@ pub struct FlatComponentPad {
     pub etype: String,
     #[serde(default, alias = "net_name", alias = "wire")]
     pub net: Option<String>,
+    #[serde(default)]
+    pub decouple_required: bool,
 }
 
 fn default_etype() -> String {
@@ -110,6 +123,8 @@ pub struct FlatPadRef {
     pub port_name: String,
     #[serde(default, alias = "pintype", alias = "electrical_type")]
     pub etype: String,
+    #[serde(default)]
+    pub decouple_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +152,12 @@ pub struct NearbyGroup {
     pub hub_wire: String,
     #[serde(default)]
     pub hub_path: String,
+    #[serde(
+        default,
+        alias = "max_distance_mm",
+        deserialize_with = "deserialize_opt_string_or_num"
+    )]
+    pub max_distance: Option<String>,
     #[serde(default)]
     pub members: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_pad_refs")]
@@ -274,6 +295,7 @@ where
                             port_name: String::new(),
                             etype: default_etype(),
                             net: None,
+                            decouple_required: false,
                         });
                     }
                     serde_json::Value::String(net_str) => {
@@ -286,6 +308,7 @@ where
                             } else {
                                 Some(net_str)
                             },
+                            decouple_required: false,
                         });
                     }
                     serde_json::Value::Object(mut obj) => {
@@ -334,6 +357,7 @@ where
                     pad_number: pad.to_string(),
                     port_name: String::new(),
                     etype: String::new(),
+                    decouple_required: false,
                 });
             }
             obj @ serde_json::Value::Object(_) => {
@@ -437,10 +461,45 @@ fn get_opt_mm(table: &toml::map::Map<String, toml::Value>, keys: &[&str]) -> Res
 }
 
 #[derive(Debug, Clone)]
+struct PendingLengthRule {
+    name: String,
+    netclass: Option<String>,
+    nets: Vec<String>,
+    exclude: Vec<String>,
+    min_mm: Option<f64>,
+    max_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSkewRule {
+    name: String,
+    netclass: Option<String>,
+    nets: Vec<String>,
+    exclude: Vec<String>,
+    max_mm: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDiffPairRule {
+    name: String,
+    pairs: Vec<String>,
+    min_width_mm: Option<f64>,
+    max_width_mm: Option<f64>,
+    min_gap_mm: Option<f64>,
+    max_gap_mm: Option<f64>,
+    max_skew_mm: Option<f64>,
+    pad_escape_mm: Option<f64>,
+    max_uncoupled_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedKinemaToml {
     project_name: Option<String>,
     search: FootprintSearchConfig,
     rules_override: Option<DesignRules>,
+    pending_lengths: Vec<PendingLengthRule>,
+    pending_skews: Vec<PendingSkewRule>,
+    pending_diffpairs: Vec<PendingDiffPairRule>,
 }
 
 /// Parse `kinema.toml` and apply `[project]`, `[rules]`, `[netclass.<name>]` to `board` and `[kicad]` to `search`.
@@ -458,6 +517,14 @@ pub fn apply_kinema_toml(
     if let Some(rules) = parsed.rules_override {
         board.rules = rules;
     }
+    apply_pending_toml_rules(
+        &board.nets,
+        &[],
+        &parsed.pending_lengths,
+        &parsed.pending_skews,
+        &parsed.pending_diffpairs,
+        &mut board.rules,
+    );
     Ok(parsed.search)
 }
 
@@ -539,6 +606,10 @@ fn parse_kinema_toml_internal(
         || root.contains_key("netclass")
         || root.contains_key("netclasses");
 
+    let mut pending_lengths: Vec<PendingLengthRule> = Vec::new();
+    let mut pending_skews: Vec<PendingSkewRule> = Vec::new();
+    let mut pending_diffpairs: Vec<PendingDiffPairRule> = Vec::new();
+
     let rules_override = if has_rules {
         let mut rules = current_rules.clone();
 
@@ -551,6 +622,8 @@ fn parse_kinema_toml_internal(
                 rules = match preset.trim() {
                     "jlcpcb-2layer" => DesignRules::jlcpcb_2layer(),
                     "jlcpcb-4layer" => DesignRules::jlcpcb_4layer(),
+                    "oshpark-2layer" => DesignRules::oshpark_2layer(),
+                    "oshpark-4layer" => DesignRules::oshpark_4layer(),
                     other => {
                         let mut r = rules;
                         r.preset = Some(other.to_string());
@@ -580,7 +653,15 @@ fn parse_kinema_toml_internal(
             if let Some(v) = get_opt_mm(rt, &["min_hole_to_hole", "min_hole_to_hole_mm"])? {
                 rules.min_hole_to_hole_mm = v;
             }
-            if let Some(v) = get_opt_mm(rt, &["edge_clearance", "edge_clearance_mm"])? {
+            if let Some(v) = get_opt_mm(
+                rt,
+                &[
+                    "min_copper_edge_clearance",
+                    "min_copper_edge_clearance_mm",
+                    "edge_clearance",
+                    "edge_clearance_mm",
+                ],
+            )? {
                 rules.edge_clearance_mm = v;
             }
             if let Some(v) = get_opt_mm(rt, &["courtyard_clearance", "courtyard_clearance_mm"])? {
@@ -597,30 +678,115 @@ fn parse_kinema_toml_internal(
                 rules.default_decouple_max_mm = v;
             }
 
-            // Default netclass fields inside `[rules]` or `[rules.default_netclass]`
+            // Default netclass fields inside `[rules]`, `[rules.default]`, or `[rules.default_netclass]`
             apply_netclass_table(rt, &mut rules.default_netclass, true)?;
+            if let Some(dnc) = rt.get("default").and_then(toml::Value::as_table) {
+                apply_netclass_table(dnc, &mut rules.default_netclass, false)?;
+            }
             if let Some(dnc) = rt.get("default_netclass").and_then(toml::Value::as_table) {
                 apply_netclass_table(dnc, &mut rules.default_netclass, false)?;
             }
 
-            // Optional physical net constraint arrays in `[rules]`
+            // Kinema `[rules.length.<name>]` subtables
+            if let Some(len_map) = rt.get("length").and_then(toml::Value::as_table) {
+                for (rname, rval) in len_map {
+                    let Some(t) = rval.as_table() else {
+                        continue;
+                    };
+                    let netclass = t
+                        .get("netclass")
+                        .and_then(toml::Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let nets = get_str_list(t, "nets");
+                    let exclude = get_str_list(t, "exclude");
+                    let min_mm = get_opt_mm(t, &["min", "min_length", "min_length_mm"])?;
+                    let max_mm = get_opt_mm(t, &["max", "max_length", "max_length_mm"])?;
+                    if min_mm.is_some() || max_mm.is_some() {
+                        pending_lengths.push(PendingLengthRule {
+                            name: rname.clone(),
+                            netclass,
+                            nets,
+                            exclude,
+                            min_mm,
+                            max_mm,
+                        });
+                    }
+                }
+            }
+
+            // Kinema `[rules.skew.<name>]` subtables
+            if let Some(skew_map) = rt.get("skew").and_then(toml::Value::as_table) {
+                for (rname, rval) in skew_map {
+                    let Some(t) = rval.as_table() else {
+                        continue;
+                    };
+                    let netclass = t
+                        .get("netclass")
+                        .and_then(toml::Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let nets = get_str_list(t, "nets");
+                    let exclude = get_str_list(t, "exclude");
+                    if let Some(max_mm) = get_opt_mm(t, &["max", "max_skew", "max_skew_mm"])? {
+                        pending_skews.push(PendingSkewRule {
+                            name: rname.clone(),
+                            netclass,
+                            nets,
+                            exclude,
+                            max_mm,
+                        });
+                    }
+                }
+            }
+
+            // Kinema `[rules.diffpair.<name>]` subtables
+            if let Some(dp_map) = rt.get("diffpair").and_then(toml::Value::as_table) {
+                for (rname, rval) in dp_map {
+                    let Some(t) = rval.as_table() else {
+                        continue;
+                    };
+                    let mut pairs = get_str_list(t, "pairs");
+                    if let Some(single) = t.get("pair").and_then(toml::Value::as_str) {
+                        let st = single.trim();
+                        if !st.is_empty() && !pairs.iter().any(|p| p == st) {
+                            pairs.insert(0, st.to_string());
+                        }
+                    }
+                    pending_diffpairs.push(PendingDiffPairRule {
+                        name: rname.clone(),
+                        pairs,
+                        min_width_mm: get_opt_mm(t, &["min_width", "min_width_mm"])?,
+                        max_width_mm: get_opt_mm(t, &["max_width", "max_width_mm"])?,
+                        min_gap_mm: get_opt_mm(t, &["min_gap", "min_gap_mm"])?,
+                        max_gap_mm: get_opt_mm(t, &["max_gap", "max_gap_mm"])?,
+                        max_skew_mm: get_opt_mm(t, &["max_skew", "max_skew_mm", "max"])?,
+                        pad_escape_mm: get_opt_mm(t, &["pad_escape", "pad_escape_mm"])?,
+                        max_uncoupled_mm: get_opt_mm(t, &["max_uncoupled", "max_uncoupled_mm"])?,
+                    });
+                }
+            }
+
+            // Optional legacy physical net constraint arrays in `[rules]`
             if let Some(arr) = rt.get("max_lengths").and_then(toml::Value::as_array) {
                 for item in arr {
                     if let Some(t) = item.as_table() {
                         if let (Some(name), Some(nets), Some(max_len)) = (
                             t.get("name").and_then(toml::Value::as_str),
                             t.get("nets").and_then(toml::Value::as_array),
-                            get_opt_mm(t, &["max_length", "max_length_mm"])?,
+                            get_opt_mm(t, &["max_length", "max_length_mm", "max"])?,
                         ) {
                             let net_list: Vec<String> = nets
                                 .iter()
                                 .filter_map(toml::Value::as_str)
                                 .map(str::to_string)
                                 .collect();
+                            let min_len = get_opt_mm(t, &["min_length", "min_length_mm", "min"])?;
                             rules.max_lengths.retain(|m| m.name != name);
                             rules.max_lengths.push(MaxLengthConstraint {
                                 name: name.to_string(),
                                 nets: net_list,
+                                min_length_mm: min_len,
                                 max_length_mm: max_len,
                             });
                         }
@@ -633,7 +799,7 @@ fn parse_kinema_toml_internal(
                         if let (Some(name), Some(nets), Some(max_skew)) = (
                             t.get("name").and_then(toml::Value::as_str),
                             t.get("nets").and_then(toml::Value::as_array),
-                            get_opt_mm(t, &["max_skew", "max_skew_mm"])?,
+                            get_opt_mm(t, &["max_skew", "max_skew_mm", "max"])?,
                         ) {
                             let net_list: Vec<String> = nets
                                 .iter()
@@ -682,7 +848,24 @@ fn parse_kinema_toml_internal(
         project_name,
         search,
         rules_override,
+        pending_lengths,
+        pending_skews,
+        pending_diffpairs,
     })
+}
+
+fn get_str_list(tbl: &toml::map::Map<String, toml::Value>, key: &str) -> Vec<String> {
+    tbl.get(key)
+        .and_then(toml::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn apply_netclass_table(
@@ -920,6 +1103,7 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
                     pad_number: pin.to_string(),
                     port_name,
                     etype,
+                    decouple_required: false,
                 });
             }
 
@@ -939,6 +1123,7 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
                             pr.etype.clone()
                         },
                         net: Some(name.to_string()),
+                        decouple_required: false,
                     });
                 }
             }
@@ -960,6 +1145,7 @@ pub fn parse_kicad_netlist(net_content: &str) -> Result<KinemaIr, KicadError> {
         nets,
         nearby_groups: Vec::new(),
         join_nodes: Vec::new(),
+        diffpairs: Vec::new(),
     })
 }
 
@@ -1082,6 +1268,9 @@ fn sync_board_with_parsed_ir(
     }
 
     // 3. All footprints resolved! Now commit `kinema.toml` rules and resolved footprints.
+    let mut pending_lengths = Vec::new();
+    let mut pending_skews = Vec::new();
+    let mut pending_diffpairs = Vec::new();
     if let Some(parsed) = staged_toml {
         if let Some(name) = parsed.project_name {
             if board.project_name.is_empty() || board.project_name == "default" {
@@ -1091,6 +1280,9 @@ fn sync_board_with_parsed_ir(
         if let Some(rules) = parsed.rules_override {
             board.rules = rules;
         }
+        pending_lengths = parsed.pending_lengths;
+        pending_skews = parsed.pending_skews;
+        pending_diffpairs = parsed.pending_diffpairs;
     } else if (board.project_name.is_empty() || board.project_name == "default")
         && !ir.top_module.is_empty()
     {
@@ -1433,10 +1625,21 @@ fn sync_board_with_parsed_ir(
         .vias
         .retain(|v| v.locked || new_net_names.contains(&v.net));
 
-    // Auto-populate `board.rules.diffpairs` from net `diffpair` attributes
+    // Auto-populate `board.rules.diffpairs` from explicit `ir.diffpairs` and net `diffpair` attributes,
+    // then resolve `[rules.length.*]`, `[rules.skew.*]`, and `[rules.diffpair.*]` from `kinema.toml`.
+    seed_diffpairs_from_ir(&ir.diffpairs, &board.nets, &mut board.rules);
     auto_populate_diffpairs(&board.nets, &mut board.rules);
+    apply_pending_toml_rules(
+        &board.nets,
+        &ir.diffpairs,
+        &pending_lengths,
+        &pending_skews,
+        &pending_diffpairs,
+        &mut board.rules,
+    );
 
-    // 6. Populate `board.nearby_groups` preserving existing `max_distance_mm` overrides
+    // 6. Populate `board.nearby_groups` preserving existing `max_distance_mm` overrides and
+    //    normalizing Kinema wire-hub `NearbyGroup`s (`hub_path == top_module`) into pin-anchored constraints.
     let old_nearby_distances: HashMap<(String, String), Option<f64>> = board
         .nearby_groups
         .drain(..)
@@ -1444,24 +1647,143 @@ fn sync_board_with_parsed_ir(
         .collect();
 
     let default_decouple = board.rules.default_decouple_max_mm;
-    board.nearby_groups = ir
-        .nearby_groups
-        .iter()
-        .map(|ng| {
-            let max_distance_mm = old_nearby_distances
-                .get(&(ng.hub_path.clone(), ng.hub_wire.clone()))
-                .copied()
-                .flatten()
+    let known_comp_paths: BTreeSet<&str> = board.components.iter().map(|c| c.path.as_str()).collect();
+    let mut normalized_nearby: Vec<NearbyConstraint> = Vec::new();
+
+    for ng in &ir.nearby_groups {
+        let parsed_ir_max = match &ng.max_distance {
+            Some(s) => Some(parse_unit_mm(s)?),
+            None => None,
+        };
+        let hub_is_comp = known_comp_paths.contains(ng.hub_path.as_str())
+            || board.find_component(&ng.hub_path).is_some();
+        let members_are_comps = !ng.members.is_empty()
+            && ng
+                .members
+                .iter()
+                .any(|m| known_comp_paths.contains(m.as_str()) || board.find_component(m).is_some());
+
+        if hub_is_comp && members_are_comps {
+            let max_distance_mm = parsed_ir_max
+                .or_else(|| {
+                    old_nearby_distances
+                        .get(&(ng.hub_path.clone(), ng.hub_wire.clone()))
+                        .copied()
+                        .flatten()
+                })
                 .or(Some(default_decouple));
-            NearbyConstraint {
+            normalized_nearby.push(NearbyConstraint {
                 hub_wire: ng.hub_wire.clone(),
                 hub_path: ng.hub_path.clone(),
                 members: ng.members.clone(),
-                pads: ng.pads.iter().map(resolve_pad_ref).collect(),
+                pads: ng.pads.iter().map(&resolve_pad_ref).collect(),
                 max_distance_mm,
+            });
+            continue;
+        }
+
+        let mut emitted_wire_hub = false;
+        let resolved_pads: Vec<(PadRef, bool)> = ng
+            .pads
+            .iter()
+            .map(|p| (resolve_pad_ref(p), p.decouple_required))
+            .filter(|(pr, _)| known_comp_paths.contains(pr.component_path.as_str()))
+            .collect();
+
+        if resolved_pads.len() >= 2 {
+            let mut anchor_indices: Vec<usize> = resolved_pads
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, req))| *req)
+                .map(|(i, _)| i)
+                .collect();
+            if anchor_indices.is_empty() {
+                anchor_indices = resolved_pads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (pr, _))| matches!(pr.etype.as_str(), "power_in" | "power_out"))
+                    .map(|(i, _)| i)
+                    .collect();
             }
-        })
-        .collect();
+            if anchor_indices.is_empty() {
+                anchor_indices.push(0);
+            }
+
+            let non_anchor_pads: Vec<PadRef> = resolved_pads
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !anchor_indices.contains(i))
+                .map(|(_, (pr, _))| pr.clone())
+                .collect();
+
+            // Group anchor pads by hub component path so each hub IC gets an explicit pin-anchored constraint
+            let mut anchors_by_comp: BTreeMap<String, Vec<PadRef>> = BTreeMap::new();
+            for &ai in &anchor_indices {
+                let pr = &resolved_pads[ai].0;
+                anchors_by_comp
+                    .entry(pr.component_path.clone())
+                    .or_default()
+                    .push(pr.clone());
+            }
+
+            for (hub_comp_path, hub_pads) in anchors_by_comp {
+                let mut member_paths: Vec<String> = Vec::new();
+                let mut group_pads: Vec<PadRef> = hub_pads;
+                for np in &non_anchor_pads {
+                    if np.component_path != hub_comp_path {
+                        if !member_paths.contains(&np.component_path) {
+                            member_paths.push(np.component_path.clone());
+                        }
+                        group_pads.push(np.clone());
+                    }
+                }
+                if member_paths.is_empty() {
+                    continue;
+                }
+                let max_distance_mm = parsed_ir_max
+                    .or_else(|| {
+                        old_nearby_distances
+                            .get(&(hub_comp_path.clone(), ng.hub_wire.clone()))
+                            .copied()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        old_nearby_distances
+                            .get(&(ng.hub_path.clone(), ng.hub_wire.clone()))
+                            .copied()
+                            .flatten()
+                    })
+                    .or(Some(default_decouple));
+                normalized_nearby.push(NearbyConstraint {
+                    hub_wire: ng.hub_wire.clone(),
+                    hub_path: hub_comp_path,
+                    members: member_paths,
+                    pads: group_pads,
+                    max_distance_mm,
+                });
+                emitted_wire_hub = true;
+            }
+        }
+
+        if !emitted_wire_hub {
+            let max_distance_mm = parsed_ir_max
+                .or_else(|| {
+                    old_nearby_distances
+                        .get(&(ng.hub_path.clone(), ng.hub_wire.clone()))
+                        .copied()
+                        .flatten()
+                })
+                .or(Some(default_decouple));
+            normalized_nearby.push(NearbyConstraint {
+                hub_wire: ng.hub_wire.clone(),
+                hub_path: ng.hub_path.clone(),
+                members: ng.members.clone(),
+                pads: ng.pads.iter().map(&resolve_pad_ref).collect(),
+                max_distance_mm,
+            });
+        }
+    }
+    board.nearby_groups = normalized_nearby;
 
     board.canonicalize();
 
@@ -1708,7 +2030,202 @@ fn auto_populate_diffpairs(nets: &[NetDef], rules: &mut DesignRules) {
             width_mm: round4(width_mm),
             gap_mm: round4(gap_mm),
             max_skew_mm: 0.5,
+            min_width_mm: None,
+            max_width_mm: None,
+            min_gap_mm: None,
+            max_gap_mm: None,
+            pad_escape_mm: None,
+            max_uncoupled_mm: None,
         });
+    }
+}
+
+fn seed_diffpairs_from_ir(ir_dps: &[IrDiffPair], nets: &[NetDef], rules: &mut DesignRules) {
+    let nets_by_name: HashMap<&str, &NetDef> = nets.iter().map(|n| (n.name.as_str(), n)).collect();
+    for dp in ir_dps {
+        if let Some(existing) = rules.diffpairs.iter_mut().find(|e| {
+            (e.pos_net == dp.positive_net && e.neg_net == dp.negative_net)
+                || (e.pos_net == dp.negative_net && e.neg_net == dp.positive_net)
+                || e.name == dp.name
+        }) {
+            existing.name = dp.name.clone();
+            existing.pos_net = dp.positive_net.clone();
+            existing.neg_net = dp.negative_net.clone();
+            continue;
+        }
+        let nc = nets_by_name
+            .get(dp.positive_net.as_str())
+            .and_then(|n| n.netclass.as_deref());
+        let nc_rule = rules.netclass_for(nc);
+        let width_mm = nets_by_name
+            .get(dp.positive_net.as_str())
+            .and_then(|n| n.width_mm)
+            .or(nc_rule.diff_pair_width_mm)
+            .unwrap_or(nc_rule.track_width_mm);
+        let gap_mm = nc_rule.diff_pair_gap_mm.unwrap_or(nc_rule.clearance_mm);
+        rules.diffpairs.push(DiffPairConstraint {
+            name: dp.name.clone(),
+            pos_net: dp.positive_net.clone(),
+            neg_net: dp.negative_net.clone(),
+            width_mm: round4(width_mm),
+            gap_mm: round4(gap_mm),
+            max_skew_mm: 0.5,
+            min_width_mm: None,
+            max_width_mm: None,
+            min_gap_mm: None,
+            max_gap_mm: None,
+            pad_escape_mm: None,
+            max_uncoupled_mm: None,
+        });
+    }
+}
+
+fn apply_pending_toml_rules(
+    nets: &[NetDef],
+    ir_dps: &[IrDiffPair],
+    pending_lengths: &[PendingLengthRule],
+    pending_skews: &[PendingSkewRule],
+    pending_diffpairs: &[PendingDiffPairRule],
+    rules: &mut DesignRules,
+) {
+    let select_by_class_and_list =
+        |netclass: &Option<String>, explicit: &[String], exclude: &[String]| -> Vec<String> {
+            let ex_set: BTreeSet<&str> = exclude.iter().map(String::as_str).collect();
+            let mut sel = BTreeSet::new();
+            if let Some(nc) = netclass {
+                for n in nets {
+                    if n.netclass.as_deref() == Some(nc.as_str()) {
+                        sel.insert(n.name.clone());
+                    }
+                }
+            }
+            for en in explicit {
+                sel.insert(en.clone());
+            }
+            for ex in ex_set {
+                sel.remove(ex);
+            }
+            sel.into_iter().collect()
+        };
+
+    for pl in pending_lengths {
+        let selected = select_by_class_and_list(&pl.netclass, &pl.nets, &pl.exclude);
+        let target_nets = if !selected.is_empty() {
+            selected
+        } else {
+            pl.nets.clone()
+        };
+        if target_nets.is_empty() {
+            continue;
+        }
+        rules.max_lengths.retain(|m| m.name != pl.name);
+        rules.max_lengths.push(MaxLengthConstraint {
+            name: pl.name.clone(),
+            nets: target_nets,
+            min_length_mm: pl.min_mm,
+            max_length_mm: pl.max_mm.unwrap_or(1_000_000.0),
+        });
+    }
+
+    for ps in pending_skews {
+        let selected = select_by_class_and_list(&ps.netclass, &ps.nets, &ps.exclude);
+        let target_nets = if !selected.is_empty() {
+            selected
+        } else {
+            ps.nets.clone()
+        };
+        if target_nets.is_empty() {
+            continue;
+        }
+        rules.skew_groups.retain(|s| s.name != ps.name);
+        rules.skew_groups.push(SkewGroupConstraint {
+            name: ps.name.clone(),
+            nets: target_nets,
+            max_skew_mm: ps.max_mm,
+        });
+    }
+
+    for pd in pending_diffpairs {
+        let target_pairs: Vec<String> = if pd.pairs.is_empty() {
+            vec![pd.name.clone()]
+        } else {
+            pd.pairs.clone()
+        };
+        for pair_sel in target_pairs {
+            // Find matching DiffPairConstraint by name, IR diffpair name, or stem match
+            let ir_match = ir_dps
+                .iter()
+                .find(|d| d.name == pair_sel || d.name.ends_with(&format!(".{pair_sel}")));
+            let mut idx_opt = rules.diffpairs.iter().position(|dp| {
+                dp.name == pair_sel
+                    || dp.name.ends_with(&format!(".{pair_sel}"))
+                    || ir_match.is_some_and(|im| {
+                        dp.pos_net == im.positive_net && dp.neg_net == im.negative_net
+                    })
+            });
+
+            if idx_opt.is_none() {
+                if let Some(im) = ir_match {
+                    let w = rules.default_netclass.track_width_mm;
+                    let g = rules
+                        .default_netclass
+                        .diff_pair_gap_mm
+                        .unwrap_or(rules.default_netclass.clearance_mm);
+                    rules.diffpairs.push(DiffPairConstraint {
+                        name: im.name.clone(),
+                        pos_net: im.positive_net.clone(),
+                        neg_net: im.negative_net.clone(),
+                        width_mm: w,
+                        gap_mm: g,
+                        max_skew_mm: 0.5,
+                        min_width_mm: None,
+                        max_width_mm: None,
+                        min_gap_mm: None,
+                        max_gap_mm: None,
+                        pad_escape_mm: None,
+                        max_uncoupled_mm: None,
+                    });
+                    idx_opt = Some(rules.diffpairs.len() - 1);
+                }
+            }
+
+            if let Some(idx) = idx_opt {
+                let dp = &mut rules.diffpairs[idx];
+                if let Some(lo) = pd.min_width_mm {
+                    dp.min_width_mm = Some(lo);
+                    if dp.width_mm < lo {
+                        dp.width_mm = round4(lo);
+                    }
+                }
+                if let Some(hi) = pd.max_width_mm {
+                    dp.max_width_mm = Some(hi);
+                    if dp.width_mm > hi {
+                        dp.width_mm = round4(hi);
+                    }
+                }
+                if let Some(lo) = pd.min_gap_mm {
+                    dp.min_gap_mm = Some(lo);
+                    if dp.gap_mm < lo {
+                        dp.gap_mm = round4(lo);
+                    }
+                }
+                if let Some(hi) = pd.max_gap_mm {
+                    dp.max_gap_mm = Some(hi);
+                    if dp.gap_mm > hi {
+                        dp.gap_mm = round4(hi);
+                    }
+                }
+                if let Some(sk) = pd.max_skew_mm {
+                    dp.max_skew_mm = round4(sk);
+                }
+                if let Some(pe) = pd.pad_escape_mm {
+                    dp.pad_escape_mm = Some(pe);
+                }
+                if let Some(mu) = pd.max_uncoupled_mm {
+                    dp.max_uncoupled_mm = Some(mu);
+                }
+            }
+        }
     }
 }
 

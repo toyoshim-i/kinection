@@ -185,12 +185,26 @@ pub struct DiffPairConstraint {
     pub width_mm: f64,
     pub gap_mm: f64,
     pub max_skew_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gap_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_escape_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uncoupled_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaxLengthConstraint {
     pub name: String,
     pub nets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length_mm: Option<f64>,
     pub max_length_mm: f64,
 }
 
@@ -274,6 +288,58 @@ impl DesignRules {
                 via_drill_mm: 0.20,
                 diff_pair_width_mm: Some(0.15),
                 diff_pair_gap_mm: Some(0.15),
+            },
+            netclasses: BTreeMap::new(),
+            diffpairs: Vec::new(),
+            max_lengths: Vec::new(),
+            skew_groups: Vec::new(),
+        }
+    }
+
+    pub fn oshpark_2layer() -> Self {
+        Self {
+            preset: Some("oshpark-2layer".into()),
+            min_clearance_mm: 0.1524,
+            min_track_width_mm: 0.1524,
+            min_via_diameter_mm: 0.6858,
+            min_via_drill_mm: 0.254,
+            min_hole_to_hole_mm: 0.254,
+            edge_clearance_mm: 0.381,
+            courtyard_clearance_mm: 0.0,
+            default_decouple_max_mm: 4.5,
+            default_netclass: NetclassRule {
+                clearance_mm: 0.1524,
+                track_width_mm: 0.1524,
+                via_diameter_mm: 0.6858,
+                via_drill_mm: 0.254,
+                diff_pair_width_mm: Some(0.1524),
+                diff_pair_gap_mm: Some(0.1524),
+            },
+            netclasses: BTreeMap::new(),
+            diffpairs: Vec::new(),
+            max_lengths: Vec::new(),
+            skew_groups: Vec::new(),
+        }
+    }
+
+    pub fn oshpark_4layer() -> Self {
+        Self {
+            preset: Some("oshpark-4layer".into()),
+            min_clearance_mm: 0.127,
+            min_track_width_mm: 0.127,
+            min_via_diameter_mm: 0.4572,
+            min_via_drill_mm: 0.254,
+            min_hole_to_hole_mm: 0.254,
+            edge_clearance_mm: 0.381,
+            courtyard_clearance_mm: 0.0,
+            default_decouple_max_mm: 4.0,
+            default_netclass: NetclassRule {
+                clearance_mm: 0.127,
+                track_width_mm: 0.127,
+                via_diameter_mm: 0.4572,
+                via_drill_mm: 0.254,
+                diff_pair_width_mm: Some(0.127),
+                diff_pair_gap_mm: Some(0.127),
             },
             netclasses: BTreeMap::new(),
             diffpairs: Vec::new(),
@@ -1185,6 +1251,50 @@ impl BoardState {
                 .map(|(lx, ly)| pl.local_to_board(lx, ly))
                 .collect(),
         )
+    }
+
+    /// Physical obstacle polygons occupied by `comp` on the opposite side (`query_side != comp.placement.side`),
+    /// such as explicit `B.CrtYd` on double-sided edge connectors or through-hole / opposite-layer copper pads.
+    pub fn component_opposite_side_obstacles(
+        &self,
+        comp: &ComponentInstance,
+        query_side: ComponentSide,
+    ) -> Vec<Vec<Point2D>> {
+        let Some(pl) = comp.placement else {
+            return Vec::new();
+        };
+        if pl.side == query_side {
+            return self.component_world_courtyard(comp).into_iter().collect();
+        }
+        let Some(fp) = self.footprints.get(&comp.footprint_id) else {
+            return Vec::new();
+        };
+
+        // If raw `.kicad_mod` explicitly defines a back-side courtyard (`B.CrtYd` / `B.Courtyard`),
+        // enforce the full courtyard polygon on the opposite side as well (e.g. Famicom/MSX edge fingers).
+        let has_explicit_back_crtyd = fp.raw_kicad_mod.as_deref().is_some_and(|raw| {
+            raw.contains("\"B.CrtYd\"")
+                || raw.contains(" B.CrtYd)")
+                || raw.contains("\"B.Courtyard\"")
+        });
+        if has_explicit_back_crtyd {
+            if let Some(poly) = self.component_world_courtyard(comp) {
+                if poly.len() >= 3 {
+                    return vec![poly];
+                }
+            }
+        }
+
+        // Otherwise protect individual opposite-side copper pads and through-board drill holes
+        // (allowing opposite-side SMD passives outside THT pins, e.g. under QFN outer pins).
+        let target_cu = query_side.primary_copper_layer();
+        let mut obstacles = Vec::new();
+        for wp in self.component_world_pads(comp) {
+            if wp.drill_mm.is_some() || wp.copper_layers.iter().any(|l| l == target_cu) {
+                obstacles.push(wp.bbox().expand(0.20).to_polygon());
+            }
+        }
+        obstacles
     }
 
     /// Analyze copper connectivity for a single net across pads, tracks, vias, and copper zones.
