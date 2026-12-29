@@ -10,17 +10,26 @@ summary: Board-frame (u, v) conventions, footprint local transforms, placement c
 
 ## Board Frame `(u, v)`
 
-All coordinates in Kinection use the **Board Frame** `(u, v)` in millimeters:
+All coordinates in Kinection use the **Board Frame** `(u, v)` in millimeters, always viewed **top-down from the front (`F.Cu`) side**:
 - `u` increases **left to right** (`+X` in KiCad).
 - `v` increases **bottom to top** (`-Y` in KiCad).
+- Every CLI command (`place-set`, `place-move`, `route-manual`, `route-clear`, `pour`, `keepout`) and every `render` output—including `render --layers B.Cu`—stays in this same top-down front-view frame.
 - With default origin `(100.0, 170.0)` mm on the KiCad sheet:
   - `x_kicad = origin_x + u`
   - `y_kicad = origin_y - v`
 
-## Rotation and Component Sides
+## Rotation, Component Sides, and `B.Cu` Mirroring
 
-- Component `rot_deg` in `[0, 360)` is **counter-clockwise** on the board view (matching KiCad's `(at x y rot)` angle).
-- Placing a component on `back` (`B.Cu`) mirrors its local `.kicad_mod` Y axis before applying `rot_deg` and swaps `F.*` and `B.*` footprint layers.
+- Component `rot_deg` in `[0, 360)` is **counter-clockwise** on the top-down board view (matching KiCad's `(at x y rot)` angle).
+- Placing a component on `back` (`B.Cu`) swaps `F.*` and `B.*` footprint layers, mirrors footprint-local **Y** (`ly_eff = -ly`) around the footprint origin (matching KiCad's bottom-side flip convention), and adds `(justify mirror)` to `B.SilkS` text so silkscreen reads normally from the underside of the physical board.
+- Exact local-to-board transform (`Placement::local_to_board`) for `.kicad_mod` local coordinates `(lx, ly)` (`+lx` right, `+ly` down):
+  - `ly_eff = ly` on `front`, `-ly` on `back`
+  - `du = lx * cos(rot_deg) + ly_eff * sin(rot_deg)`
+  - `dv = lx * sin(rot_deg) - ly_eff * cos(rot_deg)`
+  - `(u, v) = (pl.u + du, pl.v + dv)`
+- Concrete example at `(u, v) = (20.0, 10.0)`, `rot_deg = 0`:
+  - A vertical 3-pad strip with local pads `1=(0, -2.54)`, `2=(0, 0)`, `3=(0, +2.54)` maps to `1=(20, 12.54)`, `2=(20, 10)`, `3=(20, 7.46)` on `front`, and flips vertically to `1=(20, 7.46)`, `2=(20, 10)`, `3=(20, 12.54)` on `back`.
+  - A horizontal 3-pad strip (`SWCLK=(-2.54, 0)`, `GND=(0, 0)`, `SWDIO=(+2.54, 0)`) maps to `SWCLK=(17.46, 10)`, `GND=(20, 10)`, `SWDIO=(22.54, 10)` in top-down `(u, v)` on both sides; when inspecting the physical board bottom-side up (flipped horizontally around the vertical axis), `SWDIO` appears on the left and `SWCLK` on the right.
 
 ## Placement Constraints
 
