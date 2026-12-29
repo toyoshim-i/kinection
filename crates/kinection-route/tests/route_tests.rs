@@ -1492,3 +1492,153 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
         lock_rep.diagnostics
     );
 }
+
+#[test]
+fn test_route_tune_falls_back_to_min_skew_floor_delta() {
+    // Issue #13: when a constrained segment cannot fit the mid-band target bump
+    // (longest - 0.5 * max_skew), retry with just the minimum delta needed to meet
+    // max_skew_mm so a small 45-degree V-jog closes the residual skew deficit.
+    let mut board = BoardState::new(
+        "skew_fallback",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+    board
+        .footprints
+        .insert("FP:P1".into(), make_row_footprint("FP:P1", 1, 1.0, false));
+
+    for (net, v, end_u) in [("SD2", 14.0, 15.15), ("SD0", 8.0, 14.12)] {
+        let a_path = format!("{net}_A");
+        let b_path = format!("{net}_B");
+        for (path, u) in [(&a_path, 2.0), (&b_path, end_u)] {
+            board.components.push(ComponentInstance {
+                uuid: path.clone(),
+                path: path.clone(),
+                module_name: "TP".into(),
+                refdes: path.clone(),
+                value: "TP".into(),
+                footprint_id: "FP:P1".into(),
+                mpn: None,
+                dnp: false,
+                properties: BTreeMap::new(),
+                pads: vec![ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some(net.into()),
+                }],
+                placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
+                constraint: PlacementConstraint::Locked,
+                block_id: None,
+                silk: None,
+            });
+        }
+        board.nets.push(NetDef {
+            name: net.into(),
+            width_mm: Some(0.20),
+            clearance_mm: Some(0.15),
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: vec![
+                PadRef {
+                    component_path: a_path.clone(),
+                    component_ref: a_path,
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                },
+                PadRef {
+                    component_path: b_path.clone(),
+                    component_ref: b_path,
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                },
+            ],
+        });
+    }
+    // SD2 = 13.15 mm; SD0 = 12.12 mm (1.03 mm shorter, 0.03 mm past max_skew_mm = 1.00 mm).
+    // Leave only a 2.30 mm unlocked straight segment on SD0 with parallel blockers at ±0.55 mm
+    // (0.20 mm wide + 0.15 mm clearance = 0.35 mm center-to-center, leaving 0.20 mm lateral room):
+    // mid-band delta (0.53 mm, h ≈ 0.64 mm) cannot fit, while min-skew delta (~0.035 mm, h ≈ 0.042 mm) fits cleanly.
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "SD2".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.20),
+            waypoints: vec![Point2D::new(2.0, 14.0), Point2D::new(15.15, 14.0)],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: false,
+        },
+    )
+    .unwrap();
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "SD0".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.20),
+            waypoints: vec![Point2D::new(2.0, 8.0), Point2D::new(11.82, 8.0)],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: true,
+        },
+    )
+    .unwrap();
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "SD0".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.20),
+            waypoints: vec![Point2D::new(11.82, 8.0), Point2D::new(14.12, 8.0)],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: false,
+        },
+    )
+    .unwrap();
+    for (idx, v) in [7.45, 8.55].into_iter().enumerate() {
+        board.tracks.push(kinection_model::TrackSegment {
+            id: format!("guard_{idx}"),
+            net: format!("GUARD_{idx}"),
+            layer: "F.Cu".into(),
+            width_mm: 0.20,
+            start: Point2D::new(11.0, v),
+            end: Point2D::new(15.0, v),
+            provenance: Provenance::Manual,
+            locked: true,
+        });
+    }
+
+    board.rules.skew_groups.push(SkewGroupConstraint {
+        name: "qspi_data".into(),
+        nets: vec!["SD2".into(), "SD0".into()],
+        max_skew_mm: 1.0,
+    });
+
+    let rep = tune_lengths(
+        &mut board,
+        &TuneConfig {
+            skew_group: Some("qspi_data".into()),
+            max_amplitude_mm: 3.0,
+            pitch_mm: 0.8,
+            ..TuneConfig::default()
+        },
+    )
+    .expect("tune fallback");
+    assert!(
+        rep.max_skew_after_mm <= 1.0,
+        "expected fallback V-jog to close skew <= 1.0 mm, got {rep:#?}"
+    );
+    assert!(
+        rep.diagnostics.is_empty(),
+        "expected zero diagnostics after fallback tune, got {:?}",
+        rep.diagnostics
+    );
+}

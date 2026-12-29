@@ -113,14 +113,15 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
     } else {
         governing_skew_mm(board, &target_nets, cfg.skew_group.as_deref())
     };
-    let (target_mm, accept_from_mm) = match band_skew {
-        Some(skew) if skew > 0.0 => (
-            round4(max_before - 0.5 * skew),
-            round4(max_before - 0.85 * skew),
-        ),
+    let (target_mm, accept_from_mm, min_ok_mm) = match band_skew {
+        Some(skew) if skew > 0.0 => {
+            let t = round4(max_before - 0.5 * skew);
+            let min_ok = round4((max_before - skew + 0.005).min(t));
+            (t, round4(max_before - 0.85 * skew), Some(min_ok))
+        }
         _ => {
             let t = round4(cfg.target_length_mm.unwrap_or(max_before));
-            (t, t - 0.005)
+            (t, t - 0.005, None)
         }
     };
     let mut diagnostics_extra: Vec<Diagnostic> = Vec::new();
@@ -142,6 +143,7 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
 
         // Try inserting meanders on the net's longest straight unlocked segments until delta is met.
         let mut tried_ids: BTreeSet<String> = BTreeSet::new();
+        let mut rejected_ids: Vec<String> = Vec::new();
         while current_len < target_mm - tol {
             let needed = target_mm - current_len;
 
@@ -202,6 +204,58 @@ pub fn tune_lengths(board: &mut BoardState, cfg: &TuneConfig) -> Result<TuneRepo
                 }
                 board.tracks.splice(seg_idx..=seg_idx, new_segs);
                 current_len = board.net_connectivity(net_name).total_routed_length_mm;
+            } else {
+                rejected_ids.push(orig_seg.id);
+            }
+        }
+
+        // Fallback: if the mid-band target could not fit on remaining short/constrained segments
+        // and the net still violates `max_skew_mm`, retry those untouched segments with just the
+        // minimum delta needed to clear the skew floor so a gentler V-jog can succeed.
+        if let Some(min_ok) = min_ok_mm {
+            let mut fallback_remaining: BTreeSet<String> = rejected_ids.into_iter().collect();
+            while current_len < min_ok - 0.001 && !fallback_remaining.is_empty() {
+                let needed = min_ok - current_len;
+                let Some(seg_idx) = board
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.net == *net_name
+                            && !s.locked
+                            && fallback_remaining.contains(&s.id)
+                            && s.length_mm() >= 0.8
+                            && s.is_octilinear()
+                    })
+                    .max_by(|(_, a), (_, b)| {
+                        a.length_mm()
+                            .partial_cmp(&b.length_mm())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(idx, _)| idx)
+                else {
+                    break;
+                };
+                let orig_seg = board.tracks[seg_idx].clone();
+                fallback_remaining.remove(&orig_seg.id);
+
+                if let Some(replacement_pts) = build_clean_meander_for_segment(
+                    board,
+                    &outline,
+                    &all_pads,
+                    &net_clr_map,
+                    &orig_seg,
+                    seg_idx,
+                    net_clr,
+                    needed,
+                    cfg.max_amplitude_mm,
+                    cfg.pitch_mm,
+                    cfg.min_gap_factor,
+                ) {
+                    let new_segs = points_to_meander_segments(&orig_seg, &replacement_pts);
+                    board.tracks.splice(seg_idx..=seg_idx, new_segs);
+                    current_len = board.net_connectivity(net_name).total_routed_length_mm;
+                }
             }
         }
     }
