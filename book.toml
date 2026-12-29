@@ -3,3 +3,14 @@ title = "Kinection Manual"
 authors = ["toyoshim"]
 language = "en"
 src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+git-repository-url = "https://github.com/toyoshim-i/kinection"
+edit-url-template = "https://github.com/toyoshim-i/kinection/edit/main/{path}"
+site-url = "/kinection/"
+
+[preprocessor.frontmatter]
+command = "python3 scripts/strip_frontmatter.py"
