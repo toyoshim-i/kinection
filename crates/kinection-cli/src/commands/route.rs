@@ -196,7 +196,7 @@ pub fn cmd_route_manual(
     net: Option<&str>,
     diffpair: Option<&str>,
     layer: &str,
-    points: &str,
+    points: Option<&str>,
     vias_str: Option<&str>,
     width: Option<f64>,
     gap: Option<f64>,
@@ -207,7 +207,18 @@ pub fn cmd_route_manual(
     mcp_mode: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
-    let waypoints = try_cmd!(parse_polyline(points).map_err(CommandResult::err));
+    let waypoints = match points {
+        Some(ps) if !ps.trim().is_empty() => {
+            try_cmd!(parse_polyline(ps).map_err(CommandResult::err))
+        }
+        _ => Vec::new(),
+    };
+    if waypoints.is_empty() && vias_str.is_none_or(|s| s.trim().is_empty()) {
+        return CommandResult::err("Specify --points <polyline> and/or --vias <positions>");
+    }
+    if diffpair.is_some() && waypoints.is_empty() {
+        return CommandResult::err("Differential pair routing requires --points <centerline>");
+    }
     let provenance = match block_id {
         Some(id) => Provenance::Block { id: id.to_string() },
         None => Provenance::Manual,

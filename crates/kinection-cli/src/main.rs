@@ -57,6 +57,9 @@ pub enum Commands {
     Outline {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
+        /// Import Edge.Cuts gr_line/gr_arc/gr_rect/gr_circle contours directly from a .kicad_pcb file
+        #[arg(long)]
+        from_kicad: Option<PathBuf>,
         /// Rectangular outer contour 'w,h' or 'u0,v0,u1,v1' in mm
         #[arg(long)]
         rect: Option<String>,
@@ -367,9 +370,9 @@ pub enum Commands {
         /// Copper layer name (e.g. 'F.Cu', 'B.Cu')
         #[arg(long, default_value = "F.Cu")]
         layer: String,
-        /// Semicolon-separated waypoints 'u0,v0;u1,v1;...'
+        /// Semicolon-separated waypoints 'u0,v0;u1,v1;...' (optional when placing standalone --vias)
         #[arg(long)]
-        points: String,
+        points: Option<String>,
         /// Optional semicolon-separated via positions 'u0,v0;u1,v1'
         #[arg(long)]
         vias: Option<String>,
@@ -740,6 +743,7 @@ fn execute_command(
         ),
         Commands::Outline {
             board,
+            from_kicad,
             rect,
             radius,
             chamfer,
@@ -754,6 +758,7 @@ fn execute_command(
         } => (
             commands::cmd_outline(
                 &board,
+                from_kicad.as_deref(),
                 rect.as_deref(),
                 radius,
                 chamfer,
@@ -1001,7 +1006,7 @@ fn execute_command(
                 net.as_deref(),
                 diffpair.as_deref(),
                 &layer,
-                &points,
+                points.as_deref(),
                 vias.as_deref(),
                 width,
                 gap,

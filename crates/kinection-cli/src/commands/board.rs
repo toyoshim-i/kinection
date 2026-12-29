@@ -158,6 +158,7 @@ fn parse_cutout_slot(spec: &str) -> Result<Contour, String> {
 
 pub fn cmd_outline(
     board_path: &Path,
+    from_kicad: Option<&Path>,
     rect: Option<&str>,
     radius: Option<f64>,
     chamfer: Option<f64>,
@@ -170,7 +171,19 @@ pub fn cmd_outline(
     clear_cutouts: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
-    if clear_cutouts {
+    if let Some(pcb_path) = from_kicad {
+        let imported = try_cmd!(kinection_kicad::import_outline_from_kicad_pcb(
+            pcb_path,
+            &board.frame
+        )
+        .map_err(|e| CommandResult::err(e.to_string())));
+        board.outline.outer = imported.outer;
+        if clear_cutouts {
+            board.outline.cutouts = imported.cutouts;
+        } else {
+            board.outline.cutouts.extend(imported.cutouts);
+        }
+    } else if clear_cutouts {
         board.outline.cutouts.clear();
     }
     if let Some(r_str) = rect {

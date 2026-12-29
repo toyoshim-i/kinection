@@ -12,6 +12,7 @@
 pub mod drc;
 pub mod export;
 pub mod footprint;
+pub mod outline_import;
 pub mod sexpr;
 pub mod sync;
 
@@ -23,6 +24,7 @@ pub use export::{export_kicad_pcb, export_kicad_pro_and_dru, write_kicad_pcb};
 pub use footprint::{
     parse_kicad_mod, resolve_footprint, resolve_footprint_path, FootprintSearchConfig,
 };
+pub use outline_import::import_outline_from_kicad_pcb;
 pub use sexpr::{fmt_f64, format_sexpr, format_sexpr_compact, parse_sexpr, parse_sexprs, Sexpr};
 pub use sync::{
     apply_kinema_toml, parse_kicad_netlist, parse_unit_mm, sync_board_from_ir,
