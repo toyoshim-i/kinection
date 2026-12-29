@@ -1,0 +1,445 @@
+use kinection_model::{
+    BoardOutline, BoardState, ComponentInstance, ComponentPadBinding, ComponentSide, Contour,
+    DesignRules, FootprintDef, KeepoutZone, LayerRegionCost, LayerStackup, NetDef, NetRole, PadDef,
+    PadKind, PadRef, PadShape, Placement, PlacementConstraint, Point2D, Provenance, Rect2D,
+    RoutingCorridor, SkewGroupConstraint, codes,
+};
+use kinection_route::{
+    AutoRouteConfig, DiffPairManualSpec, FanoutConfig, ManualRouteSpec, RouteStatus, TuneConfig,
+    add_manual_diffpair, add_manual_route, auto_route, clear_routes, generate_fanout, tune_lengths,
+};
+use std::collections::BTreeMap;
+
+fn make_row_footprint(id: &str, count: usize, pitch: f64, vertical: bool) -> FootprintDef {
+    let mut pads = Vec::with_capacity(count);
+    let offset = (count as f64 - 1.0) * pitch * 0.5;
+    for i in 0..count {
+        let pos = (i as f64) * pitch - offset;
+        let (lx, ly, w, h) = if vertical {
+            (0.0, pos, 0.8, 0.35)
+        } else {
+            (pos, 0.0, 0.35, 0.8)
+        };
+        pads.push(PadDef {
+            number: (i + 1).to_string(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect,
+            local_x: lx,
+            local_y: ly,
+            local_angle_deg: 0.0,
+            size_w: w,
+            size_h: h,
+            drill_mm: None,
+            layers: vec!["F.Cu".into()],
+        });
+    }
+    let span = (count as f64) * pitch * 0.5 + 0.6;
+    let crt = if vertical {
+        vec![(-1.2, -span), (1.2, -span), (1.2, span), (-1.2, span)]
+    } else {
+        vec![(-span, -1.2), (span, -1.2), (span, 1.2), (-span, 1.2)]
+    };
+    FootprintDef {
+        footprint_id: id.into(),
+        pads,
+        courtyards: vec![crt],
+        silk_lines: Vec::new(),
+        fab_lines: Vec::new(),
+        raw_kicad_mod: None,
+    }
+}
+
+fn build_bus_board(net_count: usize, layers: usize) -> BoardState {
+    let stackup = LayerStackup::from_layer_count(layers, 1.6).unwrap();
+    let mut board = BoardState::new("bus_test", stackup, DesignRules::jlcpcb_2layer());
+    board.outline = BoardOutline {
+        outer: Contour::rect(0.0, 0.0, 40.0, 30.0),
+        cutouts: Vec::new(),
+    };
+    board
+        .footprints
+        .insert("Test:BUS".into(), make_row_footprint("Test:BUS", net_count, 0.8, true));
+
+    let mut left_pads = Vec::new();
+    let mut right_pads = Vec::new();
+    for i in 0..net_count {
+        let net_name = format!("CHR[{i}]");
+        left_pads.push(ComponentPadBinding {
+            pad_number: (i + 1).to_string(),
+            port_name: format!("P{i}"),
+            etype: "bidirectional".into(),
+            net: Some(net_name.clone()),
+        });
+        right_pads.push(ComponentPadBinding {
+            pad_number: (i + 1).to_string(),
+            port_name: format!("P{i}"),
+            etype: "bidirectional".into(),
+            net: Some(net_name.clone()),
+        });
+        board.nets.push(NetDef {
+            name: net_name,
+            width_mm: Some(0.20),
+            clearance_mm: Some(0.15),
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: vec![
+                PadRef {
+                    component_path: "U_SRC".into(),
+                    component_ref: "U1".into(),
+                    pad_number: (i + 1).to_string(),
+                    port_name: format!("P{i}"),
+                    etype: "bidirectional".into(),
+                },
+                PadRef {
+                    component_path: "U_DST".into(),
+                    component_ref: "U2".into(),
+                    pad_number: (i + 1).to_string(),
+                    port_name: format!("P{i}"),
+                    etype: "bidirectional".into(),
+                },
+            ],
+        });
+    }
+
+    board.components.push(ComponentInstance {
+        uuid: "u-src".into(),
+        path: "U_SRC".into(),
+        module_name: "Buf".into(),
+        refdes: "U1".into(),
+        value: "Buf".into(),
+        footprint_id: "Test:BUS".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: left_pads,
+        placement: Some(Placement::new(8.0, 15.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+    board.components.push(ComponentInstance {
+        uuid: "u-dst".into(),
+        path: "U_DST".into(),
+        module_name: "Buf".into(),
+        refdes: "U2".into(),
+        value: "Buf".into(),
+        footprint_id: "Test:BUS".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: right_pads,
+        placement: Some(Placement::new(32.0, 15.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+
+    board
+}
+
+#[test]
+fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
+    let mut board = build_bus_board(5, 2);
+
+    // Add two blockers (U_MCU below and J_USB above) leaving only ~1.05 mm channel on F.Cu
+    // and restrict B.Cu so all 5 nets must squeeze through the single F.Cu gap (fits at most 2-3 tracks).
+    board.footprints.insert(
+        "Test:BLOCK".into(),
+        FootprintDef {
+            footprint_id: "Test:BLOCK".into(),
+            pads: vec![PadDef {
+                number: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect,
+                local_x: 0.0,
+                local_y: 0.0,
+                local_angle_deg: 0.0,
+                size_w: 4.0,
+                size_h: 12.0,
+                drill_mm: None,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+            }],
+            courtyards: vec![vec![(-2.0, -6.0), (2.0, -6.0), (2.0, 6.0), (-2.0, 6.0)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+    board.nets.push(NetDef {
+        name: "SHIELD".into(),
+        width_mm: None,
+        clearance_mm: None,
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Pour,
+        pads: Vec::new(),
+    });
+    for (path, refdes, v_pos) in [("U_MCU", "U3", 7.8), ("J_USB", "J1", 21.0)] {
+        board.components.push(ComponentInstance {
+            uuid: format!("id-{path}"),
+            path: path.into(),
+            module_name: "Blk".into(),
+            refdes: refdes.into(),
+            value: path.into(),
+            footprint_id: "Test:BLOCK".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![ComponentPadBinding {
+                pad_number: "1".into(),
+                port_name: "S".into(),
+                etype: "passive".into(),
+                net: Some("SHIELD".into()),
+            }],
+            placement: Some(Placement::new(20.0, v_pos, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Free,
+            block_id: None,
+            silk: None,
+        });
+    }
+    // Keepout blocking detours outside the gap so all nets compete for the gap between U_MCU and J_USB
+    board.keepouts.push(KeepoutZone {
+        name: "bot_edge".into(),
+        layers: vec!["*.Cu".into()],
+        polygon: Rect2D::new(17.5, 0.0, 22.5, 2.5).to_polygon(),
+        forbid_footprints: false,
+        forbid_tracks: true,
+        forbid_vias: true,
+        forbid_copperpour: false,
+    });
+    board.keepouts.push(KeepoutZone {
+        name: "top_edge".into(),
+        layers: vec!["*.Cu".into()],
+        polygon: Rect2D::new(17.5, 26.0, 22.5, 30.0).to_polygon(),
+        forbid_footprints: false,
+        forbid_tracks: true,
+        forbid_vias: true,
+        forbid_copperpour: false,
+    });
+    let mut layer_costs = BTreeMap::new();
+    layer_costs.insert("F.Cu".into(), 1.0);
+    layer_costs.insert("B.Cu".into(), -1.0);
+    board.corridors.insert(
+        "chr_f_only".into(),
+        RoutingCorridor {
+            name: "chr_f_only".into(),
+            net_patterns: vec!["CHR[*]".into()],
+            layer_costs,
+            via_cost: 20.0,
+            regions: Vec::new(),
+            via_regions: Vec::new(),
+        },
+    );
+
+    let cfg = AutoRouteConfig {
+        net_patterns: vec!["CHR[*]".into()],
+        max_iters: 18,
+        grid_res_mm: 0.10,
+        ..Default::default()
+    };
+    let rep1 = auto_route(&mut board, &cfg).expect("partial route succeeds without error");
+    assert_eq!(rep1.status, RouteStatus::Partial);
+    assert!(!rep1.timeout.is_empty(), "expected timeout nets, got {rep1:?}");
+    assert!(rep1.infeasible.is_empty(), "individual nets are reachable");
+    assert!(
+        rep1.diagnostics.iter().any(|d| d.code == codes::ROUTE_TIMEOUT),
+        "expected route-timeout diagnostic"
+    );
+    let bn = rep1.bottleneck.expect("bottleneck info must be populated");
+    assert_eq!(bn.layer, "F.Cu");
+    assert!(bn.estimated_capacity < bn.requested_tracks);
+
+    // Slide J_USB upward (and clear top keepout) to open the channel -> all 5 nets route cleanly!
+    board.keepouts.retain(|k| k.name != "top_edge");
+    board.find_component_mut("J_USB").unwrap().placement =
+        Some(Placement::new(20.0, 23.6, 0.0, ComponentSide::Front));
+
+    let rep2 = auto_route(&mut board, &cfg).expect("widened channel routes completely");
+    assert_eq!(rep2.status, RouteStatus::Complete, "rep2={rep2:?}");
+    assert!(rep2.unrouted.is_empty());
+    for i in 0..5 {
+        assert!(board.net_connectivity(&format!("CHR[{i}]")).is_fully_routed());
+    }
+}
+
+#[test]
+fn test_hard_keepout_wall_reports_infeasible() {
+    let mut board = build_bus_board(2, 2);
+    board.keepouts.push(KeepoutZone {
+        name: "full_wall".into(),
+        layers: vec!["*.Cu".into()],
+        polygon: Rect2D::new(19.0, 0.0, 21.0, 30.0).to_polygon(),
+        forbid_footprints: true,
+        forbid_tracks: true,
+        forbid_vias: true,
+        forbid_copperpour: true,
+    });
+    let rep = auto_route(&mut board, &AutoRouteConfig::default()).unwrap();
+    assert_eq!(rep.status, RouteStatus::Infeasible);
+    assert_eq!(rep.infeasible.len(), 2);
+    assert!(rep.timeout.is_empty());
+    assert!(rep.diagnostics.iter().any(|d| d.code == codes::ROUTE_INFEASIBLE));
+}
+
+#[test]
+fn test_corridor_steers_bus_to_back_layer_and_four_layer_routing() {
+    let mut board = build_bus_board(4, 4);
+    let mut lc = BTreeMap::new();
+    lc.insert("F.Cu".into(), 4.0);
+    lc.insert("In1.Cu".into(), 0.8);
+    lc.insert("In2.Cu".into(), 2.0);
+    lc.insert("B.Cu".into(), 3.0);
+    board.corridors.insert(
+        "inner_lane".into(),
+        RoutingCorridor {
+            name: "inner_lane".into(),
+            net_patterns: vec!["CHR[*]".into()],
+            layer_costs: lc,
+            via_cost: 4.0,
+            regions: vec![LayerRegionCost {
+                layer: "In1.Cu".into(),
+                rect: Rect2D::new(9.0, 5.0, 31.0, 25.0),
+                cost: 0.5,
+            }],
+            via_regions: Vec::new(),
+        },
+    );
+
+    let rep = auto_route(&mut board, &AutoRouteConfig::default()).unwrap();
+    assert_eq!(rep.status, RouteStatus::Complete);
+    assert!(
+        board.tracks.iter().any(|t| t.layer == "In1.Cu"),
+        "expected corridor to steer tracks onto In1.Cu"
+    );
+    for i in 0..4 {
+        assert!(board.net_connectivity(&format!("CHR[{i}]")).is_fully_routed());
+    }
+}
+
+#[test]
+fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
+    let mut board = build_bus_board(2, 2);
+    board.nets.push(NetDef {
+        name: "GND".into(),
+        width_mm: Some(0.30),
+        clearance_mm: Some(0.15),
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Pour,
+        pads: Vec::new(),
+    });
+    board.footprints.insert(
+        "Test:CAP".into(),
+        make_row_footprint("Test:CAP", 2, 1.0, false),
+    );
+    board.components.push(ComponentInstance {
+        uuid: "c1".into(),
+        path: "C1".into(),
+        module_name: "C".into(),
+        refdes: "C1".into(),
+        value: "100n".into(),
+        footprint_id: "Test:CAP".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: vec![ComponentPadBinding {
+            pad_number: "1".into(),
+            port_name: "G".into(),
+            etype: "passive".into(),
+            net: Some("GND".into()),
+        }],
+        placement: Some(Placement::new(20.0, 24.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Free,
+        block_id: None,
+        silk: None,
+    });
+
+    let fan_rep = generate_fanout(&mut board, &FanoutConfig::default()).unwrap();
+    assert_eq!(fan_rep.vias_created, 1);
+
+    // Manual diffpair on CHR[0] / CHR[1]
+    let dp_ids = add_manual_diffpair(
+        &mut board,
+        &DiffPairManualSpec {
+            pos_net: "CHR[0]".into(),
+            neg_net: "CHR[1]".into(),
+            layer: "B.Cu".into(),
+            centerline: vec![
+                Point2D::new(10.0, 5.0),
+                Point2D::new(18.0, 5.0),
+                Point2D::new(22.0, 9.0),
+                Point2D::new(30.0, 9.0),
+            ],
+            width_mm: Some(0.20),
+            gap_mm: Some(0.20),
+            provenance: Provenance::Manual,
+            locked: false,
+        },
+    )
+    .unwrap();
+    assert!(dp_ids.len() >= 6);
+
+    let removed = clear_routes(&mut board, &["CHR[*]".into()], Some("manual"), None, false);
+    assert!(removed.0 >= 6);
+
+    // Route two unequal paths on their true pad v-levels (pad 1 CHR[0] = 15.4, pad 2 CHR[1] = 14.6)
+    // and length-match them within 0.30 mm skew!
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "CHR[0]".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.20),
+            waypoints: vec![Point2D::new(8.0, 15.4), Point2D::new(32.0, 15.4)],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: false,
+        },
+    )
+    .unwrap();
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "CHR[1]".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.20),
+            waypoints: vec![
+                Point2D::new(8.0, 14.6),
+                Point2D::new(12.0, 10.6),
+                Point2D::new(28.0, 10.6),
+                Point2D::new(32.0, 14.6),
+            ],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: false,
+        },
+    )
+    .unwrap();
+
+    board.rules.skew_groups.push(SkewGroupConstraint {
+        name: "chr_pair".into(),
+        nets: vec!["CHR[0]".into(), "CHR[1]".into()],
+        max_skew_mm: 0.30,
+    });
+
+    let tune_rep = tune_lengths(
+        &mut board,
+        &TuneConfig {
+            net_patterns: Vec::new(),
+            skew_group: Some("chr_pair".into()),
+            target_length_mm: None,
+            max_amplitude_mm: 3.5,
+            pitch_mm: 0.8,
+        },
+    )
+    .unwrap();
+    assert!(
+        tune_rep.max_skew_after_mm <= 0.30,
+        "expected skew <= 0.30 mm, got {}",
+        tune_rep.max_skew_after_mm
+    );
+}
