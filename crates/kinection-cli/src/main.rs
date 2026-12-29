@@ -642,6 +642,9 @@ pub enum Commands {
         /// Also export companion .kicad_pro and .kicad_dru rule files
         #[arg(long)]
         write_rules: bool,
+        /// Skip automatic KiCad zone refill when kicad-cli is available
+        #[arg(long)]
+        no_refill_zones: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1201,9 +1204,10 @@ fn execute_command(
             board,
             output,
             write_rules,
+            no_refill_zones,
             json,
         } => (
-            commands::cmd_export_kicad(&board, &output, write_rules),
+            commands::cmd_export_kicad(&board, &output, write_rules, no_refill_zones),
             json,
         ),
         Commands::Drc {

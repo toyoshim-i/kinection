@@ -7,7 +7,8 @@ use kinection_finish::{
     HighlightBox, PourConfig, RenderOptions,
 };
 use kinection_kicad::{
-    export_gerbers_and_fab, export_kicad_pro_and_dru, run_kicad_drc, write_kicad_pcb,
+    export_gerbers_and_fab, export_kicad_pro_and_dru, refill_kicad_zones, run_kicad_drc,
+    write_kicad_pcb,
 };
 use kinection_model::{summarize_metrics, Rect2D};
 use kinection_place::validate_placement;
@@ -336,7 +337,12 @@ pub fn cmd_render(
     .with_image(img)
 }
 
-pub fn cmd_export_kicad(board_path: &Path, output: &Path, write_rules: bool) -> CommandResult {
+pub fn cmd_export_kicad(
+    board_path: &Path,
+    output: &Path,
+    write_rules: bool,
+    no_refill_zones: bool,
+) -> CommandResult {
     let board = try_cmd!(load_board(board_path));
     if let Err(e) = write_kicad_pcb(&board, output) {
         return CommandResult::err(e.to_string());
@@ -359,9 +365,32 @@ pub fn cmd_export_kicad(board_path: &Path, output: &Path, write_rules: bool) -> 
             Err(e) => return CommandResult::err(e.to_string()),
         }
     }
+
+    let mut zones_refilled = false;
+    let mut note = String::new();
+    if !board.zones.is_empty() {
+        if no_refill_zones {
+            note = " (zones unfilled; run 'kicad-cli pcb drc --refill-zones --save-board' before Gerber export or DRC)".into();
+        } else {
+            match refill_kicad_zones(&board, output) {
+                Ok(true) => {
+                    zones_refilled = true;
+                    note = " (copper zones refilled)".into();
+                }
+                Ok(false) => {
+                    note = " (warning: kicad-cli unavailable, copper zones are unfilled; run 'kicad-cli pcb drc --refill-zones --save-board' before Gerber export or DRC)".into();
+                }
+                Err(e) => {
+                    note =
+                        format!(" (warning: zone refill failed: {e}; copper zones are unfilled)");
+                }
+            }
+        }
+    }
+
     CommandResult::ok(
-        format!("Exported KiCad output: {}", written.join(", ")),
-        serde_json::json!({ "files": written }),
+        format!("Exported KiCad output: {}{note}", written.join(", ")),
+        serde_json::json!({ "files": written, "zones_refilled": zones_refilled }),
     )
 }
 

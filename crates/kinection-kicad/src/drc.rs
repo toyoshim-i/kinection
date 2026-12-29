@@ -86,6 +86,95 @@ fn kicad_cli_command() -> Command {
     cmd
 }
 
+fn cleanup_kicad_lock_files(pcb_path: &Path) {
+    let parent = pcb_path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(stem) = pcb_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    for ext in ["kicad_pro", "kicad_pcb"] {
+        let lck = parent.join(format!("~{stem}.{ext}.lck"));
+        if lck.exists() {
+            let _ = fs::remove_file(lck);
+        }
+    }
+}
+
+/// Refill copper zones in `pcb_path` in place using `kicad-cli pcb drc --refill-zones --save-board`.
+/// Returns `Ok(false)` when `kicad-cli` is not installed on `PATH`.
+pub fn refill_kicad_zones(board: &BoardState, pcb_path: &Path) -> Result<bool, KicadError> {
+    if !pcb_path.is_file() {
+        return Err(KicadError::KicadCli(format!(
+            "PCB file '{}' does not exist",
+            pcb_path.display()
+        )));
+    }
+    let tmp_report_path =
+        std::env::temp_dir().join(format!("kinection-refill-{}.json", Uuid::new_v4()));
+    let pro_path = pcb_path.with_extension("kicad_pro");
+    let dru_path = pcb_path.with_extension("kicad_dru");
+    let mut created_temp_pro = false;
+    let mut created_temp_dru = false;
+    if !pro_path.exists() {
+        if let Ok((pro_json, dru_text)) = export_kicad_pro_and_dru(board) {
+            if fs::write(&pro_path, pro_json).is_ok() {
+                created_temp_pro = true;
+            }
+            let has_custom_dru = !board.rules.diffpairs.is_empty()
+                || !board.rules.max_lengths.is_empty()
+                || !board.rules.skew_groups.is_empty();
+            if has_custom_dru && !dru_path.exists() && fs::write(&dru_path, dru_text).is_ok() {
+                created_temp_dru = true;
+            }
+        }
+    }
+
+    let output = kicad_cli_command()
+        .args([
+            "pcb",
+            "drc",
+            "--format",
+            "json",
+            "--units",
+            "mm",
+            "--refill-zones",
+            "--save-board",
+            "-o",
+        ])
+        .arg(&tmp_report_path)
+        .arg(pcb_path)
+        .output();
+
+    if created_temp_pro {
+        let _ = fs::remove_file(&pro_path);
+    }
+    if created_temp_dru {
+        let _ = fs::remove_file(&dru_path);
+    }
+    let _ = fs::remove_file(&tmp_report_path);
+    cleanup_kicad_lock_files(pcb_path);
+
+    match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(KicadError::KicadCli(format!(
+            "failed to invoke 'kicad-cli pcb drc --refill-zones': {e}"
+        ))),
+        Ok(out) => {
+            if out.status.success() {
+                Ok(true)
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                Err(KicadError::KicadCli(format!(
+                    "'kicad-cli pcb drc --refill-zones --save-board' exited with {}: {} {}",
+                    out.status,
+                    stdout.trim(),
+                    stderr.trim()
+                )))
+            }
+        }
+    }
+}
+
 /// Run `kicad-cli pcb drc` on `pcb_path` and map all violations and unconnected items
 /// back to Board Frame `(u, v)` coordinates, component paths, nets, and layers.
 pub fn run_kicad_drc(
@@ -145,6 +234,9 @@ pub fn run_kicad_drc(
     }
     if created_temp_dru {
         let _ = fs::remove_file(&dru_path);
+    }
+    if refill_zones {
+        cleanup_kicad_lock_files(pcb_path);
     }
     let output = output
         .map_err(|e| KicadError::KicadCli(format!("failed to invoke 'kicad-cli pcb drc': {e}")))?;

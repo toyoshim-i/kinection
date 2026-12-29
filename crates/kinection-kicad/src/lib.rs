@@ -18,7 +18,7 @@ pub mod sync;
 use kinection_model::Diagnostic;
 use thiserror::Error;
 
-pub use drc::{export_gerbers_and_fab, run_kicad_drc, DrcReport};
+pub use drc::{export_gerbers_and_fab, refill_kicad_zones, run_kicad_drc, DrcReport};
 pub use export::{export_kicad_pcb, export_kicad_pro_and_dru, write_kicad_pcb};
 pub use footprint::{
     parse_kicad_mod, resolve_footprint, resolve_footprint_path, FootprintSearchConfig,
