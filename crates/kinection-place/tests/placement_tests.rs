@@ -1785,3 +1785,204 @@ fn test_auto_place_with_locked_violation_stays_fast_and_clean() {
     .expect("budgeted auto_place");
     assert!(started.elapsed().as_secs_f64() < 8.0);
 }
+
+#[test]
+fn test_channel_margin_applies_to_decoupling_caps_and_avoids_overlaps() {
+    // Issue #14: exempting (hub, cap) pairs from channel_margin_mm let decoupling caps pack
+    // closer to a dense QFN as --channel-margin grew (leaving a moat vacated by other parts),
+    // and dense channel margins could strand overlapping pairs in greedy zero-temp polish.
+    let build_board = || -> BoardState {
+        let mut board = BoardState::new(
+            "dense_qfn80",
+            LayerStackup::two_layer(1.6),
+            DesignRules::jlcpcb_2layer(),
+        );
+        board.outline.outer = Contour::rounded_rect(0.0, 0.0, 66.0, 63.0, 1.5);
+        board.footprints.insert(
+            "FP:QFN80".into(),
+            make_qfn_footprint("FP:QFN80", 20, 0.4, 10.0),
+        );
+        board.footprints.insert(
+            "FP:SOIC8".into(),
+            make_dual_row_footprint("FP:SOIC8", 4, 1.27, 4.8, 6.2, 5.2),
+        );
+        board.footprints.insert(
+            "FP:C0402".into(),
+            make_two_pad_smd_footprint("FP:C0402", 1.0, 1.6, 0.9),
+        );
+        board.footprints.insert(
+            "FP:R0402".into(),
+            make_two_pad_smd_footprint("FP:R0402", 1.0, 1.6, 0.9),
+        );
+        board.footprints.insert(
+            "FP:CONN16".into(),
+            make_connector_footprint("FP:CONN16", 16, 2.0, 34.0, 5.0),
+        );
+        board.footprints.insert(
+            "FP:USBC".into(),
+            make_connector_footprint("FP:USBC", 8, 0.8, 9.0, 5.5),
+        );
+
+        let mut j1 = new_comp("EDGE.J1", "J1", "FP:CONN16");
+        j1.placement = Some(Placement::new(33.0, 4.0, 0.0, ComponentSide::Front));
+        j1.constraint = PlacementConstraint::Locked;
+        board.components.push(j1);
+
+        let mut j2 = new_comp("USB.J2", "J2", "FP:USBC");
+        j2.placement = Some(Placement::new(33.0, 58.0, 180.0, ComponentSide::Front));
+        j2.constraint = PlacementConstraint::Locked;
+        board.components.push(j2);
+
+        board
+            .components
+            .push(new_comp("MCU.U_MCU", "U3", "FP:QFN80"));
+        board
+            .components
+            .push(new_comp("MCU.U_FLASH", "U4", "FP:SOIC8"));
+
+        for k in 0..25 {
+            let cap = format!("MCU.C_DEC{k}");
+            board
+                .components
+                .push(new_comp(&cap, &format!("C{k}"), "FP:C0402"));
+            let mcu_pin = ((k * 3) % 80 + 1).to_string();
+            let net = if k % 3 == 0 { "MCU.V1_1" } else { "V3_D" };
+            connect_pad(&mut board, "MCU.U_MCU", &mcu_pin, net, NetRole::Power);
+            connect_pad(&mut board, &cap, "1", net, NetRole::Power);
+            connect_pad(&mut board, &cap, "2", "GND", NetRole::Pour);
+        }
+        board.nearby_groups.push(NearbyConstraint {
+            hub_wire: "V3_D".into(),
+            hub_path: "MCU.U_MCU".into(),
+            members: (0..25)
+                .filter(|k| k % 3 != 0)
+                .map(|k| format!("MCU.C_DEC{k}"))
+                .collect(),
+            pads: Vec::new(),
+            max_distance_mm: Some(4.5),
+        });
+        board.nearby_groups.push(NearbyConstraint {
+            hub_wire: "MCU.V1_1".into(),
+            hub_path: "MCU.U_MCU".into(),
+            members: (0..25)
+                .filter(|k| k % 3 == 0)
+                .map(|k| format!("MCU.C_DEC{k}"))
+                .collect(),
+            pads: Vec::new(),
+            max_distance_mm: Some(4.5),
+        });
+
+        for k in 0..40 {
+            let r = format!("BUS.R{k}");
+            let mut comp = new_comp(&r, &format!("R{k}"), "FP:R0402");
+            if k >= 30 {
+                comp.constraint = PlacementConstraint::RegionBox {
+                    rect: Rect2D::new(45.0, 20.0, 62.0, 48.0),
+                };
+            }
+            board.components.push(comp);
+            let mcu_pin = ((k * 2) % 80 + 1).to_string();
+            let sig = format!("G[{k}]");
+            connect_pad(&mut board, "MCU.U_MCU", &mcu_pin, &sig, NetRole::Signal);
+            connect_pad(&mut board, &r, "1", &sig, NetRole::Signal);
+            connect_pad(
+                &mut board,
+                "EDGE.J1",
+                &((k % 16) + 1).to_string(),
+                &format!("EXT[{k}]"),
+                NetRole::Signal,
+            );
+            connect_pad(&mut board, &r, "2", &format!("EXT[{k}]"), NetRole::Signal);
+        }
+        for q in 0..4 {
+            let net = format!("QSPI[{q}]");
+            connect_pad(
+                &mut board,
+                "MCU.U_MCU",
+                &(10 + q).to_string(),
+                &net,
+                NetRole::Signal,
+            );
+            connect_pad(
+                &mut board,
+                "MCU.U_FLASH",
+                &(1 + q).to_string(),
+                &net,
+                NetRole::Signal,
+            );
+        }
+        board
+    };
+
+    let median_decouple = |rep: &kinection_place::AutoPlaceReport| -> f64 {
+        let mut ds: Vec<f64> = rep
+            .validation
+            .decouple_measurements
+            .iter()
+            .map(|m| m.measured_mm)
+            .collect();
+        ds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ds[ds.len() / 2]
+    };
+
+    let mut b_small = build_board();
+    let rep_small = auto_place(
+        &mut b_small,
+        &AutoPlaceConfig {
+            channel_margin_mm: 0.8,
+            iterations: 2500,
+            seed: 42,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .expect("auto_place 0.8");
+    assert!(
+        rep_small.validation.overlaps.is_empty(),
+        "0.8 overlaps: {:?}",
+        rep_small.validation.overlaps
+    );
+    assert!(
+        rep_small.validation.out_of_outline.is_empty(),
+        "0.8 out_of_outline: {:?}",
+        rep_small.validation.out_of_outline
+    );
+    assert!(
+        rep_small.validation.decouple_violations.is_empty(),
+        "0.8 decouple_violations: {:?}",
+        rep_small.validation.decouple_violations
+    );
+
+    let mut b_large = build_board();
+    let rep_large = auto_place(
+        &mut b_large,
+        &AutoPlaceConfig {
+            channel_margin_mm: 2.5,
+            iterations: 2500,
+            seed: 42,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .expect("auto_place 2.5");
+    assert!(
+        rep_large.validation.overlaps.is_empty(),
+        "2.5 overlaps: {:?}",
+        rep_large.validation.overlaps
+    );
+    assert!(
+        rep_large.validation.out_of_outline.is_empty(),
+        "2.5 out_of_outline: {:?}",
+        rep_large.validation.out_of_outline
+    );
+    assert!(
+        rep_large.validation.decouple_violations.is_empty(),
+        "2.5 decouple_violations: {:?}",
+        rep_large.validation.decouple_violations
+    );
+
+    let med_small = median_decouple(&rep_small);
+    let med_large = median_decouple(&rep_large);
+    assert!(
+        med_large > med_small,
+        "expected channel_margin 2.5 median ({med_large:.3} mm) > 0.8 median ({med_small:.3} mm)"
+    );
+}

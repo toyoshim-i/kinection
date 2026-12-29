@@ -110,7 +110,6 @@ struct SolverCtx {
     comp_neighbors: Vec<Vec<(usize, f64)>>, // neighbor_comp_idx, connection_weight
     module_groups: Vec<Vec<usize>>,
     decouples: Vec<DecoupleSpec>,
-    decouple_pairs: BTreeSet<(usize, usize)>,
     has_outline: bool,
     outer_poly: Vec<Point2D>,
     outer_bbox: Rect2D,
@@ -146,9 +145,12 @@ impl SolverCtx {
             .collect();
         let raw_bbox = Rect2D::from_points(&true_poly)
             .unwrap_or_else(|| Rect2D::new(pose.u - 0.5, pose.v - 0.5, pose.u + 0.5, pose.v + 0.5));
-        let true_bbox = raw_bbox.expand(SAFETY_COURTYARD_PAD_MM + self.crtyd_clearance_mm * 0.5);
+        let true_pad = SAFETY_COURTYARD_PAD_MM + self.crtyd_clearance_mm * 0.5;
+        let true_bbox = raw_bbox.expand(true_pad);
+        // Never let `inflated_bbox` shrink below `true_bbox`, since `pair_overlap_penalty`
+        // uses it as the broadphase guard for courtyard overlaps.
         let inflated_bbox = if cs.pad_count >= 8 {
-            raw_bbox.expand(self.channel_margin_mm.max(SAFETY_COURTYARD_PAD_MM))
+            raw_bbox.expand(self.channel_margin_mm.max(true_pad))
         } else {
             true_bbox
         };
@@ -337,10 +339,7 @@ impl SolverCtx {
             }
         }
 
-        let pair_key = if i < j { (i, j) } else { (j, i) };
-        if (self.comps[i].pad_count >= 8 || self.comps[j].pad_count >= 8)
-            && !self.decouple_pairs.contains(&pair_key)
-        {
+        if self.comps[i].pad_count >= 8 || self.comps[j].pad_count >= 8 {
             let ch_area = geom_i.inflated_bbox.overlap_area(geom_j.inflated_bbox);
             if ch_area > 0.0 {
                 pen += 45.0 * ch_area;
@@ -916,7 +915,6 @@ fn build_solver_ctx(
 
     // Decoupling constraints
     let mut decouples = Vec::new();
-    let mut decouple_pairs = BTreeSet::new();
     for group in &board.nearby_groups {
         let Some(&hub_idx) = path_to_idx
             .get(&group.hub_path)
@@ -954,12 +952,6 @@ fn build_solver_ctx(
                 out
             };
 
-            let pair_key = if hub_idx < cap_idx {
-                (hub_idx, cap_idx)
-            } else {
-                (cap_idx, hub_idx)
-            };
-            decouple_pairs.insert(pair_key);
             decouples.push(DecoupleSpec {
                 hub_idx,
                 cap_idx,
@@ -1033,7 +1025,6 @@ fn build_solver_ctx(
             comp_neighbors,
             module_groups,
             decouples,
-            decouple_pairs,
             has_outline,
             outer_poly,
             outer_bbox,
@@ -1401,15 +1392,21 @@ fn constructive_stage1(
         let mut best_geom = None;
         let mut best_cost = f64::INFINITY;
 
-        // Orbit candidates around each hub supply pad, biased outward from the hub center
+        // Orbit candidates around each hub supply pad, extending far enough to clear
+        // `channel_margin_mm` while remaining feasible within `spec.limit_mm`.
+        let max_orbit_r = (spec.limit_mm + 0.8)
+            .max(ctx.channel_margin_mm + 1.0)
+            .min((spec.limit_mm + 1.5).max(4.65));
+        let r_step_mm = 0.30;
+        let r_steps = ((max_orbit_r - 0.45) / r_step_mm).ceil().max(14.0) as usize;
         for &hp in &hub_pads {
             let base_ang = if hp.dist(hub_center) > 1e-4 {
                 (hp.v - hub_center.v).atan2(hp.u - hub_center.u)
             } else {
                 0.0
             };
-            for r_step in 1..=14 {
-                let radius = 0.45 + 0.30 * (r_step as f64);
+            for r_step in 1..=r_steps {
+                let radius = 0.45 + r_step_mm * (r_step as f64);
                 for a_step in 0..16 {
                     let ang = base_ang + (a_step as f64) * std::f64::consts::TAU / 16.0;
                     let pt = Point2D::new(hp.u + radius * ang.cos(), hp.v + radius * ang.sin());
@@ -1463,6 +1460,188 @@ fn probe_pose(
     ctx.local_cost(index, &[idx], poses, geoms)
 }
 
+fn polish_escape_overlapping_pairs(
+    ctx: &SolverCtx,
+    index: &CompIndex,
+    poses: &mut [CompPose],
+    geoms: &mut [CompGeomCache],
+    deadline: Option<Instant>,
+) -> bool {
+    let n = ctx.comps.len();
+    let mut improved_any = false;
+    let d45 = std::f64::consts::FRAC_1_SQRT_2;
+    let push_dirs = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (d45, d45),
+        (-d45, d45),
+        (d45, -d45),
+        (-d45, -d45),
+    ];
+
+    for a in 0..n {
+        if !poses[a].placed {
+            continue;
+        }
+        for b in (a + 1)..n {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return improved_any;
+            }
+            if !poses[b].placed {
+                continue;
+            }
+            let pair_pen = ctx.pair_overlap_penalty(a, poses[a], &geoms[a], b, poses[b], &geoms[b]);
+            if pair_pen < 10_000.0 {
+                continue;
+            }
+            let mov_a = ctx.comps[a].movable
+                && matches!(
+                    ctx.comps[a].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                );
+            let mov_b = ctx.comps[b].movable
+                && matches!(
+                    ctx.comps[b].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                );
+            if !mov_a && !mov_b {
+                continue;
+            }
+
+            let orig_a = poses[a];
+            let orig_b = poses[b];
+            let orig_ga = geoms[a].clone();
+            let orig_gb = geoms[b].clone();
+            let orig_cost = ctx.local_cost(index, &[a, b], poses, geoms);
+            let mut best_cost = orig_cost;
+            let mut best_a = orig_a;
+            let mut best_b = orig_b;
+            let mut best_ga = orig_ga.clone();
+            let mut best_gb = orig_gb.clone();
+
+            let sep_u = orig_b.u - orig_a.u;
+            let sep_v = orig_b.v - orig_a.v;
+            let sep_len = sep_u.hypot(sep_v);
+            let (nu, nv) = if sep_len > 1e-4 {
+                (sep_u / sep_len, sep_v / sep_len)
+            } else {
+                (1.0, 0.0)
+            };
+
+            macro_rules! try_pair {
+                ($na:expr, $nb:expr) => {{
+                    let na = $na;
+                    let nb = $nb;
+                    poses[a] = na;
+                    poses[b] = nb;
+                    geoms[a] = ctx.compute_geom(a, na);
+                    geoms[b] = ctx.compute_geom(b, nb);
+                    let c = ctx.local_cost(index, &[a, b], poses, geoms);
+                    if c + 1e-6 < best_cost {
+                        best_cost = c;
+                        best_a = na;
+                        best_b = nb;
+                        best_ga = geoms[a].clone();
+                        best_gb = geoms[b].clone();
+                    }
+                }};
+            }
+
+            // 1. Symmetric repulsion along the separation axis and its perpendicular.
+            if mov_a && mov_b {
+                for (du, dv) in [(nu, nv), (-nv, nu), (nv, -nu)] {
+                    for dist in [0.25, 0.5, 0.9, 1.4, 2.0, 2.8] {
+                        let na = ctx.clamp_pose(
+                            a,
+                            CompPose {
+                                u: orig_a.u - du * dist,
+                                v: orig_a.v - dv * dist,
+                                ..orig_a
+                            },
+                        );
+                        let nb = ctx.clamp_pose(
+                            b,
+                            CompPose {
+                                u: orig_b.u + du * dist,
+                                v: orig_b.v + dv * dist,
+                                ..orig_b
+                            },
+                        );
+                        try_pair!(na, nb);
+                    }
+                }
+            }
+
+            // 2. Wider polar escape for whichever component(s) remain overlapping.
+            if best_cost >= 10_000.0 {
+                let mut escape_radii = [1.8, 3.2, 5.0, 7.5, 10.5];
+                let board_span = ctx.outer_bbox.width().max(ctx.outer_bbox.height());
+                if board_span > 35.0 {
+                    escape_radii[4] = (board_span * 0.25).clamp(10.5, 18.0);
+                }
+                for &(du, dv) in &push_dirs {
+                    for &r in &escape_radii {
+                        if mov_a {
+                            let na = ctx.clamp_pose(
+                                a,
+                                CompPose {
+                                    u: orig_a.u + du * r,
+                                    v: orig_a.v + dv * r,
+                                    ..orig_a
+                                },
+                            );
+                            try_pair!(na, orig_b);
+                        }
+                        if mov_b {
+                            let nb = ctx.clamp_pose(
+                                b,
+                                CompPose {
+                                    u: orig_b.u + du * r,
+                                    v: orig_b.v + dv * r,
+                                    ..orig_b
+                                },
+                            );
+                            try_pair!(orig_a, nb);
+                        }
+                    }
+                }
+            }
+
+            // 3. Position swap if still colliding.
+            if best_cost >= 10_000.0 && mov_a && mov_b {
+                let na = ctx.clamp_pose(
+                    a,
+                    CompPose {
+                        u: orig_b.u,
+                        v: orig_b.v,
+                        ..orig_a
+                    },
+                );
+                let nb = ctx.clamp_pose(
+                    b,
+                    CompPose {
+                        u: orig_a.u,
+                        v: orig_a.v,
+                        ..orig_b
+                    },
+                );
+                try_pair!(na, nb);
+            }
+
+            poses[a] = best_a;
+            poses[b] = best_b;
+            geoms[a] = best_ga;
+            geoms[b] = best_gb;
+            if best_cost + 1e-6 < orig_cost {
+                improved_any = true;
+            }
+        }
+    }
+    improved_any
+}
+
 fn greedy_zero_temp_polish(
     ctx: &SolverCtx,
     index: &CompIndex,
@@ -1488,11 +1667,19 @@ fn greedy_zero_temp_polish(
     for pass in 0..8 {
         // Only violations a movable component can fix drive extra passes; a hard violation
         // between locked parts must not trigger exhaustive polishing of the whole board.
-        let violating: usize = ctx
-            .movable_indices
-            .iter()
-            .filter(|&&i| ctx.local_cost(index, &[i], poses, geoms) >= 10_000.0)
-            .count();
+        let violating_cost = |poses: &[CompPose], geoms: &[CompGeomCache]| -> (usize, f64) {
+            let mut cnt = 0usize;
+            let mut sum = 0.0;
+            for &i in &ctx.movable_indices {
+                let c = ctx.local_cost(index, &[i], poses, geoms);
+                if c >= 10_000.0 {
+                    cnt += 1;
+                    sum += c;
+                }
+            }
+            (cnt, sum)
+        };
+        let (violating, viol_sum_before) = violating_cost(poses, geoms);
         if pass >= 3 && violating == 0 {
             break;
         }
@@ -1530,7 +1717,15 @@ fn greedy_zero_temp_polish(
 
             match &ctx.comps[idx].constraint {
                 PlacementConstraint::SlideSegment { rot_deg, .. } => {
-                    for dt in [-0.20, -0.10, -0.05, -0.02, 0.02, 0.05, 0.10, 0.20] {
+                    let deltas: &[f64] = if comp_violation {
+                        &[
+                            -0.8, -0.6, -0.4, -0.2, -0.1, -0.05, -0.02, 0.02, 0.05, 0.1, 0.2, 0.4,
+                            0.6, 0.8,
+                        ]
+                    } else {
+                        &[-0.20, -0.10, -0.05, -0.02, 0.02, 0.05, 0.10, 0.20]
+                    };
+                    for &dt in deltas {
                         consider!(ctx.clamp_pose(
                             idx,
                             CompPose {
@@ -1542,13 +1737,18 @@ fn greedy_zero_temp_polish(
                     }
                 }
                 _ => {
-                    // If this is a decoupling cap in violation, also probe tight orbit around its hub supply pad
-                    if let Some(spec) = ctx.decouples.iter().find(|d| d.cap_idx == idx) {
+                    // If this is a decoupling cap near its limit or in violation, probe orbits
+                    // around every linked hub supply pad, extending out past `channel_margin_mm`.
+                    for spec in ctx.decouples.iter().filter(|d| d.cap_idx == idx) {
                         if let Some((dist, hp, _)) = ctx.decouple_distance(spec, poses, geoms) {
                             if dist > spec.limit_mm - 0.1 || comp_violation {
-                                for r in [0.7, 1.0, 1.3, 1.6, 2.0, 2.5] {
-                                    for s in 0..12 {
-                                        let ang = (s as f64) * std::f64::consts::TAU / 12.0;
+                                let max_r = (spec.limit_mm + 0.5)
+                                    .max(ctx.channel_margin_mm + 1.0)
+                                    .min((spec.limit_mm + 1.2).max(4.5));
+                                let mut r = 0.7;
+                                while r <= max_r + 1e-6 {
+                                    for s in 0..16 {
+                                        let ang = (s as f64) * std::f64::consts::TAU / 16.0;
                                         for &rot in &cardinal_rots {
                                             consider!(ctx.clamp_pose(
                                                 idx,
@@ -1561,6 +1761,7 @@ fn greedy_zero_temp_polish(
                                             ));
                                         }
                                     }
+                                    r += if r < 1.9 { 0.3 } else { 0.5 };
                                 }
                             }
                         }
@@ -1579,6 +1780,35 @@ fn greedy_zero_temp_polish(
                                     ..best_pose
                                 },
                             ));
+                        }
+                    }
+
+                    // If still violating after local steps, search broader polar rings.
+                    if best_local >= 10_000.0 {
+                        let board_span = ctx
+                            .outer_bbox
+                            .width()
+                            .max(ctx.outer_bbox.height())
+                            .max(10.0);
+                        let wide_radii = [4.5, 6.5, 9.0, (board_span * 0.25).max(12.0)];
+                        for &r in &wide_radii {
+                            for s in 0..16 {
+                                let ang = (s as f64) * std::f64::consts::TAU / 16.0;
+                                for &rot in &cardinal_rots {
+                                    consider!(ctx.clamp_pose(
+                                        idx,
+                                        CompPose {
+                                            u: orig_pose.u + r * ang.cos(),
+                                            v: orig_pose.v + r * ang.sin(),
+                                            rot_deg: rot,
+                                            ..orig_pose
+                                        },
+                                    ));
+                                }
+                            }
+                            if best_local < 10_000.0 {
+                                break;
+                            }
                         }
                     }
 
@@ -1601,7 +1831,21 @@ fn greedy_zero_temp_polish(
             geoms[idx] = best_geom;
         }
 
-        if !improved_any {
+        let (viol_after_single, _) = violating_cost(poses, geoms);
+        let pair_improved = if viol_after_single > 0 {
+            polish_escape_overlapping_pairs(ctx, index, poses, geoms, deadline)
+        } else {
+            false
+        };
+        let (viol_after, viol_sum_after) = violating_cost(poses, geoms);
+        let violation_improved =
+            viol_after < violating || viol_sum_after + 1e-6 < viol_sum_before || pair_improved;
+
+        if !improved_any && !pair_improved {
+            break;
+        }
+        // Avoid spinning through all 8 passes on unrelated micro-tweaks once violations stall.
+        if pass >= 3 && viol_after > 0 && !violation_improved && viol_after_single == violating {
             break;
         }
     }
@@ -1773,7 +2017,9 @@ pub fn auto_place(
                                 Point2D::new(poses[spec.hub_idx].u, poses[spec.hub_idx].v)
                             });
                         let ang = rng.range_f64(0.0, std::f64::consts::TAU);
-                        let max_r = (spec.limit_mm * 0.85).clamp(0.7, 3.2);
+                        let max_r = (spec.limit_mm + 0.5)
+                            .max(ctx.channel_margin_mm + 1.0)
+                            .min((spec.limit_mm + 1.2).max(3.2));
                         let r = rng.range_f64(0.55, max_r);
                         let rot = 90.0 * (rng.range_usize(4) as f64);
                         let next_pose = ctx.clamp_pose(
