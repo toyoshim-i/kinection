@@ -293,13 +293,16 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate SMD pad escape stubs and through-hole vias for ground/pour nets
+    /// Generate SMD pad escape stubs and through-hole vias for ground/pour nets or fine-pitch IC rows
     Fanout {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
-        /// Target pour nets (comma-separated, defaults to all Pour nets such as GND/AGND)
+        /// Target nets (comma-separated; defaults to Pour nets, or all nets with --stagger)
         #[arg(long)]
         nets: Vec<String>,
+        /// Limit fanout to matching component paths or refdes (comma-separated)
+        #[arg(long = "component")]
+        components: Vec<String>,
         /// Escape stub track width in mm
         #[arg(long, default_value_t = 0.30)]
         stub_width: f64,
@@ -309,6 +312,9 @@ pub enum Commands {
         /// Disable inward under-package via preference on multi-pin ICs
         #[arg(long)]
         no_under_body: bool,
+        /// Stagger outward vias across rows for fine-pitch QFN/QFP signal and power pins
+        #[arg(long)]
+        stagger: bool,
         #[arg(long)]
         render: bool,
         #[arg(long)]
@@ -919,13 +925,24 @@ fn execute_command(
         Commands::Fanout {
             board,
             nets,
+            components,
             stub_width,
             via_pitch,
             no_under_body,
+            stagger,
             render,
             json,
         } => (
-            commands::cmd_fanout(&board, &nets, stub_width, via_pitch, !no_under_body, render),
+            commands::cmd_fanout(
+                &board,
+                &nets,
+                &components,
+                stub_width,
+                via_pitch,
+                !no_under_body,
+                stagger,
+                render,
+            ),
             json,
         ),
         Commands::Corridor {

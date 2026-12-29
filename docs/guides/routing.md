@@ -12,7 +12,7 @@ summary: Incremental bus routing, regional layer corridors, fanout, manual/serpe
 
 Dense 2-layer and 4-layer boards route best in ordered phases rather than a single unstructured pass:
 
-1. **Pour-Net Fanout (`fanout`)**: Give SMD `GND`/`AGND` pads short escape stubs and vias before signal routing so signals never box them in.
+1. **Pour-Net & Staggered Fanout (`fanout`)**: Give SMD `GND`/`AGND` pads short escape stubs and vias before signal routing so signals never box them in. On fine-pitch QFN/QFP parts (e.g., 0.40 mm pitch), run `fanout --component MCU.U_MCU --stagger` to escape dense signal and power rows alternating inward/outward into staggered via rows before bus routing.
 2. **Critical Manual & Tuned Copper (`route-manual`, `route-tune`)**: Route differential pairs (USB D+/D-), SMPS loops, crystal guards, or length-matched QSPI buses first and mark them `--lock` (or attach them to a block).
 3. **Steered Bus Phases (`corridor` + `route-auto`)**: Route ordered buses (`CHR[*]`, `G[0..26]`) using `RoutingCorridor` rules to assign dedicated layer lanes and via regions.
 4. **Power & Remaining Signals (`route-auto --ripup-unlocked`)**: Route wider power nets (widest first) and remaining signals, allowing local rip-up and repair of earlier unlocked auto-routed nets if needed while strictly preserving locked, manual, fanout, and block copper.

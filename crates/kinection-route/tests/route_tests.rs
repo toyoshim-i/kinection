@@ -1786,3 +1786,121 @@ fn test_autoroute_taps_into_existing_locked_manual_trunks() {
         "expected BUS_A0 pads to tap the floating B.Cu spine (~4 mm total), got {bus_auto_len:.2} mm"
     );
 }
+
+#[test]
+fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
+    // Issue #11: staggered fanout should escape every pin of a dense 0.40 mm QFN edge row
+    // into staggered outward via rows respecting `via_pitch_mm` and clearance rules.
+    let mut board = BoardState::new(
+        "qfn_stagger",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 32.0, 30.0);
+
+    let n = 8usize;
+    let mut qfn_pads = Vec::new();
+    let mut comp_pads = Vec::new();
+    for i in 0..n {
+        let net = format!("G[{i}]");
+        qfn_pads.push(PadDef {
+            number: (i + 1).to_string(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect,
+            local_x: 4.8,
+            local_y: (i as f64 - (n as f64 - 1.0) / 2.0) * 0.40,
+            local_angle_deg: 0.0,
+            size_w: 0.78,
+            size_h: 0.22,
+            drill_mm: None,
+            layers: vec!["F.Cu".into()],
+        });
+        comp_pads.push(ComponentPadBinding {
+            pad_number: (i + 1).to_string(),
+            port_name: format!("P{i}"),
+            etype: "bidirectional".into(),
+            net: Some(net.clone()),
+        });
+        board.nets.push(NetDef {
+            name: net,
+            width_mm: None,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: vec![PadRef {
+                component_path: "MCU.U_MCU".into(),
+                component_ref: "U3".into(),
+                pad_number: (i + 1).to_string(),
+                port_name: format!("P{i}"),
+                etype: "bidirectional".into(),
+            }],
+        });
+    }
+    board.footprints.insert(
+        "FP:QFN_EDGE".into(),
+        FootprintDef {
+            footprint_id: "FP:QFN_EDGE".into(),
+            pads: qfn_pads,
+            courtyards: vec![vec![(-5.5, -5.5), (5.5, -5.5), (5.5, 5.5), (-5.5, 5.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+    board.components.push(ComponentInstance {
+        uuid: "mcu".into(),
+        path: "MCU.U_MCU".into(),
+        module_name: "MCU".into(),
+        refdes: "U3".into(),
+        value: "RP2350B".into(),
+        footprint_id: "FP:QFN_EDGE".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: comp_pads,
+        placement: Some(Placement::new(10.0, 15.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+
+    let rep = generate_fanout(
+        &mut board,
+        &FanoutConfig {
+            component_patterns: vec!["MCU.U_MCU".into()],
+            stagger: true,
+            stub_width_mm: 0.20,
+            via_pitch_mm: 0.85,
+            ..FanoutConfig::default()
+        },
+    )
+    .expect("staggered fanout");
+    assert_eq!(rep.vias_created, n, "report: {rep:#?}");
+    assert!(rep.unescaped_pads.is_empty(), "unescaped: {rep:#?}");
+
+    // Every via pair must honor via_pitch_mm, and vias must span multiple staggered u rows.
+    for i in 0..board.vias.len() {
+        for j in (i + 1)..board.vias.len() {
+            let d = board.vias[i].at.dist(board.vias[j].at);
+            assert!(
+                d >= 0.85 - 1e-4,
+                "vias {:?} and {:?} too close ({d:.3} mm)",
+                board.vias[i].at,
+                board.vias[j].at
+            );
+        }
+    }
+    let mut u_vals: Vec<i32> = board
+        .vias
+        .iter()
+        .map(|v| (v.at.u * 10.0).round() as i32)
+        .collect();
+    u_vals.sort_unstable();
+    u_vals.dedup();
+    assert!(
+        u_vals.len() >= 2,
+        "expected vias staggered across multiple outward rows, got u={u_vals:?}"
+    );
+}

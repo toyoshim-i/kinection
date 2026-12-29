@@ -16,19 +16,23 @@ use std::path::Path;
 pub fn cmd_fanout(
     board_path: &Path,
     nets: &[String],
+    components: &[String],
     stub_width: f64,
     via_pitch: f64,
     prefer_under_body: bool,
+    stagger: bool,
     want_render: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
     let cfg = FanoutConfig {
         net_patterns: parse_csv_list(nets),
+        component_patterns: parse_csv_list(components),
         stub_width_mm: stub_width,
         via_diameter_mm: None,
         via_drill_mm: None,
         via_pitch_mm: via_pitch,
         prefer_under_body,
+        stagger,
     };
     match generate_fanout(&mut board, &cfg) {
         Ok(rep) => {
