@@ -4,6 +4,7 @@ use crate::geom_util::{
     coalesce_collinear_octilinear, dist_point_to_pad, is_track_segment_clean,
     octilinearize_polyline, CachedOutline,
 };
+use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{
     deterministic_uuid, round4, BoardState, Point2D, Provenance, Rect2D, TrackSegment, Via,
     WorldPad,
@@ -23,6 +24,8 @@ pub(super) struct TerminalSeed {
 pub(super) struct TerminalCluster {
     pub(super) seeds: Vec<TerminalSeed>,
     pub(super) bbox: Rect2D,
+    /// True for a preserved locked/manual copper component not yet touching any pad.
+    pub(super) is_trunk_only: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -47,12 +50,127 @@ pub(super) fn build_terminal_clusters(
     };
 
     let net_segs: Vec<&TrackSegment> = board.tracks.iter().filter(|s| s.net == net_name).collect();
+    let net_vias: Vec<&Via> = board.vias.iter().filter(|v| v.net == net_name).collect();
+    let touch_tol = 0.05;
+    let mut attached_segs = vec![false; net_segs.len()];
+    let mut attached_vias = vec![false; net_vias.len()];
+
+    let seed_point = |li: usize,
+                      ep: Point2D,
+                      seen: &mut BTreeSet<(usize, usize, usize)>,
+                      seeds: &mut Vec<TerminalSeed>| {
+        let ep_r = ep.round4();
+        let (gx, gy) = grid.to_grid(ep_r);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let nx = gx + dx;
+                let ny = gy + dy;
+                if nx >= 0
+                    && (nx as usize) < grid.gw
+                    && ny >= 0
+                    && (ny as usize) < grid.gh
+                    && allowed(li, nx as usize, ny as usize)
+                    && grid.grid_to_point(nx as usize, ny as usize).dist(ep_r) <= grid.res * 0.9
+                    && seen.insert((li, nx as usize, ny as usize))
+                {
+                    seeds.push(TerminalSeed {
+                        layer: li,
+                        ix: nx as usize,
+                        iy: ny as usize,
+                        exact_anchor: ep_r,
+                        escape_via_pt: None,
+                    });
+                }
+            }
+        }
+    };
+
+    let seed_copper_component = |start_segs: Vec<usize>,
+                                 start_vias: Vec<usize>,
+                                 attached_segs: &mut [bool],
+                                 attached_vias: &mut [bool],
+                                 seen: &mut BTreeSet<(usize, usize, usize)>,
+                                 seeds: &mut Vec<TerminalSeed>,
+                                 pts_for_bbox: &mut Vec<Point2D>| {
+        let mut queue_segs = start_segs;
+        let mut queue_vias = start_vias;
+        while !queue_segs.is_empty() || !queue_vias.is_empty() {
+            while let Some(si) = queue_segs.pop() {
+                let seg = net_segs[si];
+                pts_for_bbox.push(seg.start);
+                pts_for_bbox.push(seg.end);
+                if let Some(li) = grid.layers.iter().position(|l| l == &seg.layer) {
+                    let len = seg.length_mm();
+                    let steps = ((len / grid.res.max(0.05)).ceil() as usize).max(1);
+                    for k in 0..=steps {
+                        let pt = seg.start.lerp(seg.end, (k as f64) / (steps as f64));
+                        seed_point(li, pt, seen, seeds);
+                    }
+                }
+                for (sj, other) in net_segs.iter().enumerate() {
+                    if attached_segs[sj] || other.layer != seg.layer {
+                        continue;
+                    }
+                    let tol = (seg.width_mm + other.width_mm) * 0.5 + touch_tol;
+                    if point_to_segment_distance(seg.start, other.start, other.end) <= tol
+                        || point_to_segment_distance(seg.end, other.start, other.end) <= tol
+                        || point_to_segment_distance(other.start, seg.start, seg.end) <= tol
+                        || point_to_segment_distance(other.end, seg.start, seg.end) <= tol
+                    {
+                        attached_segs[sj] = true;
+                        queue_segs.push(sj);
+                    }
+                }
+                for (vi, via) in net_vias.iter().enumerate() {
+                    if attached_vias[vi] || !board.via_spans_layer(via, &seg.layer) {
+                        continue;
+                    }
+                    let tol = via.diameter_mm * 0.5 + seg.width_mm * 0.5 + touch_tol;
+                    if point_to_segment_distance(via.at, seg.start, seg.end) <= tol {
+                        attached_vias[vi] = true;
+                        queue_vias.push(vi);
+                    }
+                }
+            }
+            while let Some(vi) = queue_vias.pop() {
+                let via = net_vias[vi];
+                pts_for_bbox.push(via.at);
+                for (li, lname) in grid.layers.iter().enumerate() {
+                    if board.via_spans_layer(via, lname) {
+                        seed_point(li, via.at, seen, seeds);
+                    }
+                }
+                for (si, seg) in net_segs.iter().enumerate() {
+                    if attached_segs[si] || !board.via_spans_layer(via, &seg.layer) {
+                        continue;
+                    }
+                    let tol = via.diameter_mm * 0.5 + seg.width_mm * 0.5 + touch_tol;
+                    if point_to_segment_distance(via.at, seg.start, seg.end) <= tol {
+                        attached_segs[si] = true;
+                        queue_segs.push(si);
+                    }
+                }
+                for (vj, other) in net_vias.iter().enumerate() {
+                    if !attached_vias[vj]
+                        && via.at.dist(other.at)
+                            <= (via.diameter_mm + other.diameter_mm) * 0.5 + touch_tol
+                    {
+                        attached_vias[vj] = true;
+                        queue_vias.push(vj);
+                    }
+                }
+            }
+        }
+    };
+
     let mut out = Vec::with_capacity(pad_clusters.len());
 
     for cluster_pads in pad_clusters {
         let mut seeds: Vec<TerminalSeed> = Vec::new();
         let mut seen: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
         let mut pts_for_bbox = Vec::new();
+        let mut init_segs = Vec::new();
+        let mut init_vias = Vec::new();
 
         for pad in cluster_pads {
             pts_for_bbox.push(pad.center);
@@ -161,47 +279,113 @@ pub(super) fn build_terminal_clusters(
                 }
             }
 
-            for seg in &net_segs {
-                let Some(li) = grid.layers.iter().position(|l| l == &seg.layer) else {
-                    continue;
-                };
-                if pad.touches_point_on_layer(seg.start, &seg.layer, seg.width_mm + 0.1)
-                    || pad.touches_point_on_layer(seg.end, &seg.layer, seg.width_mm + 0.1)
+            for (si, seg) in net_segs.iter().enumerate() {
+                if !attached_segs[si]
+                    && (pad.touches_point_on_layer(
+                        seg.start,
+                        &seg.layer,
+                        seg.width_mm * 0.5 + touch_tol,
+                    ) || pad.touches_point_on_layer(
+                        seg.end,
+                        &seg.layer,
+                        seg.width_mm * 0.5 + touch_tol,
+                    ) || (pad.copper_layers.contains(&seg.layer)
+                        && point_to_segment_distance(pad.center, seg.start, seg.end)
+                            <= pad.size_w.min(pad.size_h) * 0.5 + seg.width_mm * 0.5 + touch_tol))
                 {
-                    for &ep in &[seg.start, seg.end] {
-                        pts_for_bbox.push(ep);
-                        let (gx, gy) = grid.to_grid(ep);
-                        for dy in -1..=1 {
-                            for dx in -1..=1 {
-                                let nx = gx + dx;
-                                let ny = gy + dy;
-                                if nx >= 0
-                                    && (nx as usize) < grid.gw
-                                    && ny >= 0
-                                    && (ny as usize) < grid.gh
-                                    && allowed(li, nx as usize, ny as usize)
-                                    && grid.grid_to_point(nx as usize, ny as usize).dist(ep)
-                                        <= grid.res * 0.9
-                                    && seen.insert((li, nx as usize, ny as usize))
-                                {
-                                    seeds.push(TerminalSeed {
-                                        layer: li,
-                                        ix: nx as usize,
-                                        iy: ny as usize,
-                                        exact_anchor: ep,
-                                        escape_via_pt: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    attached_segs[si] = true;
+                    init_segs.push(si);
+                }
+            }
+            for (vi, via) in net_vias.iter().enumerate() {
+                if !attached_vias[vi]
+                    && (pad.copper_layers.contains(&via.layers.0)
+                        || pad.copper_layers.contains(&via.layers.1))
+                    && pad.center.dist(via.at)
+                        <= pad.size_w.max(pad.size_h) * 0.5 + via.diameter_mm * 0.5 + touch_tol
+                {
+                    attached_vias[vi] = true;
+                    init_vias.push(vi);
                 }
             }
         }
 
+        // Seed every track/via connected to this pad cluster so autorouting can tap directly
+        // into existing locked trunks, rings, and stub tips instead of re-routing from pads.
+        seed_copper_component(
+            init_segs,
+            init_vias,
+            &mut attached_segs,
+            &mut attached_vias,
+            &mut seen,
+            &mut seeds,
+            &mut pts_for_bbox,
+        );
+
         let bbox =
             Rect2D::from_points(&pts_for_bbox).unwrap_or_else(|| Rect2D::new(0.0, 0.0, 1.0, 1.0));
-        out.push(TerminalCluster { seeds, bbox });
+        out.push(TerminalCluster {
+            seeds,
+            bbox,
+            is_trunk_only: false,
+        });
+    }
+
+    // Also expose any disconnected preserved (locked/manual) trunk components as Steiner
+    // attachment targets so pads can tap straight into a pre-laid highway or bus spine.
+    for si in 0..net_segs.len() {
+        if attached_segs[si] {
+            continue;
+        }
+        attached_segs[si] = true;
+        let mut seeds = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pts_for_bbox = Vec::new();
+        seed_copper_component(
+            vec![si],
+            Vec::new(),
+            &mut attached_segs,
+            &mut attached_vias,
+            &mut seen,
+            &mut seeds,
+            &mut pts_for_bbox,
+        );
+        if !seeds.is_empty() {
+            if let Some(bbox) = Rect2D::from_points(&pts_for_bbox) {
+                out.push(TerminalCluster {
+                    seeds,
+                    bbox,
+                    is_trunk_only: true,
+                });
+            }
+        }
+    }
+    for vi in 0..net_vias.len() {
+        if attached_vias[vi] {
+            continue;
+        }
+        attached_vias[vi] = true;
+        let mut seeds = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pts_for_bbox = Vec::new();
+        seed_copper_component(
+            Vec::new(),
+            vec![vi],
+            &mut attached_segs,
+            &mut attached_vias,
+            &mut seen,
+            &mut seeds,
+            &mut pts_for_bbox,
+        );
+        if !seeds.is_empty() {
+            if let Some(bbox) = Rect2D::from_points(&pts_for_bbox) {
+                out.push(TerminalCluster {
+                    seeds,
+                    bbox,
+                    is_trunk_only: true,
+                });
+            }
+        }
     }
     out
 }

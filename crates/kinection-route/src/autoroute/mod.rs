@@ -913,10 +913,14 @@ fn execute_negotiation_pass_with_ctx(
                 (h_min * OWN_LANE_BIAS).max(0.2)
             };
 
+            let pad_total = conn.pad_clusters.len();
             let mut groups = cluster_reachability_groups(grid, &base_cost, &via_allowed, &clusters);
             let mut largest = groups
                 .iter()
-                .max_by_key(|g| g.len())
+                .max_by_key(|g| {
+                    let pad_cnt = g.iter().filter(|&&ci| !clusters[ci].is_trunk_only).count();
+                    (pad_cnt, g.len())
+                })
                 .cloned()
                 .unwrap_or_default();
 
@@ -945,10 +949,21 @@ fn execute_negotiation_pass_with_ctx(
                 let fb_groups = cluster_reachability_groups(grid, &fb_cost, &fb_via, &clusters);
                 let fb_largest = fb_groups
                     .iter()
-                    .max_by_key(|g| g.len())
+                    .max_by_key(|g| {
+                        let pad_cnt = g.iter().filter(|&&ci| !clusters[ci].is_trunk_only).count();
+                        (pad_cnt, g.len())
+                    })
                     .cloned()
                     .unwrap_or_default();
-                if fb_largest.len() > largest.len() {
+                let cur_pads = largest
+                    .iter()
+                    .filter(|&&ci| !clusters[ci].is_trunk_only)
+                    .count();
+                let fb_pads = fb_largest
+                    .iter()
+                    .filter(|&&ci| !clusters[ci].is_trunk_only)
+                    .count();
+                if fb_pads > cur_pads || (fb_pads == cur_pads && fb_largest.len() > largest.len()) {
                     base_cost = fb_cost;
                     via_allowed = fb_via;
                     groups = fb_groups;
@@ -956,10 +971,23 @@ fn execute_negotiation_pass_with_ctx(
                 }
             }
             let _ = groups;
-            if largest.len() == clusters.len() {
+            let reached_pads = largest
+                .iter()
+                .filter(|&&ci| !clusters[ci].is_trunk_only)
+                .count();
+            if reached_pads == pad_total {
+                // Keep all reachable clusters (including floating locked trunks), dropping any
+                // unreachable trunk-only orphan so it cannot falsely mark the net infeasible.
+                let keep_set: BTreeSet<usize> = largest.iter().copied().collect();
+                let kept_clusters: Vec<TerminalCluster> = clusters
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(ci, cl)| !cl.is_trunk_only || keep_set.contains(ci))
+                    .map(|(_, cl)| cl)
+                    .collect();
                 built_job = Some((
                     cand_w,
-                    clusters,
+                    kept_clusters,
                     base_cost,
                     via_allowed,
                     base_via_cost,
@@ -967,11 +995,12 @@ fn execute_negotiation_pass_with_ctx(
                 ));
                 break;
             }
-            if largest.len() >= 2
-                && best_partial
-                    .as_ref()
-                    .is_none_or(|(g, _)| largest.len() > g.len())
-            {
+            let best_pads = best_partial
+                .as_ref()
+                .map_or(0, |(g, (_, cls, _, _, _, _))| {
+                    g.iter().filter(|&&ci| !cls[ci].is_trunk_only).count()
+                });
+            if reached_pads >= 2 && reached_pads > best_pads {
                 best_partial = Some((
                     largest,
                     (
@@ -997,14 +1026,15 @@ fn execute_negotiation_pass_with_ctx(
                         unreachable.extend(pads.iter().cloned());
                     }
                 }
-                let total = clusters.len();
+                let total = conn.pad_clusters.len();
                 let kept: Vec<TerminalCluster> = clusters
                     .into_iter()
                     .enumerate()
                     .filter(|(ci, _)| in_group.contains(ci))
                     .map(|(_, c)| c)
                     .collect();
-                partial_jobs.insert(net_name.clone(), (kept.len(), total, unreachable));
+                let routed_pads = in_group.iter().filter(|&&ci| ci < total).count();
+                partial_jobs.insert(net_name.clone(), (routed_pads, total, unreachable));
                 built_job = Some((w, kept, bc, va, bvc, hm));
             }
         }

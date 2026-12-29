@@ -1642,3 +1642,147 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
         rep.diagnostics
     );
 }
+
+#[test]
+fn test_autoroute_taps_into_existing_locked_manual_trunks() {
+    // Issue #17: autorouting must treat locked manual trunks/spines on the routed net as
+    // valid Steiner attachment targets, both when attached to a pad and when pre-laid as a
+    // floating bus highway.
+    let mut board = BoardState::new(
+        "locked_trunk",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
+    board
+        .footprints
+        .insert("FP:P1".into(), make_row_footprint("FP:P1", 1, 1.0, false));
+
+    let add_pad = |board: &mut BoardState, path: &str, u: f64, v: f64, net: &str| {
+        board.components.push(ComponentInstance {
+            uuid: path.into(),
+            path: path.into(),
+            module_name: "TP".into(),
+            refdes: path.into(),
+            value: "TP".into(),
+            footprint_id: "FP:P1".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![ComponentPadBinding {
+                pad_number: "1".into(),
+                port_name: "1".into(),
+                etype: "passive".into(),
+                net: Some(net.into()),
+            }],
+            placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        });
+    };
+
+    // Net 1 ("V3_D"): pad A at (4, 15) has a locked 20 mm trunk reaching (24, 15).
+    // Pad C at (24, 18) is only 3 mm from the trunk tip (vs ~20.2 mm from pad A!).
+    add_pad(&mut board, "U_A", 4.0, 15.0, "V3_D");
+    add_pad(&mut board, "U_C", 24.0, 18.0, "V3_D");
+    board.nets.push(NetDef {
+        name: "V3_D".into(),
+        width_mm: Some(0.25),
+        clearance_mm: Some(0.15),
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Power,
+        pads: ["U_A", "U_C"]
+            .into_iter()
+            .map(|c| PadRef {
+                component_path: c.into(),
+                component_ref: c.into(),
+                pad_number: "1".into(),
+                port_name: "1".into(),
+                etype: "passive".into(),
+            })
+            .collect(),
+    });
+    add_manual_route(
+        &mut board,
+        &ManualRouteSpec {
+            net: "V3_D".into(),
+            layer: "F.Cu".into(),
+            width_mm: Some(0.25),
+            waypoints: vec![Point2D::new(4.0, 15.0), Point2D::new(24.0, 15.0)],
+            vias: Vec::new(),
+            provenance: Provenance::Manual,
+            locked: true,
+        },
+    )
+    .unwrap();
+
+    // Net 2 ("BUS_A0"): floating locked B.Cu highway at v=6 from u=6..34; pads sit 2 mm above.
+    add_pad(&mut board, "B_A", 6.0, 8.0, "BUS_A0");
+    add_pad(&mut board, "B_B", 34.0, 8.0, "BUS_A0");
+    board.nets.push(NetDef {
+        name: "BUS_A0".into(),
+        width_mm: Some(0.20),
+        clearance_mm: Some(0.15),
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Signal,
+        pads: ["B_A", "B_B"]
+            .into_iter()
+            .map(|c| PadRef {
+                component_path: c.into(),
+                component_ref: c.into(),
+                pad_number: "1".into(),
+                port_name: "1".into(),
+                etype: "passive".into(),
+            })
+            .collect(),
+    });
+    board.tracks.push(kinection_model::TrackSegment {
+        id: "bus_spine".into(),
+        net: "BUS_A0".into(),
+        layer: "B.Cu".into(),
+        width_mm: 0.20,
+        start: Point2D::new(6.0, 6.0),
+        end: Point2D::new(34.0, 6.0),
+        provenance: Provenance::Manual,
+        locked: true,
+    });
+
+    let rep = auto_route(
+        &mut board,
+        &AutoRouteConfig {
+            net_patterns: vec!["V3_D".into(), "BUS_A0".into()],
+            ..AutoRouteConfig::default()
+        },
+    )
+    .expect("auto_route locked trunks");
+    assert_eq!(rep.status, RouteStatus::Complete, "report: {rep:#?}");
+    assert!(board.net_connectivity("V3_D").is_fully_routed());
+    assert!(board.net_connectivity("BUS_A0").is_fully_routed());
+
+    let v3_auto_len: f64 = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "V3_D" && t.provenance.is_auto())
+        .map(kinection_model::TrackSegment::length_mm)
+        .sum();
+    assert!(
+        v3_auto_len < 5.0,
+        "expected V3_D to tap the locked trunk (~3 mm), not re-route from pad A; got {v3_auto_len:.2} mm"
+    );
+
+    let bus_auto_len: f64 = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "BUS_A0" && t.provenance.is_auto())
+        .map(kinection_model::TrackSegment::length_mm)
+        .sum();
+    assert!(
+        bus_auto_len < 8.0,
+        "expected BUS_A0 pads to tap the floating B.Cu spine (~4 mm total), got {bus_auto_len:.2} mm"
+    );
+}
