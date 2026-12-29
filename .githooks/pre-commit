@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Checks on staged Rust and UI source files.
+staged_src=()
+while IFS= read -r -d '' file; do
+    staged_src+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=ACM -- '*.rs' '*.js' '*.css' '*.html')
+
+added_src=()
+while IFS= read -r -d '' file; do
+    added_src+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=A -- '*.rs' '*.js' '*.css' '*.html')
+
+staged_rs=()
+while IFS= read -r -d '' file; do
+    staged_rs+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=ACM -- '*.rs')
+
+if ((${#added_src[@]} > 0)); then
+    # 1a. Reject newly added mechanical overflow / issue-numbered filenames.
+    bad_names=()
+    for file in "${added_src[@]}"; do
+        base="${file##*/}"
+        if [[ "$base" =~ ^part[_-]?[0-9]+\.(rs|js|css|html)$ ]] \
+            || [[ "$base" =~ ([_-]ext[0-9]*|[_-]part[0-9]*|[_-]extra[0-9]*|[_-]more[0-9]*)([_-]tests)?\.(rs|js|css|html)$ ]] \
+            || [[ "$base" =~ (^|[_-])issue[_-]?[0-9]+.*\.(rs|js|css|html)$ ]] \
+            || [[ "$base" =~ [_-][0-9]+([_-]tests)?\.(rs|js|css|html)$ ]]; then
+            bad_names+=("$file")
+        fi
+    done
+    if ((${#bad_names[@]} > 0)); then
+        echo "pre-commit: forbidden overflow/numbered source filename(s) added:" >&2
+        printf '  %s\n' "${bad_names[@]}" >&2
+        echo "Read AGENTS.md (Section 4) and refactor into cohesive domain-named submodules instead." >&2
+        exit 1
+    fi
+fi
+
+if ((${#staged_src[@]} > 0)); then
+    # 1b. Line-count check on staged Rust and UI source files (max 2500 lines).
+    max_lines=2500
+    oversized=()
+    for file in "${staged_src[@]}"; do
+        line_count=$(git show ":$file" | wc -l)
+        if ((line_count > max_lines)); then
+            oversized+=("$file ($line_count lines > $max_lines)")
+        fi
+    done
+    if ((${#oversized[@]} > 0)); then
+        echo "pre-commit: source file line-count limit ($max_lines) exceeded:" >&2
+        printf '  %s\n' "${oversized[@]}" >&2
+        echo "Read AGENTS.md (Section 4) before refactoring. Do NOT create *_ext.* / numbered overflow files or park helpers in unrelated files." >&2
+        exit 1
+    fi
+fi
+
+if ((${#staged_rs[@]} > 0)); then
+    # 1c. Formatting check on staged Rust files (edition 2021).
+    echo "pre-commit: running rustfmt --check on ${#staged_rs[@]} staged Rust file(s)..."
+    if ! rustfmt --edition 2021 --check "${staged_rs[@]}"; then
+        echo "pre-commit: formatting check failed. Run 'rustfmt --edition 2021 <file>' or 'cargo fmt --all' and re-stage." >&2
+        exit 1
+    fi
+fi
+
+# 2. Clippy check across the workspace when Rust or Cargo files are staged.
+if git diff --cached --name-only -- '*.rs' 'Cargo.toml' 'Cargo.lock' | grep -q .; then
+    echo "pre-commit: running cargo clippy --workspace --all-targets -- -D warnings..."
+    cargo clippy --workspace --all-targets -- -D warnings
+fi

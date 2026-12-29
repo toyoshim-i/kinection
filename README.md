@@ -14,6 +14,7 @@
 - **Specification**: Read [`spec.md`](spec.md) for the complete architectural design.
 - **In-CLI Guides**: Run `kinection guide` to browse embedded documentation topics, or `kinection explain <CODE>` for diagnostic remediations.
 - **MCP Server**: Run `kinection mcp` to launch the stdio Model Context Protocol server.
+- **Contributor Hooks**: Enable local pre-commit gates (file size/naming, `rustfmt`, and `clippy`) with `git config core.hooksPath .githooks`. See [`AGENTS.md`](AGENTS.md) for guidelines.
 
 ## License
 
