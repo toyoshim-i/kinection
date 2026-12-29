@@ -641,3 +641,179 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
         }
     }
 }
+
+/// Minimum copper edge gap between a routed track and a (rectangular) world pad.
+fn track_to_pad_gap(t: &kinection_model::TrackSegment, pad: &kinection_model::WorldPad) -> f64 {
+    use kinection_model::geom::{point_in_polygon, segment_to_segment_distance};
+    let poly = pad.polygon();
+    let mut d = f64::INFINITY;
+    for i in 0..poly.len() {
+        d = d.min(segment_to_segment_distance(t.start, t.end, poly[i], poly[(i + 1) % poly.len()]));
+    }
+    if point_in_polygon(t.start, &poly) || point_in_polygon(t.end, &poly) {
+        d = 0.0;
+    }
+    d - t.width_mm * 0.5
+}
+
+fn sot23_5_footprint() -> FootprintDef {
+    // KiCad SOT-23-5: pads 1..3 on +ly row at 0.95 mm pitch, 4..5 on -ly row; 0.60 x 1.10 mm.
+    let mut pads = Vec::new();
+    for (num, lx, ly) in [
+        ("1", -0.95, 1.10),
+        ("2", 0.0, 1.10),
+        ("3", 0.95, 1.10),
+        ("4", 0.95, -1.10),
+        ("5", -0.95, -1.10),
+    ] {
+        pads.push(PadDef {
+            number: num.into(),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect,
+            local_x: lx,
+            local_y: ly,
+            local_angle_deg: 0.0,
+            size_w: 0.60,
+            size_h: 1.10,
+            drill_mm: None,
+            layers: vec!["F.Cu".into()],
+        });
+    }
+    FootprintDef {
+        footprint_id: "Package_TO_SOT_SMD:SOT-23-5".into(),
+        pads,
+        courtyards: vec![vec![(-2.05, -1.9), (2.05, -1.9), (2.05, 1.9), (-2.05, 1.9)]],
+        silk_lines: Vec::new(),
+        fab_lines: Vec::new(),
+        raw_kicad_mod: None,
+    }
+}
+
+#[test]
+fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() {
+    // Issue #4: 1.0 mm / 0.20 mm-clearance Power5V entering SOT-23-5 pads 1 and 3 next to GND pad 2.
+    let mut board = BoardState::new("sot23_power", LayerStackup::two_layer(1.6), DesignRules::jlcpcb_2layer());
+    board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+    board
+        .footprints
+        .insert("Package_TO_SOT_SMD:SOT-23-5".into(), sot23_5_footprint());
+    board
+        .footprints
+        .insert("FP:HDR2".into(), make_row_footprint("FP:HDR2", 2, 2.54, false));
+
+    let u1_nets = [("1", "V5_IN"), ("2", "GND"), ("3", "V5_IN"), ("4", "NC4"), ("5", "VOUT")];
+    board.components.push(ComponentInstance {
+        uuid: "u1".into(),
+        path: "PWR.U1".into(),
+        module_name: "LDO".into(),
+        refdes: "U1".into(),
+        value: "LDO".into(),
+        footprint_id: "Package_TO_SOT_SMD:SOT-23-5".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: u1_nets
+            .iter()
+            .map(|(p, n)| ComponentPadBinding {
+                pad_number: (*p).into(),
+                port_name: (*p).into(),
+                etype: "passive".into(),
+                net: Some((*n).into()),
+            })
+            .collect(),
+        placement: Some(Placement::new(15.0, 12.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+    board.components.push(ComponentInstance {
+        uuid: "j1".into(),
+        path: "PWR.J1".into(),
+        module_name: "Conn".into(),
+        refdes: "J1".into(),
+        value: "CONN".into(),
+        footprint_id: "FP:HDR2".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: vec![
+            ComponentPadBinding {
+                pad_number: "1".into(),
+                port_name: "1".into(),
+                etype: "passive".into(),
+                net: Some("V5_IN".into()),
+            },
+            ComponentPadBinding {
+                pad_number: "2".into(),
+                port_name: "2".into(),
+                etype: "passive".into(),
+                net: Some("GND".into()),
+            },
+        ],
+        placement: Some(Placement::new(15.0, 3.0, 0.0, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    });
+    let pref = |c: &str, r: &str, p: &str| PadRef {
+        component_path: c.into(),
+        component_ref: r.into(),
+        pad_number: p.into(),
+        port_name: p.into(),
+        etype: "passive".into(),
+    };
+    board.nets.push(NetDef {
+        name: "V5_IN".into(),
+        width_mm: Some(1.0),
+        clearance_mm: Some(0.20),
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Power,
+        pads: vec![
+            pref("PWR.U1", "U1", "1"),
+            pref("PWR.U1", "U1", "3"),
+            pref("PWR.J1", "J1", "1"),
+        ],
+    });
+    for (name, pads) in [
+        ("GND", vec![pref("PWR.U1", "U1", "2"), pref("PWR.J1", "J1", "2")]),
+        ("NC4", vec![pref("PWR.U1", "U1", "4")]),
+        ("VOUT", vec![pref("PWR.U1", "U1", "5")]),
+    ] {
+        board.nets.push(NetDef {
+            name: name.into(),
+            width_mm: None,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: if name == "GND" { NetRole::Pour } else { NetRole::Signal },
+            pads,
+        });
+    }
+
+    let cfg = AutoRouteConfig {
+        net_patterns: vec!["V5_IN".into()],
+        ..AutoRouteConfig::default()
+    };
+    let rep = auto_route(&mut board, &cfg).expect("route V5_IN");
+    assert!(rep.routed.iter().any(|n| n == "V5_IN"), "V5_IN must route: {rep:#?}");
+
+    let pads = board.world_pads();
+    let mut min_gap = f64::INFINITY;
+    for t in board.tracks.iter().filter(|t| t.net == "V5_IN") {
+        for p in pads.iter().filter(|p| p.net.as_deref() != Some("V5_IN")) {
+            min_gap = min_gap.min(track_to_pad_gap(t, p));
+        }
+    }
+    assert!(
+        min_gap >= 0.20 - 1e-3,
+        "V5_IN copper must keep its 0.20 mm netclass clearance to other-net pads, got {min_gap:.4} mm"
+    );
+    // Trunk should still be wide away from the SOT-23.
+    assert!(board
+        .tracks
+        .iter()
+        .any(|t| t.net == "V5_IN" && t.width_mm >= 0.95));
+}

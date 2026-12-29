@@ -608,6 +608,7 @@ fn execute_negotiation_pass(
                 net_id,
                 clearance_mm,
                 neck_w,
+                cand_w,
                 &conn.pad_clusters,
             );
 
@@ -1406,6 +1407,7 @@ fn build_terminal_clusters(
     net_id: i32,
     clearance_mm: f64,
     neck_width_mm: f64,
+    track_width_mm: f64,
     pad_clusters: &[Vec<WorldPad>],
 ) -> Vec<TerminalCluster> {
     let plane = grid.gw * grid.gh;
@@ -1435,9 +1437,29 @@ fn build_terminal_clusters(
 
             let pb = pad.bbox().expand(grid.res);
             let (x0, y0, x1, y1) = grid.window_for_bbox(pb, 0.0);
+            // Wide nets (e.g. 1.0 mm Power5V) must not enter a pad at full width when that stub
+            // would violate clearance to neighbouring other-net pads (SOT-23 0.95 mm pitch);
+            // such pads fall back to necked-down pad-axis escape seeds instead.
+            let check_entry_width = track_width_mm > neck_width_mm + 1e-4;
+            let wide_entry_clean = |li: usize, gp: Point2D| -> bool {
+                !check_entry_width
+                    || is_track_segment_clean(
+                        board,
+                        outline,
+                        all_pads,
+                        net_clr_map,
+                        net_name,
+                        clearance_mm,
+                        &grid.layers[li],
+                        pad.center.round4(),
+                        gp,
+                        track_width_mm,
+                    )
+            };
             for &li in &layer_indices {
                 let mut best_for_pad: Option<(f64, usize, usize)> = None;
                 let mut pad_direct_count = 0usize;
+                let mut needs_neckdown = false;
                 for iy in y0..y1 {
                     for ix in x0..x1 {
                         if !allowed(li, ix, iy) {
@@ -1452,6 +1474,10 @@ fn build_terminal_clusters(
                         }
                         let d_pad = dist_point_to_pad(gp, pad);
                         if d_pad <= grid.res * 0.85 {
+                            if !wide_entry_clean(li, gp.round4()) {
+                                needs_neckdown = true;
+                                continue;
+                            }
                             if d_pad <= 1e-4 && seen.insert((li, ix, iy)) {
                                 seeds.push(TerminalSeed {
                                     layer: li,
@@ -1484,7 +1510,7 @@ fn build_terminal_clusters(
 
                 // If direct grid seeds inside the pad are absent or fine-pitch/wide-trace neckdown
                 // is needed, generate exact continuous pad-axis escape seeds out to clean grid cells!
-                if pad_direct_count == 0 || is_fine_pitch_pad {
+                if pad_direct_count == 0 || is_fine_pitch_pad || needs_neckdown {
                     add_pad_axis_escape_seeds(
                         board,
                         grid,
@@ -1496,6 +1522,7 @@ fn build_terminal_clusters(
                         net_id,
                         clearance_mm,
                         neck_width_mm,
+                        track_width_mm,
                         pad,
                         li,
                         &mut seen,
@@ -1575,6 +1602,7 @@ fn add_pad_axis_escape_seeds(
     net_id: i32,
     clearance_mm: f64,
     neck_width_mm: f64,
+    track_width_mm: f64,
     pad: &WorldPad,
     li: usize,
     seen: &mut BTreeSet<(usize, usize, usize)>,
@@ -1589,8 +1617,19 @@ fn add_pad_axis_escape_seeds(
 
     // Candidate neck widths: nominal neck_width_mm first, then board.rules.min_track_width_mm
     let min_rule_w = board.rules.min_track_width_mm;
-    let mut try_widths = vec![neck_width_mm.max(min_rule_w)];
-    if min_rule_w + 1e-4 < try_widths[0] {
+    let mut try_widths: Vec<f64> = Vec::new();
+    // Wide nets first try the widest pad-entry stub that still clears neighbouring pads
+    // (bounded by the pad's narrow dimension), stepping down to the signal neck width.
+    let widest_entry = track_width_mm.min(pad.size_w.min(pad.size_h));
+    if widest_entry > neck_width_mm + 0.05 {
+        try_widths.push(round4(widest_entry));
+        let mid = round4(0.5 * (widest_entry + neck_width_mm));
+        if mid > neck_width_mm + 0.05 {
+            try_widths.push(mid);
+        }
+    }
+    try_widths.push(neck_width_mm.max(min_rule_w));
+    if min_rule_w + 1e-4 < neck_width_mm.max(min_rule_w) {
         try_widths.push(min_rule_w);
     }
 
