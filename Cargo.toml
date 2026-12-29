@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/kinection-model",
+    "crates/kinection-kicad",
+    "crates/kinection-place",
+    "crates/kinection-route",
+    "crates/kinection-finish",
+    "crates/kinection-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["toyoshim", "kinection contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/toyoshim-i/kinection"
+
+[workspace.dependencies]
+agent-man = "0.6.0"
+kinection-model = { path = "crates/kinection-model" }
+kinection-kicad = { path = "crates/kinection-kicad" }
+kinection-place = { path = "crates/kinection-place" }
+kinection-route = { path = "crates/kinection-route" }
+kinection-finish = { path = "crates/kinection-finish" }
+
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.10"
+thiserror = "1.0"
+toml = "0.8"
+uuid = { version = "1.10", features = ["v4", "v5"] }

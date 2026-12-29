@@ -1,0 +1,29 @@
+[package]
+name = "kinection-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kinection"
+path = "src/main.rs"
+
+[dependencies]
+agent-man = { workspace = true, features = ["mcp-stdio", "clap"] }
+base64 = { workspace = true }
+clap = { workspace = true }
+kinection-finish = { workspace = true }
+kinection-kicad = { workspace = true }
+kinection-model = { workspace = true }
+kinection-place = { workspace = true }
+kinection-route = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+agent-man = { workspace = true, features = ["build"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

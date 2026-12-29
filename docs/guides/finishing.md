@@ -1,0 +1,35 @@
+---
+id: finishing
+title: Copper Pours, Silkscreen & KiCad Export
+aliases: [pour, stitch, silk, export, drc, gerber]
+category: guide
+summary: Zone pours, isolated island detection and stitching vias, stub cleanup, silkscreen layout, and KiCad DRC export.
+---
+
+# Copper Pours, Silkscreen & KiCad Export
+
+## Copper Pours & Island Stitching (`pour`)
+
+Add ground or power pours across `F.Cu`, `B.Cu`, or inner planes:
+
+```bash
+kinection pour --net GND --layers F.Cu,B.Cu --inset 0.35 --stitch-pitch 4.0
+```
+
+`pour` evaluates flooded copper connectivity around pads, tracks, vias, cutouts, and keepouts:
+- Automatically places stitching vias on a clearance-safe grid where front/back pours of the same net overlap.
+- Detects isolated pour islands or unreached pour pads and emits [pour-island-isolated](../rules/pour-island-isolated.md) with coordinates so you can add a return bridge or adjust blocking tracks.
+
+## Cleanup & Reference Silkscreen (`cleanup`, `silk`)
+
+- `kinection cleanup` prunes dangling unlocked track stubs and zero-length segments left behind by partial edits.
+- `kinection silk --auto` places Reference Designator labels near component courtyards while avoiding exposed pads, vias, board edges, and neighboring labels. Individual labels can be nudged or hidden with `kinection silk --set U1=0.0,3.2,0`.
+
+## Deterministic KiCad Export & DRC (`export-kicad`, `drc`)
+
+- `kinection export-kicad -o board.kicad_pcb` emits a complete KiCad 9/10 PCB file preserving Kinema UUIDs (`/<uuid>`) for `kinema check --strict`.
+- `kinection drc` exports the board and runs `kicad-cli pcb drc --format json --refill-zones`, translating any KiCad violations back into Board Frame `(u, v)` coordinates and Kinema instance paths ([kicad-drc-violation](../rules/kicad-drc-violation.md)).
+
+See also:
+- [End-to-End Physical Layout Workflow](workflow.md)
+- [Steerable Incremental Routing & Autorouter](routing.md)

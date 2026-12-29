@@ -1,0 +1,5 @@
+[book]
+title = "Kinection Manual"
+authors = ["toyoshim"]
+language = "en"
+src = "docs"
