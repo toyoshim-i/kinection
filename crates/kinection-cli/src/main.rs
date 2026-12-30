@@ -385,6 +385,15 @@ pub enum Commands {
         /// Optional differential-pair edge-to-edge gap in mm
         #[arg(long)]
         gap: Option<f64>,
+        /// Optional via outer diameter override in mm (validated against board min_via_diameter_mm)
+        #[arg(long)]
+        via_diameter: Option<f64>,
+        /// Optional via drill diameter override in mm (validated against board min_via_drill_mm)
+        #[arg(long)]
+        via_drill: Option<f64>,
+        /// Optional JSON array or JSONL batch file of manual routes to validate and commit atomically
+        #[arg(long)]
+        batch: Option<PathBuf>,
         /// Optional relocatable block ID to bind copper provenance to ('block:<id>')
         #[arg(long)]
         block: Option<String>,
@@ -1013,6 +1022,9 @@ fn execute_command(
             vias,
             width,
             gap,
+            via_diameter,
+            via_drill,
+            batch,
             block,
             lock,
             force,
@@ -1028,6 +1040,9 @@ fn execute_command(
                 vias.as_deref(),
                 width,
                 gap,
+                via_diameter,
+                via_drill,
+                batch.as_deref(),
                 block.as_deref(),
                 lock,
                 force,

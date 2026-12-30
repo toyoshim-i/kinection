@@ -12,8 +12,9 @@ pub use autoroute::{
 };
 pub use fanout::{generate_fanout, FanoutConfig, FanoutReport};
 pub use manual::{
-    add_manual_diffpair, add_manual_diffpair_checked, add_manual_route, add_manual_route_checked,
-    check_manual_copper_clearance, clear_routes, set_routes_locked, DiffPairManualSpec,
+    add_manual_diffpair, add_manual_diffpair_checked, add_manual_route, add_manual_route_batch,
+    add_manual_route_checked, check_manual_copper_clearance, clear_routes, set_routes_locked,
+    DiffPairManualSpec, ManualBatchItem, ManualBatchItemOutcome, ManualBatchOutcome,
     ManualRouteOutcome, ManualRouteSpec,
 };
 pub use tune::{tune_lengths, NetLengthEntry, TuneConfig, TuneReport};

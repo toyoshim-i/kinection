@@ -418,3 +418,137 @@ fn test_issue_24_sync_bare_kinema_toml_resolves_project_fp_lib_table() {
     );
 }
 
+#[test]
+fn test_issue_28_route_manual_via_sizing_and_batch_input() {
+    let tmp = TempDir::new().unwrap();
+    let board_path = tmp.path().join("board.kinection.json");
+    let b = board_path.to_str().unwrap();
+    seed_demo_board(&board_path);
+
+    let out = run_cli(&["outline", "--board", b, "--rect", "50,40"]);
+    assert!(out.status.success());
+
+    // 1. Valid smaller via override (0.45/0.20 on jlcpcb-2layer where default netclass is 0.60/0.30)
+    let out_ok = run_cli(&[
+        "route-manual",
+        "--board",
+        b,
+        "--net",
+        "SIG_A",
+        "--layer",
+        "F.Cu",
+        "--points",
+        "9.2,10;9.2,14",
+        "--vias",
+        "9.2,14",
+        "--via-diameter",
+        "0.45",
+        "--via-drill",
+        "0.20",
+        "--lock",
+    ]);
+    assert!(
+        out_ok.status.success(),
+        "valid smaller via override failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let board = BoardState::load_from_path(&board_path).unwrap();
+    assert_eq!(board.vias.len(), 1);
+    assert!((board.vias[0].diameter_mm - 0.45).abs() < 1e-4);
+    assert!((board.vias[0].drill_mm - 0.20).abs() < 1e-4);
+
+    // 2. Below-minimum via diameter (0.30 < 0.45) must be REJECTED cleanly
+    let out_small = run_cli(&[
+        "route-manual",
+        "--board",
+        b,
+        "--net",
+        "SIG_B",
+        "--layer",
+        "F.Cu",
+        "--vias",
+        "15,15",
+        "--via-diameter",
+        "0.30",
+        "--via-drill",
+        "0.20",
+    ]);
+    assert!(
+        !out_small.status.success(),
+        "below-minimum via-diameter must fail"
+    );
+
+    // 3. Batch file with MULTIPLE violations must check ALL items, report ALL violations together,
+    //    and reject atomically without mutating board!
+    let bad_batch = tmp.path().join("bad_batch.jsonl");
+    std::fs::write(
+        &bad_batch,
+        concat!(
+            "{\"net\": \"SIG_B\", \"layer\": \"F.Cu\", \"points\": \"7,14;12,14\"}\n",
+            "{\"net\": \"SIG_B\", \"layer\": \"F.Cu\", \"points\": \"0.1,0.1;49.9,0.1\"}\n",
+        ),
+    )
+    .unwrap();
+    let tracks_before = board.tracks.len();
+    let out_bad_batch = run_cli(&[
+        "route-manual",
+        "--board",
+        b,
+        "--batch",
+        bad_batch.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !out_bad_batch.status.success(),
+        "conflicting batch must fail atomically"
+    );
+    let bad_json: serde_json::Value = serde_json::from_slice(&out_bad_batch.stderr).unwrap();
+    assert_eq!(bad_json["committed"], false);
+    assert_eq!(bad_json["items_processed"], 2);
+    let diags = bad_json["diagnostics"].as_array().unwrap();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["message"].as_str().unwrap_or("").contains("batch #0"))
+            && diags
+                .iter()
+                .any(|d| d["message"].as_str().unwrap_or("").contains("batch #1")),
+        "batch failure must report violations from BOTH item #0 and item #1 together: {bad_json:#}"
+    );
+    let board_after_bad = BoardState::load_from_path(&board_path).unwrap();
+    assert_eq!(
+        board_after_bad.tracks.len(),
+        tracks_before,
+        "rejected batch must NOT mutate board"
+    );
+
+    // 4. Clean JSON array batch file with mixed track + smaller via commits atomically in one invocation!
+    let good_batch = tmp.path().join("good_batch.json");
+    std::fs::write(
+        &good_batch,
+        r#"[
+            {"net": "SIG_A", "layer": "B.Cu", "points": [[9.2, 14.0], [19.2, 14.0]], "vias": [[19.2, 14.0]], "via_diameter": 0.45, "via_drill": 0.20, "lock": true},
+            {"net": "SIG_A", "layer": "F.Cu", "points": "19.2,14;19.2,10", "lock": true}
+        ]"#,
+    )
+    .unwrap();
+    let out_good_batch = run_cli(&[
+        "route-manual",
+        "--board",
+        b,
+        "--batch",
+        good_batch.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        out_good_batch.status.success(),
+        "clean batch failed: {}",
+        String::from_utf8_lossy(&out_good_batch.stderr)
+    );
+    let board_after_good = BoardState::load_from_path(&board_path).unwrap();
+    assert_eq!(board_after_good.vias.len(), 2);
+    assert!(
+        board_after_good.net_connectivity("SIG_A").is_fully_routed(),
+        "batch manual route should fully connect SIG_A"
+    );
+}

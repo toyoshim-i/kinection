@@ -414,6 +414,8 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
             net: "CHR[0]".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.20),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![Point2D::new(8.0, 15.4), Point2D::new(32.0, 15.4)],
             vias: Vec::new(),
             provenance: Provenance::Manual,
@@ -427,6 +429,8 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
             net: "CHR[1]".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.20),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![
                 Point2D::new(8.0, 14.6),
                 Point2D::new(12.0, 10.6),
@@ -502,11 +506,11 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 
     // Target 5-pin 1.27 mm pitch connector on the right
-            ..Default::default()
     board.footprints.insert(
         "FP:HDR5".into(),
         make_row_footprint("FP:HDR5", 5, 1.27, true),
@@ -717,11 +721,11 @@ fn sot23_5_footprint() -> FootprintDef {
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
 #[test]
-        ..Default::default()
 fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() {
     // Issue #4: 1.0 mm / 0.20 mm-clearance Power5V entering SOT-23-5 pads 1 and 3 next to GND pad 2.
     let mut board = BoardState::new(
@@ -1127,11 +1131,11 @@ fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
     board
         .footprints
-            ..Default::default()
         .insert("FP:HDR".into(), make_row_footprint("FP:HDR", n, 1.27, true));
     let mut u_pads = Vec::new();
     let mut j_pads = Vec::new();
@@ -1339,6 +1343,8 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
                 net: net.into(),
                 layer: "F.Cu".into(),
                 width_mm: Some(0.20),
+                via_diameter_mm: None,
+                via_drill_mm: None,
                 waypoints: vec![Point2D::new(2.0, v), Point2D::new(end_u, v)],
                 vias: Vec::new(),
                 provenance: Provenance::Manual,
@@ -1582,6 +1588,8 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
             net: "SD2".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.20),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![Point2D::new(2.0, 14.0), Point2D::new(15.15, 14.0)],
             vias: Vec::new(),
             provenance: Provenance::Manual,
@@ -1595,6 +1603,8 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
             net: "SD0".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.20),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![Point2D::new(2.0, 8.0), Point2D::new(11.82, 8.0)],
             vias: Vec::new(),
             provenance: Provenance::Manual,
@@ -1608,6 +1618,8 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
             net: "SD0".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.20),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![Point2D::new(11.82, 8.0), Point2D::new(14.12, 8.0)],
             vias: Vec::new(),
             provenance: Provenance::Manual,
@@ -1723,6 +1735,8 @@ fn test_autoroute_taps_into_existing_locked_manual_trunks() {
             net: "V3_D".into(),
             layer: "F.Cu".into(),
             width_mm: Some(0.25),
+            via_diameter_mm: None,
+            via_drill_mm: None,
             waypoints: vec![Point2D::new(4.0, 15.0), Point2D::new(24.0, 15.0)],
             vias: Vec::new(),
             provenance: Provenance::Manual,
@@ -1859,6 +1873,7 @@ fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
     board.components.push(ComponentInstance {
@@ -1873,7 +1888,6 @@ fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
         properties: BTreeMap::new(),
         pads: comp_pads,
         placement: Some(Placement::new(10.0, 15.0, 0.0, ComponentSide::Front)),
-            ..Default::default()
         constraint: PlacementConstraint::Locked,
         block_id: None,
         silk: None,

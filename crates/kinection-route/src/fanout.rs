@@ -3,7 +3,7 @@ use crate::geom_util::{
     is_track_segment_clean, keepout_forbids_via, octilinearize_polyline, CachedOutline,
 };
 use crate::RouteError;
-use kinection_model::geom::point_to_segment_distance;
+use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
 use kinection_model::{
     codes, deterministic_uuid, round4, BoardState, Diagnostic, NetRole, PadKind, Point2D,
     Provenance, TrackSegment, Via, WorldPad,
@@ -197,7 +197,8 @@ pub fn generate_fanout(
             );
 
             for cluster in clusters {
-                // Skip clusters that already include a through-hole / `*.Cu` pad or touch an existing thermal via.
+                // Skip clusters that already include a through-hole / `*.Cu` pad, touch an existing
+                // thermal via, or are already electrically routed via tracks to a same-net via (#28).
                 let has_thru_or_via = cluster.iter().any(|p| {
                     p.kind == PadKind::ThruHole
                         || p.copper_layers.len() >= total_copper_layers
@@ -207,7 +208,7 @@ pub fn generate_fanout(
                                 && p.center.dist(v.at)
                                     <= p.size_w.max(p.size_h) * 0.5 + via_r + 0.05
                         })
-                });
+                }) || cluster_reaches_existing_via(board, net_name, &cluster);
                 if has_thru_or_via {
                     continue;
                 }
@@ -836,6 +837,57 @@ fn cluster_component_pads(
     out
 }
 
+/// Returns true if any pad in `cluster` is already electrically connected through existing
+/// same-net tracks to at least one existing same-net via spanning multiple copper layers.
+fn cluster_reaches_existing_via(board: &BoardState, net_name: &str, cluster: &[WorldPad]) -> bool {
+    let net_vias: Vec<&Via> = board.vias.iter().filter(|v| v.net == net_name).collect();
+    if net_vias.is_empty() {
+        return false;
+    }
+    let net_segs: Vec<&TrackSegment> = board.tracks.iter().filter(|t| t.net == net_name).collect();
+    if net_segs.is_empty() {
+        return false;
+    }
+    let touch_tol = 0.05;
+    let mut visited = vec![false; net_segs.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    for (si, seg) in net_segs.iter().enumerate() {
+        let touches_cluster = cluster.iter().any(|p| {
+            p.copper_layers.contains(&seg.layer)
+                && p.dist_to_segment(seg.start, seg.end) <= seg.width_mm * 0.5 + touch_tol
+        });
+        if touches_cluster {
+            visited[si] = true;
+            queue.push(si);
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let si = queue[head];
+        head += 1;
+        let seg = net_segs[si];
+        let hits_via = net_vias.iter().any(|v| {
+            board.via_spans_layer(v, &seg.layer)
+                && point_to_segment_distance(v.at, seg.start, seg.end)
+                    <= v.diameter_mm * 0.5 + seg.width_mm * 0.5 + touch_tol
+        });
+        if hits_via {
+            return true;
+        }
+        for (oi, other) in net_segs.iter().enumerate() {
+            if visited[oi] || other.layer != seg.layer {
+                continue;
+            }
+            let tol = (seg.width_mm + other.width_mm) * 0.5 + touch_tol;
+            if segment_to_segment_distance(seg.start, seg.end, other.start, other.end) <= tol {
+                visited[oi] = true;
+                queue.push(oi);
+            }
+        }
+    }
+    false
+}
+
 type DirPairList = Vec<(i32, i32)>;
 
 /// Partition the 8 octilinear directions (`0, 45, 90, 135, 180, 225, 270, 315` deg)
@@ -928,11 +980,21 @@ fn is_fanout_candidate_valid(
         return false;
     }
 
-    // 2. Via keepouts across all copper layers
+    // 2. Via keepouts, footprint copper graphics (NetTies, etc.), and solder-mask openings
     for kz in &board.keepouts {
         if keepout_forbids_via(kz, &board.stackup.copper_layers, net_name)
             && circle_hits_keepout(via_pt, via_r, &kz.polygon)
         {
+            return false;
+        }
+    }
+    for gfx in board.world_footprint_copper() {
+        if !gfx.allows_net(net_name) && gfx.dist_to_point(via_pt) < via_r + net_clr - 1e-5 {
+            return false;
+        }
+    }
+    for op in board.world_mask_openings() {
+        if op.via_intrudes(via_pt, via_r) {
             return false;
         }
     }

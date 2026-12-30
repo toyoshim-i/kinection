@@ -356,6 +356,24 @@ pub(crate) fn is_track_segment_clean(
             return false;
         }
     }
+    for gfx in board.world_footprint_copper() {
+        if gfx.layer != layer || gfx.allows_net(net_name) {
+            continue;
+        }
+        let req = half_w + net_clr;
+        if gfx.bbox.expand(req + 0.05).intersects_segment(a, b)
+            && gfx.dist_to_segment(a, b) < req - 1e-5
+        {
+            return false;
+        }
+    }
+    for op in board.world_mask_openings() {
+        if op.copper_layer == layer
+            && op.segment_intrudes_outside_own_pads(a, b, width_mm, net_name, all_pads)
+        {
+            return false;
+        }
+    }
     for pad in all_pads {
         if pad.net.as_deref() == Some(net_name) {
             continue;

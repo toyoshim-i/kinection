@@ -26,10 +26,60 @@ pub struct ManualRouteSpec {
     pub net: String,
     pub layer: String,
     pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_drill_mm: Option<f64>,
     pub waypoints: Vec<Point2D>,
     pub vias: Vec<(Point2D, String, String)>,
     pub provenance: Provenance,
     pub locked: bool,
+}
+
+/// Single entry inside a `--batch` manual routing file (#28).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualBatchItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffpair: Option<String>,
+    pub layer: String,
+    #[serde(default)]
+    pub waypoints: Vec<Point2D>,
+    #[serde(default)]
+    pub vias: Vec<(Point2D, String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_drill_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Per-item validation/routing result from [`add_manual_route_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualBatchItemOutcome {
+    pub index: usize,
+    pub label: String,
+    pub created_ids: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Aggregate result of [`add_manual_route_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualBatchOutcome {
+    pub committed: bool,
+    pub has_hard_errors: bool,
+    pub items_processed: usize,
+    pub created_ids: Vec<String>,
+    pub items: Vec<ManualBatchItemOutcome>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Specification for coupled differential-pair octilinear track insertion along a centerline.
@@ -85,7 +135,47 @@ pub fn add_manual_route_checked(
             .unwrap_or_else(|| board.rules.effective_width(&net_def))
             .max(board.rules.min_track_width_mm),
     );
-    let (via_diam, via_drill) = board.rules.effective_via(&net_def);
+    let (default_via_diam, default_via_drill) = board.rules.effective_via(&net_def);
+    let via_diam = match spec.via_diameter_mm {
+        Some(d) => {
+            if !d.is_finite() || d <= 0.0 {
+                return Err(RouteError::InvalidArgument(format!(
+                    "--via-diameter must be a positive finite number, got {d}"
+                )));
+            }
+            if d < board.rules.min_via_diameter_mm - 1e-6 {
+                return Err(RouteError::InvalidArgument(format!(
+                    "--via-diameter {:.3} mm is below board design-rule minimum {:.3} mm",
+                    d, board.rules.min_via_diameter_mm
+                )));
+            }
+            d
+        }
+        None => default_via_diam,
+    };
+    let via_drill = match spec.via_drill_mm {
+        Some(dr) => {
+            if !dr.is_finite() || dr <= 0.0 {
+                return Err(RouteError::InvalidArgument(format!(
+                    "--via-drill must be a positive finite number, got {dr}"
+                )));
+            }
+            if dr < board.rules.min_via_drill_mm - 1e-6 {
+                return Err(RouteError::InvalidArgument(format!(
+                    "--via-drill {:.3} mm is below board design-rule minimum {:.3} mm",
+                    dr, board.rules.min_via_drill_mm
+                )));
+            }
+            dr
+        }
+        None => default_via_drill,
+    };
+    if via_diam <= via_drill + 0.05 - 1e-6 {
+        return Err(RouteError::InvalidArgument(format!(
+            "Via diameter {:.3} mm must exceed drill {:.3} mm by at least 0.05 mm annular ring",
+            via_diam, via_drill
+        )));
+    }
 
     let mut used_ids: BTreeSet<String> = board
         .tracks
@@ -306,6 +396,152 @@ pub fn add_manual_diffpair_checked(
     })
 }
 
+/// Apply a batch of manual routes/diffpairs atomically, evaluating EVERY item (including
+/// inter-item clearances) so all violations are returned together in one report (#28).
+///
+/// If any item has a hard argument error (unknown net, invalid layer, below-minimum via size),
+/// the board is never mutated even when `force` is true. Clearance violations reject the batch
+/// atomically unless `force` is true.
+pub fn add_manual_route_batch(
+    board: &mut BoardState,
+    items: &[ManualBatchItem],
+    force: bool,
+) -> Result<ManualBatchOutcome, RouteError> {
+    if items.is_empty() {
+        return Err(RouteError::InvalidArgument(
+            "Batch manual route input contains zero items".into(),
+        ));
+    }
+
+    let mut staged = board.clone();
+    let mut item_outcomes = Vec::with_capacity(items.len());
+    let mut all_diagnostics = Vec::new();
+    let mut all_created_ids = Vec::new();
+    let mut has_hard_errors = false;
+
+    for (index, item) in items.iter().enumerate() {
+        let provenance = match &item.block_id {
+            Some(id) => Provenance::Block { id: id.clone() },
+            None => Provenance::Manual,
+        };
+        let label = item
+            .diffpair
+            .as_deref()
+            .map(|dp| format!("diffpair:{dp}"))
+            .or_else(|| item.net.clone())
+            .unwrap_or_else(|| format!("item#{index}"));
+
+        let res = if let Some(dp) = &item.diffpair {
+            match dp.split_once(',') {
+                None => Err(RouteError::InvalidArgument(format!(
+                    "Item #{index}: expected diffpair 'POS_NET,NEG_NET', got '{dp}'"
+                ))),
+                Some(_) if item.waypoints.is_empty() => Err(RouteError::InvalidArgument(format!(
+                    "Item #{index}: differential pair requires non-empty waypoints"
+                ))),
+                Some((pos_net, neg_net)) => {
+                    let spec = DiffPairManualSpec {
+                        pos_net: pos_net.trim().to_string(),
+                        neg_net: neg_net.trim().to_string(),
+                        layer: item.layer.clone(),
+                        centerline: item.waypoints.clone(),
+                        width_mm: item.width_mm,
+                        gap_mm: item.gap_mm,
+                        provenance,
+                        locked: item.locked,
+                    };
+                    add_manual_diffpair_checked(&mut staged, &spec, true)
+                }
+            }
+        } else if let Some(net_name) = &item.net {
+            if item.waypoints.is_empty() && item.vias.is_empty() {
+                Err(RouteError::InvalidArgument(format!(
+                    "Item #{index} ({net_name}): specify points and/or vias"
+                )))
+            } else {
+                let spec = ManualRouteSpec {
+                    net: net_name.clone(),
+                    layer: item.layer.clone(),
+                    width_mm: item.width_mm,
+                    via_diameter_mm: item.via_diameter_mm,
+                    via_drill_mm: item.via_drill_mm,
+                    waypoints: item.waypoints.clone(),
+                    vias: item.vias.clone(),
+                    provenance,
+                    locked: item.locked,
+                };
+                add_manual_route_checked(&mut staged, &spec, true)
+            }
+        } else {
+            Err(RouteError::InvalidArgument(format!(
+                "Item #{index}: must specify 'net' or 'diffpair'"
+            )))
+        };
+
+        match res {
+            Ok(outcome) => {
+                let tagged_diags: Vec<Diagnostic> = outcome
+                    .diagnostics
+                    .into_iter()
+                    .map(|mut d| {
+                        d.message = format!("[batch #{index} {label}] {}", d.message);
+                        d
+                    })
+                    .collect();
+                all_diagnostics.extend(tagged_diags.iter().cloned());
+                all_created_ids.extend(outcome.created_ids.iter().cloned());
+                item_outcomes.push(ManualBatchItemOutcome {
+                    index,
+                    label,
+                    created_ids: outcome.created_ids,
+                    diagnostics: tagged_diags,
+                });
+            }
+            Err(err) => {
+                has_hard_errors = true;
+                let diag = match err.diagnostic().cloned() {
+                    Some(mut d) => {
+                        d.message = format!("[batch #{index} {label}] {}", d.message);
+                        d
+                    }
+                    None => Diagnostic::error(
+                        codes::KICAD_DRC_VIOLATION,
+                        format!("[batch #{index} {label}] {err}"),
+                    ),
+                };
+                all_diagnostics.push(diag.clone());
+                item_outcomes.push(ManualBatchItemOutcome {
+                    index,
+                    label,
+                    created_ids: Vec::new(),
+                    diagnostics: vec![diag],
+                });
+            }
+        }
+    }
+
+    if has_hard_errors || (!all_diagnostics.is_empty() && !force) {
+        return Ok(ManualBatchOutcome {
+            committed: false,
+            has_hard_errors,
+            items_processed: items.len(),
+            created_ids: Vec::new(),
+            items: item_outcomes,
+            diagnostics: all_diagnostics,
+        });
+    }
+
+    *board = staged;
+    Ok(ManualBatchOutcome {
+        committed: true,
+        has_hard_errors: false,
+        items_processed: items.len(),
+        created_ids: all_created_ids,
+        items: item_outcomes,
+        diagnostics: all_diagnostics,
+    })
+}
+
 /// Immediately check proposed manual tracks and vias for board-edge, keepout, pad, track, and
 /// via clearance violations against existing board geometry.
 pub fn check_manual_copper_clearance(
@@ -355,6 +591,56 @@ pub fn check_manual_copper_clearance(
                     )
                     .with_location(mid)
                     .with_layer(&seg.layer)
+                    .with_nets([&seg.net]),
+                );
+            }
+        }
+        for gfx in board.world_footprint_copper() {
+            if gfx.layer != seg.layer || gfx.allows_net(&seg.net) {
+                continue;
+            }
+            let actual = gfx.dist_to_segment(seg.start, seg.end) - half_w;
+            if actual < net_clr - tol {
+                diags.push(
+                    Diagnostic::error(
+                        codes::KICAD_DRC_VIOLATION,
+                        format!(
+                            "Manual track '{}' on {} violates clearance to footprint copper graphic on {} (actual {:.3} mm < required {:.3} mm)",
+                            seg.net,
+                            seg.layer,
+                            gfx.component_path,
+                            actual.max(0.0),
+                            net_clr
+                        ),
+                    )
+                    .with_location(mid)
+                    .with_layer(&seg.layer)
+                    .with_instances([&gfx.component_path])
+                    .with_nets([&seg.net]),
+                );
+            }
+        }
+        for op in board.world_mask_openings() {
+            if op.copper_layer == seg.layer
+                && op.segment_intrudes_outside_own_pads(
+                    seg.start,
+                    seg.end,
+                    seg.width_mm,
+                    &seg.net,
+                    &all_pads,
+                )
+            {
+                diags.push(
+                    Diagnostic::error(
+                        codes::KEEPOUT_VIOLATION,
+                        format!(
+                            "Manual track '{}' on {} runs through solder-mask opening of {} outside its own pad",
+                            seg.net, seg.layer, op.component_path
+                        ),
+                    )
+                    .with_location(mid)
+                    .with_layer(&seg.layer)
+                    .with_instances([&op.component_path])
                     .with_nets([&seg.net]),
                 );
             }
@@ -514,6 +800,47 @@ pub fn check_manual_copper_clearance(
                         format!("Manual via '{}' enters via keepout '{}'", via.net, kz.name),
                     )
                     .with_location(via.at.round4())
+                    .with_nets([&via.net]),
+                );
+            }
+        }
+        for gfx in board.world_footprint_copper() {
+            if !board.via_spans_layer(via, &gfx.layer) || gfx.allows_net(&via.net) {
+                continue;
+            }
+            let actual = gfx.dist_to_point(via.at) - via_r;
+            if actual < net_clr - tol {
+                diags.push(
+                    Diagnostic::error(
+                        codes::KICAD_DRC_VIOLATION,
+                        format!(
+                            "Manual via '{}' violates clearance to footprint copper graphic on {} (actual {:.3} mm < required {:.3} mm)",
+                            via.net,
+                            gfx.component_path,
+                            actual.max(0.0),
+                            net_clr
+                        ),
+                    )
+                    .with_location(via.at.round4())
+                    .with_layer(&gfx.layer)
+                    .with_instances([&gfx.component_path])
+                    .with_nets([&via.net]),
+                );
+            }
+        }
+        for op in board.world_mask_openings() {
+            if board.via_spans_layer(via, &op.copper_layer) && op.via_intrudes(via.at, via_r) {
+                diags.push(
+                    Diagnostic::error(
+                        codes::KEEPOUT_VIOLATION,
+                        format!(
+                            "Manual via '{}' encroaches on solder-mask opening of {}",
+                            via.net, op.component_path
+                        ),
+                    )
+                    .with_location(via.at.round4())
+                    .with_layer(&op.copper_layer)
+                    .with_instances([&op.component_path])
                     .with_nets([&via.net]),
                 );
             }

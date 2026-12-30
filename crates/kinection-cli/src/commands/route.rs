@@ -6,9 +6,10 @@ use super::{
 use kinection_finish::HighlightBox;
 use kinection_model::{BoardState, LayerRegionCost, Provenance, RoutingCorridor};
 use kinection_route::{
-    add_manual_diffpair_checked, add_manual_route_checked, auto_route, clear_routes,
-    generate_fanout, set_routes_locked, tune_lengths, AutoRouteConfig, DiffPairManualSpec,
-    FanoutConfig, ManualRouteOutcome, ManualRouteSpec, TuneConfig,
+    add_manual_diffpair_checked, add_manual_route_batch, add_manual_route_checked, auto_route,
+    clear_routes, generate_fanout, set_routes_locked, tune_lengths, AutoRouteConfig,
+    DiffPairManualSpec, FanoutConfig, ManualBatchItem, ManualRouteOutcome, ManualRouteSpec,
+    TuneConfig,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -191,6 +192,183 @@ fn finish_manual_route(
     CommandResult::ok(msg, payload).with_image(img)
 }
 
+fn parse_batch_points_value(
+    val: &serde_json::Value,
+) -> Result<Vec<kinection_model::Point2D>, String> {
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                parse_polyline(s)
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(pair) = elem.as_array() {
+                    if pair.len() != 2 {
+                        return Err(format!("Expected [u, v] point array, got {elem}"));
+                    }
+                    let u = pair[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("Invalid u coordinate in {elem}"))?;
+                    let v = pair[1]
+                        .as_f64()
+                        .ok_or_else(|| format!("Invalid v coordinate in {elem}"))?;
+                    out.push(kinection_model::Point2D::new(u, v));
+                } else if let Some(obj) = elem.as_object() {
+                    let u = obj
+                        .get("u")
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or_else(|| format!("Missing numeric 'u' in {elem}"))?;
+                    let v = obj
+                        .get("v")
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or_else(|| format!("Missing numeric 'v' in {elem}"))?;
+                    out.push(kinection_model::Point2D::new(u, v));
+                } else if let Some(s) = elem.as_str() {
+                    out.push(parse_point(s)?);
+                } else {
+                    return Err(format!("Unsupported point format: {elem}"));
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(format!("Expected string or array for 'points', got {val}")),
+    }
+}
+
+fn parse_batch_vias_value(
+    val: &serde_json::Value,
+    default_l0: &str,
+    default_l1: &str,
+) -> Result<Vec<(kinection_model::Point2D, String, String)>, String> {
+    let pts = parse_batch_points_value(val)?;
+    Ok(pts
+        .into_iter()
+        .map(|p| (p, default_l0.to_string(), default_l1.to_string()))
+        .collect())
+}
+
+fn parse_manual_batch_file(
+    path: &Path,
+    default_layer: &str,
+    default_l0: &str,
+    default_l1: &str,
+    default_via_diam: Option<f64>,
+    default_via_drill: Option<f64>,
+    default_block: Option<&str>,
+    default_lock: bool,
+) -> Result<Vec<ManualBatchItem>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read batch file '{}': {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Batch file '{}' is empty", path.display()));
+    }
+    let values: Vec<serde_json::Value> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON array in '{}': {e}", path.display()))?
+    } else if trimmed.starts_with('{') && !trimmed.contains('\n') {
+        vec![serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON object in '{}': {e}", path.display()))?]
+    } else {
+        let mut list = Vec::new();
+        for (line_no, line) in raw.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(t).map_err(|e| {
+                format!(
+                    "Invalid JSONL at '{}' line {}: {e}",
+                    path.display(),
+                    line_no + 1
+                )
+            })?;
+            list.push(v);
+        }
+        list
+    };
+
+    let mut items = Vec::with_capacity(values.len());
+    for (idx, val) in values.iter().enumerate() {
+        let Some(obj) = val.as_object() else {
+            return Err(format!("Batch item #{idx} must be a JSON object"));
+        };
+        let net = obj
+            .get("net")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let diffpair = obj
+            .get("diffpair")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let layer = obj
+            .get("layer")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(default_layer)
+            .to_string();
+        let waypoints = match obj.get("points").or_else(|| obj.get("waypoints")) {
+            Some(pv) => parse_batch_points_value(pv)
+                .map_err(|e| format!("Batch item #{idx} points: {e}"))?,
+            None => Vec::new(),
+        };
+        let vias = match obj.get("vias") {
+            Some(vv) => parse_batch_vias_value(vv, default_l0, default_l1)
+                .map_err(|e| format!("Batch item #{idx} vias: {e}"))?,
+            None => Vec::new(),
+        };
+        let width_mm = obj
+            .get("width")
+            .or_else(|| obj.get("width_mm"))
+            .and_then(serde_json::Value::as_f64);
+        let gap_mm = obj
+            .get("gap")
+            .or_else(|| obj.get("gap_mm"))
+            .and_then(serde_json::Value::as_f64);
+        let via_diameter_mm = obj
+            .get("via_diameter")
+            .or_else(|| obj.get("via_diameter_mm"))
+            .and_then(serde_json::Value::as_f64)
+            .or(default_via_diam);
+        let via_drill_mm = obj
+            .get("via_drill")
+            .or_else(|| obj.get("via_drill_mm"))
+            .and_then(serde_json::Value::as_f64)
+            .or(default_via_drill);
+        let block_id = obj
+            .get("block")
+            .or_else(|| obj.get("block_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| default_block.map(str::to_string));
+        let locked = obj
+            .get("lock")
+            .or_else(|| obj.get("locked"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(default_lock);
+
+        items.push(ManualBatchItem {
+            net,
+            diffpair,
+            layer,
+            waypoints,
+            vias,
+            width_mm,
+            gap_mm,
+            via_diameter_mm,
+            via_drill_mm,
+            block_id,
+            locked,
+        });
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_route_manual(
     board_path: &Path,
     net: Option<&str>,
@@ -200,6 +378,9 @@ pub fn cmd_route_manual(
     vias_str: Option<&str>,
     width: Option<f64>,
     gap: Option<f64>,
+    via_diameter: Option<f64>,
+    via_drill: Option<f64>,
+    batch: Option<&Path>,
     block_id: Option<&str>,
     lock: bool,
     force: bool,
@@ -207,6 +388,64 @@ pub fn cmd_route_manual(
     mcp_mode: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
+    let l_first = board
+        .stackup
+        .copper_layers
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "F.Cu".into());
+    let l_last = board
+        .stackup
+        .copper_layers
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "B.Cu".into());
+
+    if let Some(batch_path) = batch {
+        let items = try_cmd!(parse_manual_batch_file(
+            batch_path,
+            layer,
+            &l_first,
+            &l_last,
+            via_diameter,
+            via_drill,
+            block_id,
+            lock,
+        )
+        .map_err(CommandResult::err));
+        return match add_manual_route_batch(&mut board, &items, force) {
+            Ok(outcome) => {
+                if !outcome.committed {
+                    let mut msg = format!(
+                        "Manual route batch ({} item(s)) rejected: {} violation(s) detected{}",
+                        outcome.items_processed,
+                        outcome.diagnostics.len(),
+                        if outcome.has_hard_errors {
+                            " (contains hard argument/rule errors)"
+                        } else {
+                            " (pass --force to commit clearance warnings anyway)"
+                        }
+                    );
+                    append_diagnostics(&mut msg, &outcome.diagnostics, mcp_mode);
+                    let payload = serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
+                    CommandResult::err_structured(msg, payload)
+                } else {
+                    try_cmd!(save_board(&mut board, board_path));
+                    let img = maybe_render_preview(&board, want_render, Vec::new(), None);
+                    let mut msg = format!(
+                        "Committed manual route batch: {} item(s), {} copper element(s) added",
+                        outcome.items_processed,
+                        outcome.created_ids.len()
+                    );
+                    append_diagnostics(&mut msg, &outcome.diagnostics, mcp_mode);
+                    let payload = serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null);
+                    CommandResult::ok(msg, payload).with_image(img)
+                }
+            }
+            Err(e) => CommandResult::err(e.to_string()),
+        };
+    }
+
     let waypoints = match points {
         Some(ps) if !ps.trim().is_empty() => {
             try_cmd!(parse_polyline(ps).map_err(CommandResult::err))
@@ -214,7 +453,9 @@ pub fn cmd_route_manual(
         _ => Vec::new(),
     };
     if waypoints.is_empty() && vias_str.is_none_or(|s| s.trim().is_empty()) {
-        return CommandResult::err("Specify --points <polyline> and/or --vias <positions>");
+        return CommandResult::err(
+            "Specify --points <polyline>, --vias <positions>, and/or --batch <file>",
+        );
     }
     if diffpair.is_some() && waypoints.is_empty() {
         return CommandResult::err("Differential pair routing requires --points <centerline>");
@@ -247,18 +488,6 @@ pub fn cmd_route_manual(
     } else if let Some(net_name) = net {
         let mut vias = Vec::new();
         if let Some(vs) = vias_str {
-            let l_first = board
-                .stackup
-                .copper_layers
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "F.Cu".into());
-            let l_last = board
-                .stackup
-                .copper_layers
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "B.Cu".into());
             for tok in vs.split(';').map(str::trim).filter(|t| !t.is_empty()) {
                 let pt = try_cmd!(parse_point(tok).map_err(CommandResult::err));
                 vias.push((pt, l_first.clone(), l_last.clone()));
@@ -268,6 +497,8 @@ pub fn cmd_route_manual(
             net: net_name.to_string(),
             layer: layer.to_string(),
             width_mm: width,
+            via_diameter_mm: via_diameter,
+            via_drill_mm: via_drill,
             waypoints,
             vias,
             provenance,
@@ -285,7 +516,7 @@ pub fn cmd_route_manual(
             Err(e) => CommandResult::err(e.to_string()),
         }
     } else {
-        CommandResult::err("Specify --net <NET> or --diffpair <POS,NEG>")
+        CommandResult::err("Specify --net <NET>, --diffpair <POS,NEG>, or --batch <FILE>")
     }
 }
 
