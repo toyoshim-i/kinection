@@ -310,6 +310,25 @@ pub(super) struct PortalObstacleEnd {
     pub(super) owner_net_id: i32,
     pub(super) half_size_mm: f64,
     pub(super) clearance_mm: f64,
+    pub(super) is_outline: bool,
+    pub(super) pad_half_dims: Option<(f64, f64, f64)>,
+}
+
+impl PortalObstacleEnd {
+    #[inline]
+    pub(super) fn directional_inset_mm(&self, dir_u: f64, dir_v: f64) -> f64 {
+        if self.is_outline {
+            self.clearance_mm
+        } else if let Some((hw, hh, ang_deg)) = self.pad_half_dims {
+            let rad = ang_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let pu = (c * dir_u + s * dir_v).abs();
+            let pv = (-s * dir_u + c * dir_v).abs();
+            hw * pu + hh * pv
+        } else {
+            self.half_size_mm
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +402,78 @@ pub(super) fn chord_portal_crossing_t(a: Point2D, b: Point2D, p0: Point2D, p1: P
     }
 }
 
+/// Local portal crossing parameter along `portal.v0 -> portal.v1`.
+/// When the corridor flows forward relative to `start_launch -> end_launch` (non-U-turn), uses the
+/// exact global chord crossing with smooth monotonic tails outside `[0, 1]` so parallel buses keep
+/// strict continuous River-Routing order even when wrapping around a shared obstacle vertex.
+/// Only switches to local corridor tangent `(prev_pt -> next_pt)` on genuine U-turns where the
+/// local flow opposes the global chord.
+pub(super) fn local_portal_crossing_t(
+    lg: &LayerCdtGraph,
+    run: &PlanarTopoRun,
+    step_k: usize,
+) -> f64 {
+    let p_idx = run.portal_chain[step_k];
+    let portal = &lg.mesh.portals[p_idx];
+    let p0 = lg.mesh.vertices[portal.v0].pt;
+    let p1 = lg.mesh.vertices[portal.v1].pt;
+
+    let prev_pt = if step_k == 0 {
+        run.start_launch
+    } else {
+        lg.mesh.portals[run.portal_chain[step_k - 1]].midpoint
+    };
+    let next_pt = if step_k + 1 >= run.portal_chain.len() {
+        run.end_launch
+    } else {
+        lg.mesh.portals[run.portal_chain[step_k + 1]].midpoint
+    };
+
+    let dcu = run.end_launch.u - run.start_launch.u;
+    let dcv = run.end_launch.v - run.start_launch.v;
+    let ldu = next_pt.u - prev_pt.u;
+    let ldv = next_pt.v - prev_pt.v;
+    let dpu = p1.u - p0.u;
+    let dpv = p1.v - p0.v;
+
+    // Genuine U-turn: local corridor direction opposes global chord direction
+    let is_uturn = dcu * ldu + dcv * ldv < -1e-6;
+    if !is_uturn {
+        let denom = dpu * dcv - dpv * dcu;
+        if denom.abs() > 1e-8 {
+            let du = run.start_launch.u - p0.u;
+            let dv = run.start_launch.v - p0.v;
+            let t_raw = (du * dcv - dv * dcu) / denom;
+            if t_raw < 0.0 {
+                // Continuous monotonic compression into (-0.02, 0.0)
+                return 0.02 * (t_raw / (1.0 - t_raw));
+            } else if t_raw > 1.0 {
+                // Continuous monotonic compression into (1.0, 1.02)
+                let ex = t_raw - 1.0;
+                return 1.0 + 0.02 * (ex / (1.0 + ex));
+            } else {
+                return t_raw;
+            }
+        }
+        return run
+            .start_launch
+            .lerp(run.end_launch, 0.5)
+            .project_onto_segment(p0, p1)
+            .1;
+    }
+
+    // U-turn fallback: local corridor crossing biased gently by net midpoint projection
+    let base_t = chord_portal_crossing_t(prev_pt, next_pt, p0, p1);
+    let plen = p0.dist(p1).max(1e-6);
+    let pu = dpu / plen;
+    let pv = dpv / plen;
+    let net_mid = run.start_launch.lerp(run.end_launch, 0.5);
+    let rel_u = net_mid.u - portal.midpoint.u;
+    let rel_v = net_mid.v - portal.midpoint.v;
+    let bias = ((rel_u * pu + rel_v * pv) / (plen.max(2.0) * 10.0)).clamp(-0.08, 0.08);
+    (base_t + bias).clamp(0.02, 0.98)
+}
+
 impl PortalCongestion {
     pub(super) fn new(pgraph: &BoardPortalGraph) -> Self {
         let mut portal_occ = Vec::with_capacity(pgraph.layers.len());
@@ -414,11 +505,8 @@ impl PortalCongestion {
         for br in branches {
             for run in &br.runs {
                 let lg = &pgraph.layers[run.layer];
-                for &p_idx in &run.portal_chain {
-                    let portal = &lg.mesh.portals[p_idx];
-                    let p0 = lg.mesh.vertices[portal.v0].pt;
-                    let p1 = lg.mesh.vertices[portal.v1].pt;
-                    let t = chord_portal_crossing_t(run.start_launch, run.end_launch, p0, p1);
+                for (step_k, &p_idx) in run.portal_chain.iter().enumerate() {
+                    let t = local_portal_crossing_t(lg, run, step_k);
                     let occ = &mut self.portal_occ[run.layer][p_idx];
                     if !occ.iter().any(|o| o.0 == job_idx) {
                         occ.push((job_idx, pitch_mm, t as f32));
@@ -636,17 +724,24 @@ pub(super) fn build_board_portal_graph(
         let mut builder = CdtBuilder::new();
         let mut tag_meta: Vec<PortalObstacleEnd> = Vec::new();
 
-        let mut alloc_tag = |owner_net_id: i32, half_size_mm: f64, clearance_mm: f64| -> u32 {
+        let mut alloc_tag = |owner_net_id: i32,
+                             half_size_mm: f64,
+                             clearance_mm: f64,
+                             is_outline: bool,
+                             pad_half_dims: Option<(f64, f64, f64)>|
+         -> u32 {
             tag_meta.push(PortalObstacleEnd {
                 owner_net_id,
                 half_size_mm,
                 clearance_mm,
+                is_outline,
+                pad_half_dims,
             });
             tag_meta.len() as u32
         };
 
         // 1. Board outer boundary (or bounds fallback)
-        let edge_tag = alloc_tag(-1, 0.0, board.rules.edge_clearance_mm);
+        let edge_tag = alloc_tag(-1, 0.0, board.rules.edge_clearance_mm, true, None);
         let outer_ring = if outline.has_outer {
             outline.outer_poly.clone()
         } else {
@@ -655,7 +750,7 @@ pub(super) fn build_board_portal_graph(
         add_subdivided_ring(&mut builder, &outer_ring, edge_tag, edge_tag, 4.0);
 
         for cut in &outline.cutout_polys {
-            let c_tag = alloc_tag(-1, 0.0, board.rules.edge_clearance_mm);
+            let c_tag = alloc_tag(-1, 0.0, board.rules.edge_clearance_mm, true, None);
             add_subdivided_ring(&mut builder, cut, c_tag, c_tag, 3.0);
         }
 
@@ -698,16 +793,18 @@ pub(super) fn build_board_portal_graph(
                 .as_ref()
                 .and_then(|n| net_clr_map.get(n).copied())
                 .unwrap_or(board.rules.min_clearance_mm);
-            let half_sz = if on_layer {
-                pad.size_w.min(pad.size_h) * 0.5
+            let (half_sz, pad_dims) = if on_layer {
+                let (ew, eh) = pad.effective_size();
+                (ew.min(eh) * 0.5, Some((ew * 0.5, eh * 0.5, pad.angle_deg)))
             } else {
-                pad.drill_mm.unwrap_or(0.0) * 0.5
+                let hr = pad.drill_mm.unwrap_or(0.0) * 0.5;
+                (hr, None)
             };
-            let p_tag = alloc_tag(owner, half_sz, p_clr);
+            let p_tag = alloc_tag(owner, half_sz, p_clr, false, pad_dims);
             builder.add_point(pad.center, p_tag);
             // For large blocking pads (> 1.8 mm), also add corner sites so portal spans measure true edge gap!
             if on_layer && pad.size_w.max(pad.size_h) > 1.8 {
-                let c_tag = alloc_tag(owner, 0.0, p_clr);
+                let c_tag = alloc_tag(owner, 0.0, p_clr, false, None);
                 add_subdivided_ring(&mut builder, &pad.polygon(), c_tag, 0, 3.0);
             }
         }
@@ -722,7 +819,7 @@ pub(super) fn build_board_portal_graph(
                 .get(&seg.net)
                 .copied()
                 .unwrap_or(board.rules.min_clearance_mm);
-            let t_tag = alloc_tag(owner, seg.width_mm * 0.5, s_clr);
+            let t_tag = alloc_tag(owner, seg.width_mm * 0.5, s_clr, false, None);
             let len = seg.start.dist(seg.end);
             let steps = ((len / 2.5).ceil() as usize).clamp(1, 32);
             let mut prev = seg.start;
@@ -745,7 +842,7 @@ pub(super) fn build_board_portal_graph(
                 .get(&via.net)
                 .copied()
                 .unwrap_or(board.rules.min_clearance_mm);
-            let v_tag = alloc_tag(owner, via.diameter_mm * 0.5, v_clr);
+            let v_tag = alloc_tag(owner, via.diameter_mm * 0.5, v_clr, false, None);
             builder.add_point(via.at, v_tag);
         }
 
@@ -803,6 +900,11 @@ pub(super) fn build_board_portal_graph(
         let mut portal_free_span_mm = Vec::with_capacity(mesh.portals.len());
 
         for portal in &mesh.portals {
+            let p0 = mesh.vertices[portal.v0].pt;
+            let p1 = mesh.vertices[portal.v1].pt;
+            let plen = portal.length_mm.max(1e-6);
+            let dir_u = (p1.u - p0.u) / plen;
+            let dir_v = (p1.v - p0.v) / plen;
             let end0 = mesh.vertices[portal.v0]
                 .tags
                 .first()
@@ -811,8 +913,12 @@ pub(super) fn build_board_portal_graph(
                 .tags
                 .first()
                 .and_then(|&t| tag_meta.get((t as usize).wrapping_sub(1)).cloned());
-            let sub0 = end0.as_ref().map_or(0.0, |e| e.half_size_mm);
-            let sub1 = end1.as_ref().map_or(0.0, |e| e.half_size_mm);
+            let sub0 = end0
+                .as_ref()
+                .map_or(0.0, |e| e.directional_inset_mm(dir_u, dir_v));
+            let sub1 = end1
+                .as_ref()
+                .map_or(0.0, |e| e.directional_inset_mm(dir_u, dir_v));
             let free_span = (portal.length_mm - sub0 - sub1).max(0.0);
             portal_ends.push((end0, end1));
             portal_free_span_mm.push(free_span);
@@ -852,8 +958,7 @@ pub(super) fn build_board_portal_graph(
         for lg in &layer_graphs {
             let t_opt = lg
                 .mesh
-                .locate_triangle(pt)
-                .filter(|&ti| lg.tri_inside_outline[ti]);
+                .locate_triangle_matching(pt, |ti| lg.tri_inside_outline[ti]);
             if t_opt.is_some() {
                 hits += 1;
             }
@@ -1343,7 +1448,10 @@ impl Eq for TopoHeapItem {}
 impl Ord for TopoHeapItem {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        other.f.total_cmp(&self.f)
+        other
+            .f
+            .total_cmp(&self.f)
+            .then_with(|| other.node.cmp(&self.node))
     }
 }
 impl PartialOrd for TopoHeapItem {

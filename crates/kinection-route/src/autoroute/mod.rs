@@ -145,6 +145,7 @@ struct RouteJob {
     via_diam_mm: f64,
     via_drill_mm: f64,
     portal_pitch_mm: f32,
+    skew_slack_mm: f64,
     mask: JobTopoMask,
     clusters: Vec<TerminalCluster>,
     pads: Vec<WorldPad>,
@@ -219,9 +220,23 @@ pub fn auto_route(
         .vias
         .retain(|v| !(selected_set.contains(&v.net) && !v.locked && v.provenance.is_auto()));
 
-    let coupled_dp_nets = route_coupled_diffpairs(board, &selected_set, cfg);
+    let dp_outcome = route_coupled_diffpairs(board, &selected_set, cfg, deadline);
+    let coupled_dp_nets = dp_outcome.routed_nets;
+    let strict_failed_dp_nets = dp_outcome.failed_strict_nets;
 
-    let mut result = execute_gridless_pass(board, &selected, cfg, false, deadline)?;
+    let mut result = execute_gridless_pass(
+        board,
+        &selected,
+        &strict_failed_dp_nets,
+        cfg,
+        false,
+        deadline,
+    )?;
+    if !dp_outcome.diagnostics.is_empty() {
+        let mut combined_diags = dp_outcome.diagnostics;
+        combined_diags.extend(result.diagnostics);
+        result.diagnostics = combined_diags;
+    }
 
     if cfg.ripup_unlocked
         && !result.unrouted.is_empty()
@@ -238,7 +253,10 @@ pub fn auto_route(
             }
             let comb_set: BTreeSet<String> = combined
                 .iter()
-                .filter(|n| !coupled_dp_nets.contains(*n) || result.unrouted.contains(*n))
+                .filter(|n| {
+                    !strict_failed_dp_nets.contains(*n)
+                        && (!coupled_dp_nets.contains(*n) || result.unrouted.contains(*n))
+                })
                 .cloned()
                 .collect();
             backup_board
@@ -248,11 +266,26 @@ pub fn auto_route(
                 .vias
                 .retain(|v| !(comb_set.contains(&v.net) && !v.locked && v.provenance.is_auto()));
 
-            let repair_res =
-                execute_gridless_pass(&mut backup_board, &combined, cfg, true, deadline)?;
+            let repair_res = execute_gridless_pass(
+                &mut backup_board,
+                &combined,
+                &strict_failed_dp_nets,
+                cfg,
+                true,
+                deadline,
+            )?;
             if repair_res.unrouted.len() < result.unrouted.len() {
                 *board = backup_board;
-                result = filter_report_to_selected(board, repair_res, &selected);
+                let mut filtered = filter_report_to_selected(board, repair_res, &selected);
+                for d in &result.diagnostics {
+                    if d.code == codes::DIFFPAIR_SKEW_EXCEEDED
+                        || (d.code == codes::ROUTE_INFEASIBLE
+                            && d.nets.iter().any(|n| strict_failed_dp_nets.contains(n)))
+                    {
+                        filtered.diagnostics.push(d.clone());
+                    }
+                }
+                result = filtered;
             }
         }
     }
@@ -277,11 +310,20 @@ fn find_repair_neighbor_nets(
             windows.push(bb.expand(5.5));
         }
     }
+    // Protect coupled diffpair nets from single-net ripup so earlier-phase coupled diffpairs
+    // are never torn apart into uncoupled single-ended traces!
+    let dp_protected: BTreeSet<&str> = board
+        .rules
+        .diffpairs
+        .iter()
+        .flat_map(|dp| [dp.pos_net.as_str(), dp.neg_net.as_str()])
+        .collect();
     let mut neighbors = BTreeSet::new();
     for seg in &board.tracks {
         if !seg.locked
             && seg.provenance.is_auto()
             && !already_selected.contains(&seg.net)
+            && !dp_protected.contains(seg.net.as_str())
             && windows
                 .iter()
                 .any(|w| w.intersects_segment(seg.start, seg.end))
@@ -486,8 +528,8 @@ fn route_job_topological(
     Some(branches)
 }
 
-fn compute_skew_slack_nets(board: &BoardState, all_pads: &[WorldPad]) -> BTreeSet<String> {
-    let mut short_skew_nets = BTreeSet::new();
+fn compute_skew_slack_nets(board: &BoardState, all_pads: &[WorldPad]) -> HashMap<String, f64> {
+    let mut short_skew_nets: HashMap<String, f64> = HashMap::new();
     for sg in &board.rules.skew_groups {
         let nets = board.select_nets(&sg.nets);
         if nets.len() < 2 {
@@ -507,8 +549,26 @@ fn compute_skew_slack_nets(board: &BoardState, all_pads: &[WorldPad]) -> BTreeSe
             .collect();
         let max_sp = spans.iter().map(|s| s.1).fold(0.0_f64, f64::max);
         for (n, sp) in spans {
-            if sp + sg.max_skew_mm < max_sp * 0.85 {
-                short_skew_nets.insert(n);
+            let deficit = max_sp - sp;
+            if deficit > sg.max_skew_mm * 0.5 && deficit > 0.25 {
+                let (w, c) = board.find_net(&n).map_or(
+                    (
+                        board.rules.default_netclass.track_width_mm,
+                        board.rules.default_netclass.clearance_mm,
+                    ),
+                    |nd| {
+                        (
+                            board.rules.effective_width(nd),
+                            board.rules.effective_clearance(nd),
+                        )
+                    },
+                );
+                // Reserve lateral meander space (`>= 1.5 * width + clearance`, capped to stay routable)
+                let slack = (w * 1.5 + c).clamp(0.45, 1.80);
+                short_skew_nets
+                    .entry(n)
+                    .and_modify(|v| *v = v.max(slack))
+                    .or_insert(slack);
             }
         }
     }
@@ -518,6 +578,7 @@ fn compute_skew_slack_nets(board: &BoardState, all_pads: &[WorldPad]) -> BTreeSe
 fn execute_gridless_pass(
     board: &mut BoardState,
     target_nets: &[String],
+    strict_failed_dp_nets: &BTreeSet<String>,
     cfg: &AutoRouteConfig,
     is_repair: bool,
     deadline: Option<Instant>,
@@ -556,13 +617,26 @@ fn execute_gridless_pass(
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
     let mut partial_jobs: HashMap<String, (usize, usize, Vec<WorldPad>)> = HashMap::new();
 
+    let mut pre_timeout: Vec<String> = Vec::new();
+
     for net_name in target_nets {
+        if strict_failed_dp_nets.contains(net_name) {
+            pre_infeasible.push((
+                net_name.clone(),
+                vec!["coupled diffpair routing failed under max_uncoupled_mm = 0".to_string()],
+            ));
+            continue;
+        }
         let Some(net_def) = board.find_net(net_name) else {
             continue;
         };
         let conn = board.net_connectivity(net_name);
         if conn.is_fully_routed() {
             already_routed.push(net_name.clone());
+            continue;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            pre_timeout.push(net_name.clone());
             continue;
         }
         if conn.placed_pads < 2 || conn.pad_clusters.len() < 2 {
@@ -584,26 +658,11 @@ fn execute_gridless_pass(
             .cloned()
             .collect();
 
-        let touches_fine_pitch = net_pads.iter().any(|pad| {
-            all_pads
-                .iter()
-                .filter(|o| {
-                    o.component_path == pad.component_path
-                        && o.pad_number != pad.pad_number
-                        && o.copper_layers
-                            .iter()
-                            .any(|l| pad.copper_layers.contains(l))
-                })
-                .map(|o| o.center.dist(pad.center))
-                .filter(|d| *d > 1e-3)
-                .any(|d| d <= 0.66)
-        });
-        let mut candidate_widths = Vec::new();
-        if nominal_width_mm > base_signal_w + 1e-4 && touches_fine_pitch {
-            candidate_widths.push(base_signal_w);
-        }
-        candidate_widths.push(nominal_width_mm);
-        if nominal_width_mm > base_signal_w + 1e-4 && !touches_fine_pitch {
+        // Always attempt full `nominal_width_mm` FIRST (relying on `steiner.rs` fine-pitch
+        // pad-entry neckdown!) so wide power trunks reserve real trunk space against signal nets
+        // instead of shrinking to `base_signal_w` unconditionally.
+        let mut candidate_widths = vec![nominal_width_mm];
+        if nominal_width_mm > base_signal_w + 1e-4 {
             if nominal_width_mm > 0.45 && 0.40 > base_signal_w + 0.05 {
                 candidate_widths.push(0.40);
             }
@@ -712,11 +771,7 @@ fn execute_gridless_pass(
             continue;
         };
 
-        let skew_margin = if short_skew_nets.contains(net_name) {
-            width_mm * 0.35
-        } else {
-            0.0
-        };
+        let skew_slack_mm = short_skew_nets.get(net_name).copied().unwrap_or(0.0);
 
         jobs.push(RouteJob {
             net: net_name.clone(),
@@ -726,7 +781,8 @@ fn execute_gridless_pass(
             clearance_mm,
             via_diam_mm,
             via_drill_mm,
-            portal_pitch_mm: (width_mm + clearance_mm + skew_margin) as f32,
+            portal_pitch_mm: (width_mm + clearance_mm + skew_slack_mm) as f32,
+            skew_slack_mm,
             mask,
             clusters,
             pads: net_pads,
@@ -752,6 +808,9 @@ fn execute_gridless_pass(
     let mut pre_sketched: Vec<Option<Vec<TopoBranch>>> = vec![None; jobs.len()];
     if jobs.len() >= 2 {
         for (ji, job) in jobs.iter().enumerate() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
             if let Some(brs) = route_job_topological(&pgraph, &congestion, job, 2.5) {
                 congestion.stamp_branches(&pgraph, ji, job.portal_pitch_mm, &brs);
                 pre_sketched[ji] = Some(brs);
@@ -836,7 +895,7 @@ fn execute_gridless_pass(
             if !need_reroute[ji] {
                 continue;
             }
-            if iter > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            if (iter > 0 || ji > 0) && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
 
@@ -1002,6 +1061,7 @@ fn execute_gridless_pass(
         &committed_indices,
         cfg,
         &provenance,
+        deadline,
     );
 
     let committed_set: BTreeSet<usize> = committed_indices.iter().copied().collect();
@@ -1012,6 +1072,11 @@ fn execute_gridless_pass(
     let mut solo_outcomes: Vec<(usize, Option<Vec<TopoBranch>>)> = Vec::new();
     for (ji, job) in jobs.iter().enumerate() {
         if committed_set.contains(&ji) {
+            continue;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            // Respect wall-clock budget: classify remaining uncommitted nets directly as timeout
+            solo_outcomes.push((ji, Some(Vec::new())));
             continue;
         }
         let solo_ok = route_job_topological(&pgraph, &empty_congestion, job, 0.0).and_then(|brs| {
@@ -1050,7 +1115,7 @@ fn execute_gridless_pass(
 
     let mut routed = already_routed;
     let mut infeasible = Vec::new();
-    let mut timeout = Vec::new();
+    let mut timeout = pre_timeout;
     let mut diagnostics = Vec::new();
     let mut partial: Vec<PartialNetInfo> = Vec::new();
 

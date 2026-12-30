@@ -3,8 +3,8 @@ use kinection_model::geom::{
     segment_to_segment_distance, segments_properly_cross,
 };
 use kinection_model::{
-    is_octilinear, round4, BoardOutline, BoardState, KeepoutZone, PadShape, Point2D, Rect2D,
-    TrackSegment, Via, WorldPad,
+    is_octilinear, round4, BoardOutline, BoardState, KeepoutZone, Point2D, Rect2D, TrackSegment,
+    Via, WorldPad,
 };
 use std::collections::HashMap;
 
@@ -24,7 +24,7 @@ impl CachedOutline {
             let cutout_polys: Vec<Vec<Point2D>> = outline
                 .cutouts
                 .iter()
-                .map(|c| c.discretize(0.05))
+                .map(|c| c.discretize(0.01))
                 .filter(|p| p.len() >= 3)
                 .collect();
             return Self {
@@ -35,7 +35,7 @@ impl CachedOutline {
                 cutout_polys,
             };
         }
-        let outer_poly = outline.outer.discretize(0.05);
+        let outer_poly = outline.outer.discretize(0.01);
         let outer_bbox = Rect2D::from_points(&outer_poly);
         let is_axis_aligned_rect = if let Some(bb) = outer_bbox {
             outer_poly.len() == 4
@@ -49,7 +49,7 @@ impl CachedOutline {
         let cutout_polys: Vec<Vec<Point2D>> = outline
             .cutouts
             .iter()
-            .map(|c| c.discretize(0.05))
+            .map(|c| c.discretize(0.01))
             .filter(|p| p.len() >= 3)
             .collect();
         Self {
@@ -120,8 +120,16 @@ impl CachedOutline {
                 if segments_properly_cross(a, b, p0, p1, 1e-6) {
                     return false;
                 }
-                if req > 0.0 && segment_to_segment_distance(a, b, p0, p1) < req - 1e-5 {
+                if req > 1e-6 && segment_to_segment_distance(a, b, p0, p1) < req - 1e-5 {
                     return false;
+                }
+                if req <= 1e-6 && segment_to_segment_distance(a, b, p0, p1) <= 1e-6 {
+                    // Check quarter points when chord grazes/enters through a concave vertex
+                    if !self.circle_inside(a.lerp(b, 0.25), 0.0, 0.0)
+                        || !self.circle_inside(a.lerp(b, 0.75), 0.0, 0.0)
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -132,7 +140,14 @@ impl CachedOutline {
                 if segments_properly_cross(a, b, p0, p1, 1e-6) {
                     return false;
                 }
-                if req > 0.0 && segment_to_segment_distance(a, b, p0, p1) < req - 1e-5 {
+                if req > 1e-6 && segment_to_segment_distance(a, b, p0, p1) < req - 1e-5 {
+                    return false;
+                }
+                if req <= 1e-6
+                    && segment_to_segment_distance(a, b, p0, p1) <= 1e-6
+                    && (!self.circle_inside(a.lerp(b, 0.25), 0.0, 0.0)
+                        || !self.circle_inside(a.lerp(b, 0.75), 0.0, 0.0))
+                {
                     return false;
                 }
             }
@@ -144,66 +159,13 @@ impl CachedOutline {
 /// Exact distance from a 2D point to a `WorldPad` copper shape (0.0 if inside).
 #[inline]
 pub(crate) fn dist_point_to_pad(pt: Point2D, pad: &WorldPad) -> f64 {
-    let loc = if pad.angle_deg.abs() <= 1e-6 {
-        pt
-    } else {
-        pt.rotate_around(pad.center, -pad.angle_deg)
-    };
-    let dx = (loc.u - pad.center.u).abs();
-    let dy = (loc.v - pad.center.v).abs();
-    match pad.shape {
-        PadShape::Circle => {
-            let r = pad.size_w.min(pad.size_h) * 0.5;
-            (dx.hypot(dy) - r).max(0.0)
-        }
-        _ => {
-            let ex = (dx - pad.size_w * 0.5).max(0.0);
-            let ey = (dy - pad.size_h * 0.5).max(0.0);
-            ex.hypot(ey)
-        }
-    }
+    pad.dist_to_point(pt)
 }
 
 /// Exact distance from a segment `(a..b)` to a `WorldPad` copper shape (0.0 if intersecting).
+#[inline]
 pub(crate) fn dist_segment_to_pad(a: Point2D, b: Point2D, pad: &WorldPad) -> f64 {
-    let (al, bl) = if pad.angle_deg.abs() <= 1e-6 {
-        (a, b)
-    } else {
-        (
-            a.rotate_around(pad.center, -pad.angle_deg),
-            b.rotate_around(pad.center, -pad.angle_deg),
-        )
-    };
-    match pad.shape {
-        PadShape::Circle => {
-            let r = pad.size_w.min(pad.size_h) * 0.5;
-            (point_to_segment_distance(pad.center, al, bl) - r).max(0.0)
-        }
-        _ => {
-            let hw = pad.size_w * 0.5;
-            let hh = pad.size_h * 0.5;
-            let rect = Rect2D::new(
-                pad.center.u - hw,
-                pad.center.v - hh,
-                pad.center.u + hw,
-                pad.center.v + hh,
-            );
-            if rect.intersects_segment(al, bl) {
-                return 0.0;
-            }
-            let corners = [
-                Point2D::new(rect.u0, rect.v0),
-                Point2D::new(rect.u1, rect.v0),
-                Point2D::new(rect.u1, rect.v1),
-                Point2D::new(rect.u0, rect.v1),
-            ];
-            let mut best = rect.dist_to_point(al).min(rect.dist_to_point(bl));
-            for c in corners {
-                best = best.min(point_to_segment_distance(c, al, bl));
-            }
-            best
-        }
-    }
+    pad.dist_to_segment(a, b)
 }
 
 pub(crate) fn circle_hits_keepout(pt: Point2D, radius: f64, poly: &[Point2D]) -> bool {
@@ -223,10 +185,11 @@ pub(crate) fn segment_hits_keepout(a: Point2D, b: Point2D, half_w: f64, poly: &[
     {
         return true;
     }
+    let thresh = if half_w <= 1e-5 { 1e-6 } else { half_w - 1e-5 };
     for i in 0..poly.len() {
         let p0 = poly[i];
         let p1 = poly[(i + 1) % poly.len()];
-        if segment_to_segment_distance(a, b, p0, p1) < half_w - 1e-5 {
+        if segment_to_segment_distance(a, b, p0, p1) < thresh {
             return true;
         }
     }
@@ -353,7 +316,10 @@ pub(crate) fn coalesce_collinear_octilinear(pts: &[Point2D]) -> Vec<Point2D> {
             }
             let cross = (v1_u * v2_v - v1_v * v2_u).abs() / (l1 * l2);
             let dot = (v1_u * v2_u + v1_v * v2_v) / (l1 * l2);
-            if cross <= 1e-4 && dot > 0.999 && is_octilinear(a, p, 1e-3) {
+            if cross <= 1e-4 && dot > 0.999 && is_octilinear(a, p, 1e-4) {
+                out.pop();
+            } else if cross <= 1e-4 && dot < -0.999 && a.dist(p) <= 1e-6 {
+                // Collapse exact 180-degree `a -> b -> a` foldback stub
                 out.pop();
             } else {
                 break;
@@ -454,7 +420,7 @@ pub(crate) fn copper_sets_conflict(
     clr_b: f64,
 ) -> bool {
     let req_clr = clr_a.max(clr_b);
-    let tol = 1e-4;
+    let tol = 1e-5;
 
     for ta in tracks_a {
         let hwa = ta.width_mm * 0.5;

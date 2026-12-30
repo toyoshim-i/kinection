@@ -1,5 +1,5 @@
 use super::portal_graph::{
-    chord_portal_crossing_t, BoardPortalGraph, PlanarTopoRun, PortalCongestion,
+    local_portal_crossing_t, BoardPortalGraph, PlanarTopoRun, PortalCongestion,
 };
 use kinection_model::cdt::funnel_shortest_path;
 use kinection_model::Point2D;
@@ -7,6 +7,7 @@ use kinection_model::Point2D;
 /// Convert a topological CDT triangle/portal corridor (`PlanarTopoRun`) into an exact taut
 /// continuous rubber-band waypoint chain using portal clearance insets, ordered sibling lane
 /// slot allocation, and the $O(k)$ Funnel Algorithm.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_run_rubber_band(
     pgraph: &BoardPortalGraph,
     congestion: &PortalCongestion,
@@ -14,6 +15,7 @@ pub(super) fn compute_run_rubber_band(
     net_id: i32,
     width_mm: f64,
     clearance_mm: f64,
+    portal_pitch_mm: f64,
     run: &PlanarTopoRun,
 ) -> Vec<Point2D> {
     if run.portal_chain.is_empty() || run.tri_chain.len() < 2 {
@@ -50,15 +52,29 @@ pub(super) fn compute_run_rubber_band(
             (&lg.portal_ends[p_idx].1, &lg.portal_ends[p_idx].0)
         };
 
+        let dir_u = (raw_left.u - raw_right.u) / len;
+        let dir_v = (raw_left.v - raw_right.v) / len;
         let margin_r = match end_right {
             Some(e) if e.owner_net_id != net_id => {
-                (e.half_size_mm + clearance_mm.max(e.clearance_mm) + half_w + 0.015).min(len * 0.48)
+                let obs_in = e.directional_inset_mm(dir_u, dir_v);
+                let clr = if e.is_outline {
+                    0.0
+                } else {
+                    clearance_mm.max(e.clearance_mm)
+                };
+                (obs_in + clr + half_w + 0.015).min(len * 0.48)
             }
             _ => 0.0,
         };
         let margin_l = match end_left {
             Some(e) if e.owner_net_id != net_id => {
-                (e.half_size_mm + clearance_mm.max(e.clearance_mm) + half_w + 0.015).min(len * 0.48)
+                let obs_in = e.directional_inset_mm(dir_u, dir_v);
+                let clr = if e.is_outline {
+                    0.0
+                } else {
+                    clearance_mm.max(e.clearance_mm)
+                };
+                (obs_in + clr + half_w + 0.015).min(len * 0.48)
             }
             _ => 0.0,
         };
@@ -69,12 +85,7 @@ pub(super) fn compute_run_rubber_band(
         // Non-crossing sibling lane partitioning across this CDT portal (River Routing!):
         let occ = &congestion.portal_occ[run.layer][p_idx];
         if !occ.is_empty() {
-            let own_proj_v0_v1 = chord_portal_crossing_t(
-                run.start_launch,
-                run.end_launch,
-                lg.mesh.vertices[portal.v0].pt,
-                lg.mesh.vertices[portal.v1].pt,
-            );
+            let own_proj_v0_v1 = local_portal_crossing_t(lg, run, step_k);
             let own_t = if right_is_v0 {
                 own_proj_v0_v1 as f32
             } else {
@@ -87,13 +98,13 @@ pub(super) fn compute_run_rubber_band(
                 let oriented_t = if right_is_v0 { raw_t } else { 1.0 - raw_t };
                 if j_id == job_idx {
                     has_self = true;
-                    lanes.push((j_id, pitch, own_t));
+                    lanes.push((j_id, pitch.max(portal_pitch_mm as f32), own_t));
                 } else {
                     lanes.push((j_id, pitch, oriented_t));
                 }
             }
             if !has_self {
-                lanes.push((job_idx, (width_mm + clearance_mm) as f32, own_t));
+                lanes.push((job_idx, portal_pitch_mm as f32, own_t));
             }
             if lanes.len() >= 2 {
                 lanes.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));

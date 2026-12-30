@@ -2,12 +2,13 @@ use super::embed::{
     compute_copper_bbox, embed_job_branches, emit_segments_into, synthesize_octilinear_run,
     two_octilinear_bridges, ContinuousRouteEnv,
 };
-use super::portal_graph::PortalCongestion;
+use super::portal_graph::{is_via_site_allowed_for_job, PortalCongestion};
 use super::{route_job_topological, AutoRouteConfig, RouteJob, RoutedSolution};
 use crate::geom_util::copper_sets_conflict;
-use kinection_model::geom::segment_to_segment_distance;
-use kinection_model::{Point2D, Provenance, TrackSegment};
+use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
+use kinection_model::{deterministic_uuid, Point2D, Provenance, TrackSegment, Via};
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 /// Continuous Geometric Push-and-Shove (PNS):
 /// When `job_idx` cannot route conflict-free directly because 1..K unlocked peer solutions sit
@@ -45,7 +46,7 @@ pub(super) fn try_push_and_shove_route(
         congestion.stamp_branches(
             env.pgraph,
             job_idx,
-            (jobs[job_idx].width_mm + jobs[job_idx].clearance_mm) as f32,
+            jobs[job_idx].portal_pitch_mm,
             &desired_sol.branches,
         );
         solutions[job_idx] = Some(desired_sol);
@@ -65,7 +66,7 @@ pub(super) fn try_push_and_shove_route(
     congestion.stamp_branches(
         env.pgraph,
         job_idx,
-        (jobs[job_idx].width_mm + jobs[job_idx].clearance_mm) as f32,
+        jobs[job_idx].portal_pitch_mm,
         &desired_sol.branches,
     );
     solutions[job_idx] = Some(desired_sol);
@@ -147,8 +148,12 @@ fn shove_victims_recursive(
         if frozen.contains(&vj) {
             return false;
         }
-        // First try fast continuous lateral segment slide on `solutions[vj]`!
-        if try_lateral_segment_slide(env, jobs, solutions, vj, provenance, cfg.lock_routed) {
+        // First try fast continuous victim-via nudge and/or lateral segment slide on `solutions[vj]`!
+        let nudged_via =
+            try_continuous_via_nudge(env, jobs, solutions, vj, provenance, cfg.lock_routed);
+        let slid_seg =
+            try_lateral_segment_slide(env, jobs, solutions, vj, provenance, cfg.lock_routed);
+        if nudged_via || slid_seg {
             let next_victims = find_conflicting_peers(
                 env.board,
                 jobs,
@@ -159,9 +164,7 @@ fn shove_victims_recursive(
             if next_victims.is_empty() {
                 continue;
             }
-            if next_victims.iter().any(|nv| frozen.contains(nv)) {
-                // Fall through to full walkaround re-embed below
-            } else {
+            if !next_victims.iter().any(|nv| frozen.contains(nv)) {
                 frozen.insert(vj);
                 let sub_ok = shove_victims_recursive(
                     env,
@@ -206,7 +209,7 @@ fn shove_victims_recursive(
             congestion.stamp_branches(
                 env.pgraph,
                 vj,
-                (jobs[vj].width_mm + jobs[vj].clearance_mm) as f32,
+                jobs[vj].portal_pitch_mm,
                 &clean_sol.branches,
             );
             solutions[vj] = Some(clean_sol);
@@ -216,6 +219,276 @@ fn shove_victims_recursive(
         return false;
     }
 
+    true
+}
+
+/// Fast continuous via Push-and-Shove: nudges unlocked victim vias away from encroaching
+/// aggressor tracks/vias and re-bridges every incident track cleanly with 45° octilinear segments.
+fn try_continuous_via_nudge(
+    env: &ContinuousRouteEnv<'_>,
+    jobs: &[RouteJob],
+    solutions: &mut [Option<RoutedSolution>],
+    vj: usize,
+    provenance: &Provenance,
+    locked: bool,
+) -> bool {
+    let Some(orig_sol) = solutions[vj].clone() else {
+        return false;
+    };
+    if orig_sol.vias.is_empty() {
+        return false;
+    }
+    let v_job = &jobs[vj];
+    let corr = env.board.corridor_for_net(&v_job.net);
+
+    let mut agg_tracks: Vec<(TrackSegment, f64)> = Vec::new();
+    let mut agg_vias: Vec<(Via, f64)> = Vec::new();
+    for (oj, o_opt) in solutions.iter().enumerate() {
+        if oj == vj {
+            continue;
+        }
+        if let Some(osol) = o_opt {
+            if osol.bbox.expand(1.2).intersects(orig_sol.bbox) {
+                for t in &osol.tracks {
+                    agg_tracks.push((t.clone(), jobs[oj].clearance_mm));
+                }
+                for v in &osol.vias {
+                    agg_vias.push((v.clone(), jobs[oj].clearance_mm));
+                }
+            }
+        }
+    }
+    if agg_tracks.is_empty() && agg_vias.is_empty() {
+        return false;
+    }
+
+    let d45 = std::f64::consts::FRAC_1_SQRT_2;
+    let base_dirs = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (d45, d45),
+        (-d45, d45),
+        (d45, -d45),
+        (-d45, -d45),
+    ];
+
+    let mut new_vias = orig_sol.vias.clone();
+    let mut new_tracks = orig_sol.tracks.clone();
+    let mut any_nudged = false;
+    let mut seg_cnt = new_tracks.len() + 100;
+
+    for via in &mut new_vias {
+        let orig_pt = via.at;
+        let vr = via.diameter_mm * 0.5;
+        let dr = via.drill_mm * 0.5;
+
+        let mut worst_deficit = 0.0_f64;
+        let mut push_vec = (1.0_f64, 0.0_f64);
+
+        for (at, a_clr) in &agg_tracks {
+            if !env.board.via_spans_layer(via, &at.layer) {
+                continue;
+            }
+            let req = vr + at.width_mm * 0.5 + v_job.clearance_mm.max(*a_clr);
+            let (proj, _) = orig_pt.project_onto_segment(at.start, at.end);
+            let dist = orig_pt.dist(proj);
+            if dist < req - 1e-4 {
+                let def = req - dist + 0.04;
+                if def > worst_deficit {
+                    worst_deficit = def;
+                    let du = orig_pt.u - proj.u;
+                    let dv = orig_pt.v - proj.v;
+                    let dl = du.hypot(dv);
+                    if dl > 1e-5 {
+                        push_vec = (du / dl, dv / dl);
+                    } else {
+                        let sl = at.start.dist(at.end).max(1e-6);
+                        push_vec = (-(at.end.v - at.start.v) / sl, (at.end.u - at.start.u) / sl);
+                    }
+                }
+            }
+        }
+        for (av, a_clr) in &agg_vias {
+            let req_cu = vr + av.diameter_mm * 0.5 + v_job.clearance_mm.max(*a_clr);
+            let req_hole = dr + av.drill_mm * 0.5 + env.board.rules.min_hole_to_hole_mm;
+            let req = req_cu.max(req_hole);
+            let dist = orig_pt.dist(av.at);
+            if dist < req - 1e-4 {
+                let def = req - dist + 0.04;
+                if def > worst_deficit {
+                    worst_deficit = def;
+                    let du = orig_pt.u - av.at.u;
+                    let dv = orig_pt.v - av.at.v;
+                    let dl = du.hypot(dv);
+                    if dl > 1e-5 {
+                        push_vec = (du / dl, dv / dl);
+                    }
+                }
+            }
+        }
+
+        if worst_deficit <= 0.0 {
+            continue;
+        }
+
+        // Order candidate nudge directions prioritizing away from aggressor
+        let mut dirs = Vec::with_capacity(11);
+        dirs.push(push_vec);
+        dirs.push((
+            push_vec.0 * d45 - push_vec.1 * d45,
+            push_vec.0 * d45 + push_vec.1 * d45,
+        ));
+        dirs.push((
+            push_vec.0 * d45 + push_vec.1 * d45,
+            -push_vec.0 * d45 + push_vec.1 * d45,
+        ));
+        dirs.extend_from_slice(&base_dirs);
+
+        let mut nudged_this = false;
+        'cand_via: for extra in [0.04, 0.25, 0.55, 0.90] {
+            let r = worst_deficit + extra;
+            for &(du, dv) in &dirs {
+                let cand_pt = Point2D::new(orig_pt.u + du * r, orig_pt.v + dv * r).round4();
+                if !is_via_site_allowed_for_job(
+                    env.board,
+                    env.outline,
+                    env.all_pads,
+                    env.net_clr_map,
+                    &env.pgraph.mouth_lanes,
+                    env.fixed_tracks,
+                    env.fixed_vias,
+                    &v_job.net,
+                    v_job.net_id,
+                    v_job.width_mm,
+                    v_job.clearance_mm,
+                    via.diameter_mm,
+                    via.drill_mm,
+                    corr,
+                    cand_pt,
+                    false,
+                ) {
+                    continue;
+                }
+                // Check cand_pt clears all current aggressors
+                let clears_agg = agg_tracks.iter().all(|(at, a_clr)| {
+                    !env.board.via_spans_layer(via, &at.layer)
+                        || point_to_segment_distance(cand_pt, at.start, at.end)
+                            >= vr + at.width_mm * 0.5 + v_job.clearance_mm.max(*a_clr) - 1e-4
+                }) && agg_vias.iter().all(|(av, a_clr)| {
+                    let req = (vr + av.diameter_mm * 0.5 + v_job.clearance_mm.max(*a_clr))
+                        .max(dr + av.drill_mm * 0.5 + env.board.rules.min_hole_to_hole_mm);
+                    cand_pt.dist(av.at) >= req - 1e-4
+                });
+                if !clears_agg {
+                    continue;
+                }
+
+                // Re-bridge every track segment incident to `orig_pt` cleanly onto `cand_pt`!
+                let mut rebuilt: Vec<TrackSegment> = Vec::with_capacity(new_tracks.len() + 4);
+                let mut trial_cnt = seg_cnt;
+                let mut all_ok = true;
+                for seg in &new_tracks {
+                    let hits_start = seg.start.dist(orig_pt) < 1e-3;
+                    let hits_end = seg.end.dist(orig_pt) < 1e-3;
+                    if !hits_start && !hits_end {
+                        rebuilt.push(seg.clone());
+                        continue;
+                    }
+                    let Some(li) = env
+                        .pgraph
+                        .layers
+                        .iter()
+                        .position(|l| l.layer_name == seg.layer)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    let (p_from, p_to) = if hits_start && hits_end {
+                        (cand_pt, cand_pt)
+                    } else if hits_start {
+                        (cand_pt, seg.end)
+                    } else {
+                        (seg.start, cand_pt)
+                    };
+                    let [b0, b1] = two_octilinear_bridges(p_from, p_to);
+                    let mut picked_bridge = None;
+                    for br in [&b0, &b1] {
+                        let ok = br.windows(2).all(|w| {
+                            w[0].dist(w[1]) <= 1e-6
+                                || (env.is_segment_fixed_clean(
+                                    &v_job.net,
+                                    v_job.clearance_mm,
+                                    li,
+                                    seg.width_mm,
+                                    corr,
+                                    &v_job.pads,
+                                    w[0],
+                                    w[1],
+                                ) && !env.pgraph.mouth_lanes.iter().any(|lane| {
+                                    lane.net_id != v_job.net_id
+                                        && lane.segment_crosses_lane_with_width(
+                                            w[0],
+                                            w[1],
+                                            li,
+                                            seg.width_mm,
+                                        )
+                                }))
+                        });
+                        if ok {
+                            picked_bridge = Some(br);
+                            break;
+                        }
+                    }
+                    if let Some(br) = picked_bridge {
+                        emit_segments_into(
+                            &v_job.net,
+                            &seg.layer,
+                            seg.width_mm,
+                            provenance,
+                            locked,
+                            br,
+                            &mut trial_cnt,
+                            &mut rebuilt,
+                        );
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+
+                if all_ok {
+                    via.at = cand_pt;
+                    via.id = deterministic_uuid(&[
+                        "auto_via_nudge",
+                        &v_job.net,
+                        &format!("{:.4},{:.4}", cand_pt.u, cand_pt.v),
+                    ]);
+                    new_tracks = rebuilt;
+                    seg_cnt = trial_cnt;
+                    any_nudged = true;
+                    nudged_this = true;
+                    break 'cand_via;
+                }
+            }
+        }
+        if !nudged_this {
+            return false;
+        }
+    }
+
+    if !any_nudged {
+        return false;
+    }
+
+    let bbox = compute_copper_bbox(&new_tracks, &new_vias);
+    solutions[vj] = Some(RoutedSolution {
+        branches: orig_sol.branches,
+        tracks: new_tracks,
+        vias: new_vias,
+        bbox,
+    });
     true
 }
 
@@ -235,8 +508,9 @@ fn try_lateral_segment_slide(
     let v_job = &jobs[vj];
     let corr = env.board.corridor_for_net(&v_job.net);
 
-    // Collect interfering track segments from all other active solutions
+    // Collect interfering track segments AND vias from all other active solutions
     let mut aggressors: Vec<(TrackSegment, f64)> = Vec::new();
+    let mut agg_vias: Vec<(Via, f64)> = Vec::new();
     for (oj, o_opt) in solutions.iter().enumerate() {
         if oj == vj {
             continue;
@@ -246,10 +520,13 @@ fn try_lateral_segment_slide(
                 for t in &osol.tracks {
                     aggressors.push((t.clone(), jobs[oj].clearance_mm));
                 }
+                for v in &osol.vias {
+                    agg_vias.push((v.clone(), jobs[oj].clearance_mm));
+                }
             }
         }
     }
-    if aggressors.is_empty() {
+    if aggressors.is_empty() && agg_vias.is_empty() {
         return false;
     }
 
@@ -302,6 +579,26 @@ fn try_lateral_segment_slide(
                     let mid_s = seg.start.lerp(seg.end, 0.5 * (ta + tb));
                     let mid_a = agg.start.lerp(agg.end, 0.5);
                     let dot = (mid_s.u - mid_a.u) * nu + (mid_s.v - mid_a.v) * nv;
+                    push_sign = if dot >= 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        for (av, agg_clr) in &agg_vias {
+            if !env.board.via_spans_layer(av, &seg.layer) {
+                continue;
+            }
+            let req = (seg.width_mm + av.diameter_mm) * 0.5 + v_job.clearance_mm.max(*agg_clr);
+            let (proj, tv) = av.at.project_onto_segment(seg.start, seg.end);
+            let dist = av.at.dist(proj);
+            if dist < req - 1e-4 {
+                let margin_t = ((req + 0.35) / len).min(0.45);
+                t_conflict_lo = t_conflict_lo.min((tv - margin_t).max(0.0));
+                t_conflict_hi = t_conflict_hi.max((tv + margin_t).min(1.0));
+
+                let def = (req - dist) + 0.015;
+                if def > worst_deficit {
+                    worst_deficit = def;
+                    let dot = (proj.u - av.at.u) * nu + (proj.v - av.at.v) * nv;
                     push_sign = if dot >= 0.0 { 1.0 } else { -1.0 };
                 }
             }
@@ -385,7 +682,7 @@ fn try_lateral_segment_slide(
 
                 let all_fixed_ok = chain.windows(2).all(|w| {
                     w[0].dist(w[1]) <= 1e-6
-                        || env.is_segment_fixed_clean(
+                        || (env.is_segment_fixed_clean(
                             &v_job.net,
                             v_job.clearance_mm,
                             li,
@@ -394,7 +691,15 @@ fn try_lateral_segment_slide(
                             &v_job.pads,
                             w[0],
                             w[1],
-                        )
+                        ) && !env.pgraph.mouth_lanes.iter().any(|lane| {
+                            lane.net_id != v_job.net_id
+                                && lane.segment_crosses_lane_with_width(
+                                    w[0],
+                                    w[1],
+                                    li,
+                                    seg.width_mm,
+                                )
+                        }))
                 });
                 if all_fixed_ok {
                     emit_segments_into(
@@ -445,8 +750,12 @@ pub(super) fn prune_redundant_via_detours(
     committed: &[usize],
     cfg: &AutoRouteConfig,
     provenance: &Provenance,
+    deadline: Option<Instant>,
 ) {
     for &ji in committed {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let Some(cur_sol) = solutions[ji].clone() else {
             continue;
         };

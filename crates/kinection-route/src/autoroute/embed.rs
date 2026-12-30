@@ -192,14 +192,39 @@ impl<'a> ContinuousRouteEnv<'a> {
             return false;
         }
         if let Some(corr) = corridor {
-            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let pt = a.lerp(b, t);
-                if corr.cell_cost(lname, pt) < 0.0 {
-                    let on_own_pad = own_pads.iter().any(|p| {
-                        p.copper_layers.contains(lname) && dist_point_to_pad(pt, p) <= 0.45
+            let base_c = corr.layer_costs.get(lname).copied().unwrap_or(1.0);
+            let has_neg_reg = corr
+                .regions
+                .iter()
+                .any(|r| r.layer == *lname && r.cost < 0.0);
+            if base_c < 0.0 || has_neg_reg {
+                let seg_bb = Rect2D::new(a.u, a.v, b.u, b.v);
+                // Convex fast path: if both endpoints lie in the same positive region and no
+                // negative region intersects the segment bounding box, every interior point is legal.
+                let inside_positive_box = !corr
+                    .regions
+                    .iter()
+                    .any(|r| r.layer == *lname && r.cost < 0.0 && r.rect.intersects(seg_bb))
+                    && corr.regions.iter().any(|r| {
+                        r.layer == *lname
+                            && r.cost >= 0.0
+                            && r.rect.contains(a)
+                            && r.rect.contains(b)
                     });
-                    if !on_own_pad {
-                        return false;
+                if !inside_positive_box {
+                    let seg_len = a.dist(b);
+                    let steps = ((seg_len / 0.20).ceil() as usize).clamp(4, 256);
+                    for k in 0..=steps {
+                        let t = (k as f64) / (steps as f64);
+                        let pt = a.lerp(b, t);
+                        if corr.cell_cost(lname, pt) < 0.0 {
+                            let on_own_pad = own_pads.iter().any(|p| {
+                                p.copper_layers.contains(lname) && dist_point_to_pad(pt, p) <= 0.45
+                            });
+                            if !on_own_pad {
+                                return false;
+                            }
+                        }
                     }
                 }
             }
@@ -506,11 +531,30 @@ pub(super) fn embed_job_branches(
 
             let lname = &env.pgraph.layers[adj_run.layer].layer_name;
 
-            // 1. Emit start pad-axis escape stub if present
+            // 1. Emit start pad-axis escape stub if present (checking peer conflicts when forbidden!)
             if let Some(neck_w) = adj_run.start_escape_width {
                 if adj_run.start_anchor.dist(adj_run.start_launch) > 1e-5 {
                     let stub =
                         octilinearize_polyline(&[adj_run.start_anchor, adj_run.start_launch]);
+                    if forbid_peer_conflicts {
+                        for w in stub.windows(2) {
+                            if w[0].dist(w[1]) > 1e-6
+                                && count_segment_peer_conflicts(
+                                    env.board,
+                                    jobs,
+                                    solutions,
+                                    job_idx,
+                                    lname,
+                                    w[0],
+                                    w[1],
+                                    neck_w,
+                                    job.clearance_mm,
+                                ) > 0
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     emit_segments_into(
                         &job.net,
                         lname,
@@ -533,6 +577,7 @@ pub(super) fn embed_job_branches(
                     job.net_id,
                     job.width_mm,
                     job.clearance_mm,
+                    job.portal_pitch_mm as f64,
                     &adj_run,
                 );
 
@@ -561,10 +606,29 @@ pub(super) fn embed_job_branches(
                 );
             }
 
-            // 3. Emit end pad-axis escape stub if present
+            // 3. Emit end pad-axis escape stub if present (checking peer conflicts when forbidden!)
             if let Some(neck_w) = adj_run.end_escape_width {
                 if adj_run.end_launch.dist(adj_run.end_anchor) > 1e-5 {
                     let stub = octilinearize_polyline(&[adj_run.end_launch, adj_run.end_anchor]);
+                    if forbid_peer_conflicts {
+                        for w in stub.windows(2) {
+                            if w[0].dist(w[1]) > 1e-6
+                                && count_segment_peer_conflicts(
+                                    env.board,
+                                    jobs,
+                                    solutions,
+                                    job_idx,
+                                    lname,
+                                    w[0],
+                                    w[1],
+                                    neck_w,
+                                    job.clearance_mm,
+                                ) > 0
+                            {
+                                return None;
+                            }
+                        }
+                    }
                     emit_segments_into(
                         &job.net,
                         lname,
@@ -915,7 +979,10 @@ impl Eq for TangentHeapItem {}
 impl Ord for TangentHeapItem {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        other.f.total_cmp(&self.f)
+        other
+            .f
+            .total_cmp(&self.f)
+            .then_with(|| other.state.cmp(&self.state))
     }
 }
 impl PartialOrd for TangentHeapItem {
@@ -1138,7 +1205,7 @@ fn route_continuous_tangent_astar(
         if !sol.bbox.intersects(search_box) {
             continue;
         }
-        let p_clr = jobs[pj].clearance_mm;
+        let p_clr = jobs[pj].clearance_mm + job.skew_slack_mm.max(jobs[pj].skew_slack_mm);
         for ts in &sol.tracks {
             if &ts.layer == lname {
                 add_track_rails(ts, p_clr, &mut raw_wps);
@@ -1626,6 +1693,12 @@ pub(super) fn chamfer_90_corners(
             ) {
                 continue;
             }
+            if env.pgraph.mouth_lanes.iter().any(|lane| {
+                lane.net_id != job.net_id
+                    && lane.segment_crosses_lane_with_width(p1, p2, layer_idx, job.width_mm)
+            }) {
+                continue;
+            }
             if forbid_peer_conflicts
                 && count_segment_peer_conflicts(
                     env.board,
@@ -1747,6 +1820,7 @@ pub(super) fn widen_committed_power_trunks(
             }
             let len = a.dist(b);
             let t_cut = (2.4 / len).clamp(0.15, 0.45);
+            let mut did_split = false;
             for (p_split, widen_second) in [
                 (a.lerp(b, t_cut).round4(), true),
                 (a.lerp(b, 1.0 - t_cut).round4(), false),
@@ -1784,7 +1858,64 @@ pub(super) fn widen_committed_power_trunks(
                         provenance: orig.provenance,
                         locked: orig.locked,
                     });
+                    did_split = true;
                     break;
+                }
+            }
+            // 3-way split `[neck_a, wide_mid, neck_b]` when BOTH endpoints touch fine-pitch pads!
+            if !did_split && len >= 3.2 {
+                for neck_mm in [0.9, 1.4, 2.0, 2.4] {
+                    if neck_mm * 2.0 + 0.8 >= len {
+                        continue;
+                    }
+                    let t1 = (neck_mm / len).clamp(0.08, 0.42);
+                    let t2 = 1.0 - t1;
+                    let p1 = a.lerp(b, t1).round4();
+                    let p2 = a.lerp(b, t2).round4();
+                    if is_track_segment_clean(
+                        board,
+                        outline,
+                        all_pads,
+                        net_clr_map,
+                        &job.net,
+                        job.clearance_mm,
+                        &seg_layer,
+                        p1,
+                        p2,
+                        nom,
+                    ) {
+                        let orig = board.tracks[idx].clone();
+                        board.tracks[idx].end = p1;
+                        split_new.push(TrackSegment {
+                            id: deterministic_uuid(&[
+                                "auto_widen_mid",
+                                &orig.id,
+                                &format!("{:.4},{:.4}->{:.4},{:.4}", p1.u, p1.v, p2.u, p2.v),
+                            ]),
+                            net: orig.net.clone(),
+                            layer: orig.layer.clone(),
+                            width_mm: round4(nom),
+                            start: p1,
+                            end: p2,
+                            provenance: orig.provenance.clone(),
+                            locked: orig.locked,
+                        });
+                        split_new.push(TrackSegment {
+                            id: deterministic_uuid(&[
+                                "auto_widen_tail",
+                                &orig.id,
+                                &format!("{:.4},{:.4}->{:.4},{:.4}", p2.u, p2.v, b.u, b.v),
+                            ]),
+                            net: orig.net,
+                            layer: orig.layer,
+                            width_mm: orig.width_mm,
+                            start: p2,
+                            end: b,
+                            provenance: orig.provenance,
+                            locked: orig.locked,
+                        });
+                        break;
+                    }
                 }
             }
         }
