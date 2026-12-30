@@ -1,10 +1,10 @@
 use crate::geom::{
     is_octilinear, normalize_angle_deg, oriented_rect_polygon, point_in_polygon,
-    point_to_segment_distance, polygon_to_polygon_distance, round4, BoardFrame, Contour, Point2D,
-    Rect2D,
+    point_to_segment_distance, polygon_signed_area, polygon_to_polygon_distance, round4,
+    segment_to_segment_distance, BoardFrame, Contour, Point2D, Rect2D,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -492,7 +492,14 @@ impl FootprintDef {
             .courtyards
             .iter()
             .filter(|c| c.len() >= 3)
-            .max_by_key(|c| c.len())
+            .max_by(|a, b| {
+                let pa: Vec<Point2D> = a.iter().map(|&(x, y)| Point2D::new(x, y)).collect();
+                let pb: Vec<Point2D> = b.iter().map(|&(x, y)| Point2D::new(x, y)).collect();
+                polygon_signed_area(&pa)
+                    .abs()
+                    .total_cmp(&polygon_signed_area(&pb).abs())
+                    .then_with(|| a.len().cmp(&b.len()))
+            })
         {
             let mut ring = best.clone();
             if ring.len() >= 2 {
@@ -927,36 +934,140 @@ pub struct WorldPad {
 }
 
 impl WorldPad {
+    #[inline]
+    pub fn effective_size(&self) -> (f64, f64) {
+        let d = self.drill_mm.unwrap_or(0.0);
+        (self.size_w.max(d), self.size_h.max(d))
+    }
+
     pub fn polygon(&self) -> Vec<Point2D> {
-        oriented_rect_polygon(self.center, self.size_w, self.size_h, self.angle_deg)
+        let (w, h) = self.effective_size();
+        oriented_rect_polygon(self.center, w, h, self.angle_deg)
     }
 
     pub fn bbox(&self) -> Rect2D {
+        let (w, h) = self.effective_size();
         Rect2D::from_points(&self.polygon()).unwrap_or_else(|| {
             Rect2D::new(
-                self.center.u - self.size_w * 0.5,
-                self.center.v - self.size_h * 0.5,
-                self.center.u + self.size_w * 0.5,
-                self.center.v + self.size_h * 0.5,
+                self.center.u - w * 0.5,
+                self.center.v - h * 0.5,
+                self.center.u + w * 0.5,
+                self.center.v + h * 0.5,
             )
         })
+    }
+
+    /// Exact Euclidean distance from `pt` to this pad's physical copper/hole shape (0.0 if inside),
+    /// handling rotated `Circle`, stadium `Oval`, `RoundRect` (25% corner radius), and `Rect`/`Custom`.
+    #[inline]
+    pub fn dist_to_point(&self, pt: Point2D) -> f64 {
+        let loc = if self.angle_deg.abs() <= 1e-6 {
+            pt
+        } else {
+            pt.rotate_around(self.center, -self.angle_deg)
+        };
+        let (w, h) = self.effective_size();
+        let dx = (loc.u - self.center.u).abs();
+        let dy = (loc.v - self.center.v).abs();
+        match self.shape {
+            PadShape::Circle => {
+                let r = w.min(h) * 0.5;
+                (dx.hypot(dy) - r).max(0.0)
+            }
+            PadShape::Oval => {
+                let r = w.min(h) * 0.5;
+                let core_hw = (w * 0.5 - r).max(0.0);
+                let core_hh = (h * 0.5 - r).max(0.0);
+                let ex = (dx - core_hw).max(0.0);
+                let ey = (dy - core_hh).max(0.0);
+                (ex.hypot(ey) - r).max(0.0)
+            }
+            PadShape::RoundRect => {
+                let r = w.min(h) * 0.25;
+                let core_hw = (w * 0.5 - r).max(0.0);
+                let core_hh = (h * 0.5 - r).max(0.0);
+                let ex = (dx - core_hw).max(0.0);
+                let ey = (dy - core_hh).max(0.0);
+                (ex.hypot(ey) - r).max(0.0)
+            }
+            PadShape::Rect | PadShape::Custom => {
+                let ex = (dx - w * 0.5).max(0.0);
+                let ey = (dy - h * 0.5).max(0.0);
+                ex.hypot(ey)
+            }
+        }
+    }
+
+    /// Exact Euclidean distance from segment `(a..b)` to this pad's physical shape (0.0 if intersecting).
+    pub fn dist_to_segment(&self, a: Point2D, b: Point2D) -> f64 {
+        let (al, bl) = if self.angle_deg.abs() <= 1e-6 {
+            (a, b)
+        } else {
+            (
+                a.rotate_around(self.center, -self.angle_deg),
+                b.rotate_around(self.center, -self.angle_deg),
+            )
+        };
+        let (w, h) = self.effective_size();
+        let dist_seg_to_rect = |hw: f64, hh: f64| -> f64 {
+            let rect = Rect2D::new(
+                self.center.u - hw,
+                self.center.v - hh,
+                self.center.u + hw,
+                self.center.v + hh,
+            );
+            if rect.intersects_segment(al, bl) {
+                return 0.0;
+            }
+            let corners = [
+                Point2D::new(rect.u0, rect.v0),
+                Point2D::new(rect.u1, rect.v0),
+                Point2D::new(rect.u1, rect.v1),
+                Point2D::new(rect.u0, rect.v1),
+            ];
+            let mut best = rect.dist_to_point(al).min(rect.dist_to_point(bl));
+            for c in corners {
+                best = best.min(point_to_segment_distance(c, al, bl));
+            }
+            best
+        };
+        match self.shape {
+            PadShape::Circle => {
+                let r = w.min(h) * 0.5;
+                (point_to_segment_distance(self.center, al, bl) - r).max(0.0)
+            }
+            PadShape::Oval => {
+                let r = w.min(h) * 0.5;
+                let core_hw = (w * 0.5 - r).max(0.0);
+                let core_hh = (h * 0.5 - r).max(0.0);
+                let (s0, s1) = if core_hw >= core_hh {
+                    (
+                        Point2D::new(self.center.u - core_hw, self.center.v),
+                        Point2D::new(self.center.u + core_hw, self.center.v),
+                    )
+                } else {
+                    (
+                        Point2D::new(self.center.u, self.center.v - core_hh),
+                        Point2D::new(self.center.u, self.center.v + core_hh),
+                    )
+                };
+                (segment_to_segment_distance(al, bl, s0, s1) - r).max(0.0)
+            }
+            PadShape::RoundRect => {
+                let r = w.min(h) * 0.25;
+                let core_hw = (w * 0.5 - r).max(0.0);
+                let core_hh = (h * 0.5 - r).max(0.0);
+                (dist_seg_to_rect(core_hw, core_hh) - r).max(0.0)
+            }
+            PadShape::Rect | PadShape::Custom => dist_seg_to_rect(w * 0.5, h * 0.5),
+        }
     }
 
     pub fn touches_point_on_layer(&self, pt: Point2D, layer: &str, extra_tol: f64) -> bool {
         if !self.copper_layers.iter().any(|l| l == layer) {
             return false;
         }
-        // Transform `pt` into pad's local oriented frame
-        let rotated = pt.rotate_around(self.center, -self.angle_deg);
-        let dx = (rotated.u - self.center.u).abs();
-        let dy = (rotated.v - self.center.v).abs();
-        match self.shape {
-            PadShape::Circle => {
-                let r = self.size_w.min(self.size_h) * 0.5 + extra_tol;
-                dx.hypot(dy) <= r
-            }
-            _ => dx <= self.size_w * 0.5 + extra_tol && dy <= self.size_h * 0.5 + extra_tol,
-        }
+        self.dist_to_point(pt) <= extra_tol
     }
 
     pub fn overlaps_copper(&self, other: &Self) -> bool {
@@ -972,16 +1083,20 @@ impl WorldPad {
         }
         match (self.shape, other.shape) {
             (PadShape::Circle, PadShape::Circle) => {
-                let r1 = self.size_w.min(self.size_h) * 0.5;
-                let r2 = other.size_w.min(other.size_h) * 0.5;
+                let (w1, h1) = self.effective_size();
+                let (w2, h2) = other.effective_size();
+                let r1 = w1.min(h1) * 0.5;
+                let r2 = w2.min(h2) * 0.5;
                 self.center.dist(other.center) <= r1 + r2 + 1e-3
             }
             (PadShape::Circle, _) => {
-                let r1 = self.size_w.min(self.size_h) * 0.5;
+                let (w1, h1) = self.effective_size();
+                let r1 = w1.min(h1) * 0.5;
                 other.touches_point_on_layer(self.center, layer, r1 + 1e-3)
             }
             (_, PadShape::Circle) => {
-                let r2 = other.size_w.min(other.size_h) * 0.5;
+                let (w2, h2) = other.effective_size();
+                let r2 = w2.min(h2) * 0.5;
                 self.touches_point_on_layer(other.center, layer, r2 + 1e-3)
             }
             _ => polygon_to_polygon_distance(&self.polygon(), &other.polygon()) <= 1e-3,
@@ -1080,6 +1195,12 @@ impl BoardState {
             via.at = via.at.round4();
             via.diameter_mm = round4(via.diameter_mm);
             via.drill_mm = round4(via.drill_mm);
+        }
+        for blk in self.blocks.values_mut() {
+            blk.anchor = blk.anchor.round4();
+            blk.rot_deg = normalize_angle_deg(blk.rot_deg);
+            blk.members.sort();
+            blk.members.dedup();
         }
     }
 
@@ -1441,27 +1562,21 @@ impl BoardState {
             }
         }
 
-        // 1. Pads <-> Segments
+        // 1. Pads <-> Segments & Pads <-> Vias & Pads <-> Zones
         for (pi, pad) in net_pads.iter().enumerate() {
             for (si, seg) in segs.iter().enumerate() {
-                if pad.touches_point_on_layer(seg.start, &seg.layer, seg.width_mm * 0.5 + touch_tol)
-                    || pad.touches_point_on_layer(
-                        seg.end,
-                        &seg.layer,
-                        seg.width_mm * 0.5 + touch_tol,
-                    )
-                    || (pad.copper_layers.contains(&seg.layer)
-                        && point_to_segment_distance(pad.center, seg.start, seg.end)
-                            <= pad.size_w.min(pad.size_h) * 0.5 + seg.width_mm * 0.5 + touch_tol)
+                if pad.copper_layers.contains(&seg.layer)
+                    && pad.dist_to_segment(seg.start, seg.end) <= seg.width_mm * 0.5 + touch_tol
                 {
                     uf.union(pi, p_len + si);
                 }
             }
             for (vi, via) in vias.iter().enumerate() {
-                if (pad.copper_layers.contains(&via.layers.0)
-                    || pad.copper_layers.contains(&via.layers.1))
-                    && pad.center.dist(via.at)
-                        <= pad.size_w.max(pad.size_h) * 0.5 + via.diameter_mm * 0.5 + touch_tol
+                if pad
+                    .copper_layers
+                    .iter()
+                    .any(|l| self.via_spans_layer(via, l))
+                    && pad.dist_to_point(via.at) <= via.diameter_mm * 0.5 + touch_tol
                 {
                     uf.union(pi, p_len + s_len + vi);
                 }
@@ -1475,16 +1590,17 @@ impl BoardState {
             }
         }
 
-        // 2. Segments <-> Segments (same layer, touching endpoints or T-junction)
+        // 2. Segments <-> Segments (same layer, touching endpoints, T-junctions, or X-crossings)
         for i in 0..s_len {
             for j in (i + 1)..s_len {
                 if segs[i].layer == segs[j].layer {
                     let tol = (segs[i].width_mm + segs[j].width_mm) * 0.5 + touch_tol;
-                    if point_to_segment_distance(segs[i].start, segs[j].start, segs[j].end) <= tol
-                        || point_to_segment_distance(segs[i].end, segs[j].start, segs[j].end) <= tol
-                        || point_to_segment_distance(segs[j].start, segs[i].start, segs[i].end)
-                            <= tol
-                        || point_to_segment_distance(segs[j].end, segs[i].start, segs[i].end) <= tol
+                    if segment_to_segment_distance(
+                        segs[i].start,
+                        segs[i].end,
+                        segs[j].start,
+                        segs[j].end,
+                    ) <= tol
                     {
                         uf.union(p_len + i, p_len + j);
                     }
@@ -1530,17 +1646,28 @@ impl BoardState {
             }
         }
 
-        // Group placed pads by connected component
-        let mut clusters_map: HashMap<usize, Vec<WorldPad>> = HashMap::new();
+        // Group placed pads by connected component deterministically (including duplicate pad numbers)
+        let mut clusters_map: BTreeMap<usize, Vec<WorldPad>> = BTreeMap::new();
         for (pi, pad) in net_pads.iter().enumerate() {
             let root = uf.find(pi);
             clusters_map.entry(root).or_default().push(pad.clone());
         }
         let mut pad_clusters: Vec<Vec<WorldPad>> = clusters_map.into_values().collect();
+        for cl in &mut pad_clusters {
+            cl.sort_by(|a, b| {
+                a.component_path
+                    .cmp(&b.component_path)
+                    .then_with(|| a.pad_number.cmp(&b.pad_number))
+                    .then_with(|| a.center.u.total_cmp(&b.center.u))
+                    .then_with(|| a.center.v.total_cmp(&b.center.v))
+            });
+        }
         pad_clusters.sort_by(|a, b| {
             a[0].component_path
                 .cmp(&b[0].component_path)
                 .then_with(|| a[0].pad_number.cmp(&b[0].pad_number))
+                .then_with(|| a[0].center.u.total_cmp(&b[0].center.u))
+                .then_with(|| a[0].center.v.total_cmp(&b[0].center.v))
         });
 
         // Dangling segments: endpoint touches neither another segment, nor a pad, nor a via, nor a zone

@@ -4,7 +4,7 @@
 //! and exact `i128` geometric predicates (`orient2d`, `incircle`) so collinear pad rows,
 //! cocircular grids, and tight PCB clearances never suffer floating-point degeneracy.
 
-use crate::geom::{round4, Point2D, Rect2D};
+use crate::geom::{round4, Point2D};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Fixed-point coordinate scale (`10,000 units = 1.0 mm`, i.e. `0.1 µm` resolution).
@@ -41,8 +41,8 @@ impl FixedPt {
 
     #[inline]
     pub fn dist_sq_i128(self, other: Self) -> i128 {
-        let dx = (self.x - other.x) as i128;
-        let dy = (self.y - other.y) as i128;
+        let dx = (self.x as i128) - (other.x as i128);
+        let dy = (self.y as i128) - (other.y as i128);
         dx * dx + dy * dy
     }
 }
@@ -53,10 +53,10 @@ impl FixedPt {
 /// - `== 0`: `(a, b, c)` are strictly collinear
 #[inline]
 pub fn orient2d_fixed(a: FixedPt, b: FixedPt, c: FixedPt) -> i128 {
-    let abx = (b.x - a.x) as i128;
-    let aby = (b.y - a.y) as i128;
-    let acx = (c.x - a.x) as i128;
-    let acy = (c.y - a.y) as i128;
+    let abx = (b.x as i128) - (a.x as i128);
+    let aby = (b.y as i128) - (a.y as i128);
+    let acx = (c.x as i128) - (a.x as i128);
+    let acy = (c.y as i128) - (a.y as i128);
     abx * acy - aby * acx
 }
 
@@ -66,12 +66,12 @@ pub fn orient2d_fixed(a: FixedPt, b: FixedPt, c: FixedPt) -> i128 {
 /// - `< 0`: `d` lies strictly outside the circumcircle of `(a, b, c)`
 #[inline]
 pub fn incircle_fixed(a: FixedPt, b: FixedPt, c: FixedPt, d: FixedPt) -> i128 {
-    let adx = (a.x - d.x) as i128;
-    let ady = (a.y - d.y) as i128;
-    let bdx = (b.x - d.x) as i128;
-    let bdy = (b.y - d.y) as i128;
-    let cdx = (c.x - d.x) as i128;
-    let cdy = (c.y - d.y) as i128;
+    let adx = (a.x as i128) - (d.x as i128);
+    let ady = (a.y as i128) - (d.y as i128);
+    let bdx = (b.x as i128) - (d.x as i128);
+    let bdy = (b.y as i128) - (d.y as i128);
+    let cdx = (c.x as i128) - (d.x as i128);
+    let cdy = (c.y as i128) - (d.y as i128);
 
     let ab_det = adx * bdy - bdx * ady;
     let bc_det = bdx * cdy - cdx * bdy;
@@ -184,9 +184,45 @@ pub struct CdtMesh {
 }
 
 impl CdtMesh {
-    /// Locate the triangle containing `pt` (`None` if outside the convex hull).
+    /// Locate a triangle containing `pt` (`None` if outside the convex hull), preferring
+    /// strictly interior containment before shared-edge/vertex boundary hits.
     pub fn locate_triangle(&self, pt: Point2D) -> Option<usize> {
+        self.locate_triangle_matching(pt, |_| true)
+    }
+
+    /// Locate a triangle containing `pt` that satisfies `pred(tri_idx)`, preferring strictly
+    /// interior containment before shared-edge/vertex hits.
+    pub fn locate_triangle_matching<F: Fn(usize) -> bool>(
+        &self,
+        pt: Point2D,
+        pred: F,
+    ) -> Option<usize> {
         let fp = FixedPt::from_point(pt);
+        let mut boundary_hit = None;
+        for (ti, tri) in self.triangles.iter().enumerate() {
+            if !pred(ti) {
+                continue;
+            }
+            let a = self.vertices[tri.v[0]].fixed;
+            let b = self.vertices[tri.v[1]].fixed;
+            let c = self.vertices[tri.v[2]].fixed;
+            let o0 = orient2d_fixed(a, b, fp);
+            let o1 = orient2d_fixed(b, c, fp);
+            let o2 = orient2d_fixed(c, a, fp);
+            if o0 > 0 && o1 > 0 && o2 > 0 {
+                return Some(ti);
+            }
+            if o0 >= 0 && o1 >= 0 && o2 >= 0 && boundary_hit.is_none() {
+                boundary_hit = Some(ti);
+            }
+        }
+        boundary_hit
+    }
+
+    /// Return all triangles containing `pt` (including every triangle incident to a shared edge or vertex).
+    pub fn triangles_at_point(&self, pt: Point2D) -> Vec<usize> {
+        let fp = FixedPt::from_point(pt);
+        let mut out = Vec::new();
         for (ti, tri) in self.triangles.iter().enumerate() {
             let a = self.vertices[tri.v[0]].fixed;
             let b = self.vertices[tri.v[1]].fixed;
@@ -195,10 +231,10 @@ impl CdtMesh {
                 && orient2d_fixed(b, c, fp) >= 0
                 && orient2d_fixed(c, a, fp) >= 0
             {
-                return Some(ti);
+                out.push(ti);
             }
         }
-        None
+        out
     }
 
     /// Return the portal segment endpoints `(left, right)` oriented as seen when crossing
@@ -300,7 +336,7 @@ fn condition_pslg(
         .collect();
 
     // Pass 1: Resolve proper interior crossings between constraint segments (bounded iterations).
-    for _round in 0..4 {
+    for _round in 0..12 {
         let mut splits: Vec<Vec<FixedPt>> = vec![Vec::new(); segs.len()];
         let mut any_cross = false;
         for i in 0..segs.len() {
@@ -319,7 +355,21 @@ fn condition_pslg(
                     continue;
                 }
                 if let Some(ip) = proper_intersection_point_fixed(a0, a1, b0, b1) {
-                    point_tags.entry(ip).or_default();
+                    // Propagate obstacle tags from both intersecting parent segments onto the split vertex.
+                    let mut inherited: Vec<u32> = Vec::new();
+                    for parent_pt in [a0, a1, b0, b1] {
+                        if let Some(ts) = point_tags.get(&parent_pt) {
+                            for &t in ts {
+                                if !inherited.contains(&t) {
+                                    inherited.push(t);
+                                }
+                            }
+                        }
+                    }
+                    let dst_tags = point_tags.entry(ip).or_default();
+                    for t in inherited {
+                        dst_tags.insert(t);
+                    }
                     if ip != a0 && ip != a1 {
                         splits[i].push(ip);
                         any_cross = true;
@@ -485,7 +535,12 @@ fn flip_shared_edge(
     Some((a, d))
 }
 
-fn legalize_delaunay(tris: &mut [WorkTri], all_pts: &[FixedPt], stack: &mut Vec<(usize, u8)>) {
+fn legalize_delaunay(
+    tris: &mut [WorkTri],
+    all_pts: &[FixedPt],
+    real_vert_count: usize,
+    stack: &mut Vec<(usize, u8)>,
+) {
     while let Some((t1, e1)) = stack.pop() {
         let e1u = e1 as usize;
         if !tris[t1].alive || tris[t1].constrained[e1u] {
@@ -500,15 +555,28 @@ fn legalize_delaunay(tris: &mut [WorkTri], all_pts: &[FixedPt], stack: &mut Vec<
         let a = tris[t1].v[(e1u + 2) % 3];
         let d = tris[t2].v[(e2u + 2) % 3];
 
+        // Exact symbolic-infinity Delaunay rule for super-triangle vertices (`>= real_vert_count`):
+        // - Never replace a real edge `(b, c)` with a super-triangle diagonal `(a, d)`.
+        // - Always replace a super-triangle edge `(b, c)` with a real convex-hull diagonal `(a, d)`.
+        let bc_real = b < real_vert_count && c < real_vert_count;
+        let ad_real = a < real_vert_count && d < real_vert_count;
+        if bc_real && !ad_real {
+            continue;
+        }
+
         if orient2d_fixed(all_pts[a], all_pts[b], all_pts[d]) <= 0
             || orient2d_fixed(all_pts[d], all_pts[c], all_pts[a]) <= 0
         {
             continue;
         }
 
-        if incircle_fixed(all_pts[a], all_pts[b], all_pts[c], all_pts[d]) > 0
-            && flip_shared_edge(tris, all_pts, t1, e1).is_some()
-        {
+        let should_flip = if !bc_real && ad_real {
+            true
+        } else {
+            incircle_fixed(all_pts[a], all_pts[b], all_pts[c], all_pts[d]) > 0
+        };
+
+        if should_flip && flip_shared_edge(tris, all_pts, t1, e1).is_some() {
             // After flip: `t1 = [a, b, d]` (edge 1 is `b -> d`) and `t2 = [d, c, a]` (edge 0 is `d -> c`).
             stack.push((t1, 1));
             stack.push((t2, 0));
@@ -592,12 +660,12 @@ fn triangulate_pslg(
     }
 
     let span = (max_x - min_x).max(max_y - min_y).max(500_000); // >= 50 mm
-    let mid_x = (min_x + max_x) / 2;
-    let mid_y = (min_y + max_y) / 2;
+    let mid_x = min_x + (max_x - min_x) / 2;
+    let mid_y = min_y + (max_y - min_y) / 2;
     // Super-triangle vertices `n, n+1, n+2` in strict CCW order
-    all_pts.push(FixedPt::new(mid_x - 4 * span, mid_y - 3 * span));
-    all_pts.push(FixedPt::new(mid_x + 4 * span, mid_y - 3 * span));
-    all_pts.push(FixedPt::new(mid_x, mid_y + 5 * span));
+    all_pts.push(FixedPt::new(mid_x - 6 * span, mid_y - 4 * span));
+    all_pts.push(FixedPt::new(mid_x + 6 * span, mid_y - 4 * span));
+    all_pts.push(FixedPt::new(mid_x, mid_y + 7 * span));
 
     let mut tris = Vec::with_capacity(2 * n + 8);
     tris.push(WorkTri {
@@ -683,7 +751,7 @@ fn triangulate_pslg(
                 legalize_stack.push((t2, 2));
                 legalize_stack.push((t3, 2));
                 legalize_stack.push((t4, 0));
-                legalize_delaunay(&mut tris, &all_pts, &mut legalize_stack);
+                legalize_delaunay(&mut tris, &all_pts, n, &mut legalize_stack);
             } else {
                 // Hull boundary edge split into 2 triangles: `ti = [a, v0, vi]`, `t3 = [a, vi, v1]`
                 let t3 = tris.len();
@@ -704,7 +772,7 @@ fn triangulate_pslg(
                 last_tri = ti;
                 legalize_stack.push((ti, 0));
                 legalize_stack.push((t3, 2));
-                legalize_delaunay(&mut tris, &all_pts, &mut legalize_stack);
+                legalize_delaunay(&mut tris, &all_pts, n, &mut legalize_stack);
             }
         } else {
             // Strictly inside triangle `ti = [v0, v1, v2]` -> split into 3 CCW triangles
@@ -742,7 +810,7 @@ fn triangulate_pslg(
             legalize_stack.push((ti, 0));
             legalize_stack.push((t_b, 0));
             legalize_stack.push((t_c, 0));
-            legalize_delaunay(&mut tris, &all_pts, &mut legalize_stack);
+            legalize_delaunay(&mut tris, &all_pts, n, &mut legalize_stack);
         }
     }
 
@@ -762,6 +830,7 @@ fn triangulate_pslg(
                 &mut tris,
                 &mut vert_tris,
                 &all_pts,
+                n,
                 u,
                 v,
                 &mut legalize_stack,
@@ -832,10 +901,8 @@ fn triangulate_pslg(
         let p0 = vertices[tri.v[0]].pt;
         let p1 = vertices[tri.v[1]].pt;
         let p2 = vertices[tri.v[2]].pt;
-        let centroid = Point2D::new(
-            round4((p0.u + p1.u + p2.u) / 3.0),
-            round4((p0.v + p1.v + p2.v) / 3.0),
-        );
+        // Keep exact f64 barycenter so sliver triangles along boundaries do not snap onto Edge.Cuts.
+        let centroid = Point2D::new((p0.u + p1.u + p2.u) / 3.0, (p0.v + p1.v + p2.v) / 3.0);
 
         out_tris.push(CdtTriangle {
             v: tri.v,
@@ -906,6 +973,7 @@ fn enforce_constraint_edge(
     tris: &mut [WorkTri],
     vert_tris: &mut [Vec<usize>],
     all_pts: &[FixedPt],
+    real_vert_count: usize,
     u: usize,
     v: usize,
     _stack: &mut Vec<(usize, u8)>,
@@ -1017,13 +1085,14 @@ fn enforce_constraint_edge(
         mark_edge_constrained(tris, ti, ei);
     }
 
-    // Restore Delaunay condition on newly flipped non-constrained edges
+    // Restore Delaunay condition on newly flipped non-constrained edges (updating flipped edge keys in-place)
     let mut changed = true;
     let mut guard = 0usize;
     while changed && guard < 16 {
         changed = false;
         guard += 1;
-        for &(x, y) in &new_edges {
+        for edge_slot in &mut new_edges {
+            let (x, y) = *edge_slot;
             let Some((t1, e1)) = find_tri_edge(tris, vert_tris, x, y) else {
                 continue;
             };
@@ -1037,11 +1106,19 @@ fn enforce_constraint_edge(
             let c = tris[t1].v[(e1 as usize + 1) % 3];
             let a = tris[t1].v[(e1 as usize + 2) % 3];
             let d = tris[t2].v[(e2 as usize + 2) % 3];
-            if incircle_fixed(all_pts[a], all_pts[b], all_pts[c], all_pts[d]) > 0
-                && flip_shared_edge(tris, all_pts, t1, e1).is_some()
+            if d >= real_vert_count
+                && a < real_vert_count
+                && b < real_vert_count
+                && c < real_vert_count
             {
-                update_vert_tris_on_flip(vert_tris, t1, t2, b, c, a, d);
-                changed = true;
+                continue;
+            }
+            if incircle_fixed(all_pts[a], all_pts[b], all_pts[c], all_pts[d]) > 0 {
+                if let Some((fa, fd)) = flip_shared_edge(tris, all_pts, t1, e1) {
+                    update_vert_tris_on_flip(vert_tris, t1, t2, b, c, a, d);
+                    *edge_slot = if fa < fd { (fa, fd) } else { (fd, fa) };
+                    changed = true;
+                }
             }
         }
     }
@@ -1085,8 +1162,7 @@ pub fn funnel_shortest_path(
 
         // 1. Update right funnel leg
         if cross_2d_f64(apex, portal_right, new_right) >= -1e-12 {
-            if apex.dist(portal_right) <= 1e-9
-                || cross_2d_f64(apex, portal_left, new_right) <= 1e-12
+            if apex.dist(portal_left) <= 1e-9 || cross_2d_f64(apex, portal_left, new_right) <= 1e-12
             {
                 portal_right = new_right;
                 right_idx = i;
@@ -1108,7 +1184,7 @@ pub fn funnel_shortest_path(
 
         // 2. Update left funnel leg
         if cross_2d_f64(apex, portal_left, new_left) <= 1e-12 {
-            if apex.dist(portal_left) <= 1e-9
+            if apex.dist(portal_right) <= 1e-9
                 || cross_2d_f64(apex, portal_right, new_left) >= -1e-12
             {
                 portal_left = new_left;
@@ -1135,7 +1211,6 @@ pub fn funnel_shortest_path(
     if path.last().is_none_or(|p| p.dist(goal) > 1e-7) {
         path.push(goal);
     }
-    let _ = Rect2D::default();
     path
 }
 
@@ -1254,6 +1329,61 @@ mod tests {
                 Point2D::new(7.0, 4.0),
                 Point2D::new(10.0, 0.0),
             ]
+        );
+
+        // 3. Degenerate initial right leg at apex must NOT invert funnel cone:
+        //    (7, 11) is strictly left of (5, 5)->(8, 10), so the taut path must wrap (8, 10) then (7, 11).
+        assert_eq!(
+            funnel_shortest_path(
+                Point2D::new(5.0, 5.0),
+                Point2D::new(8.5, 11.0),
+                &[
+                    (Point2D::new(8.0, 10.0), Point2D::new(5.0, 5.0)),
+                    (Point2D::new(6.0, 12.0), Point2D::new(7.0, 11.0)),
+                ],
+            ),
+            vec![
+                Point2D::new(5.0, 5.0),
+                Point2D::new(8.0, 10.0),
+                Point2D::new(7.0, 11.0),
+                Point2D::new(8.5, 11.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cdt_preserves_skinny_convex_hull_and_crossing_tags() {
+        // Skinny hull triangle near top edge must not be dented by finite super-triangle
+        let mut b = CdtBuilder::new();
+        for pt in [
+            Point2D::new(0.0, 0.0),
+            Point2D::new(50.0, 0.0),
+            Point2D::new(50.0, 50.0),
+            Point2D::new(0.0, 50.0),
+            Point2D::new(25.0, 49.0),
+        ] {
+            b.add_point(pt, 1);
+        }
+        let mesh = b.build();
+        assert!(
+            mesh.locate_triangle(Point2D::new(25.0, 49.5)).is_some(),
+            "Convex hull near top chord must not be dented by super-triangle"
+        );
+
+        // Intersecting constraint segments must propagate parent obstacle tags onto the split vertex
+        let mut b2 = CdtBuilder::new();
+        b2.add_constraint_segment(Point2D::new(0.0, 0.0), Point2D::new(10.0, 10.0), 77, 10);
+        b2.add_constraint_segment(Point2D::new(0.0, 10.0), Point2D::new(10.0, 0.0), 88, 20);
+        let mesh2 = b2.build();
+        let center_v = mesh2
+            .vertices
+            .iter()
+            .find(|v| v.pt.dist(Point2D::new(5.0, 5.0)) < 1e-3)
+            .expect("intersection vertex at (5, 5)");
+        assert!(
+            center_v.tags.contains(&77) && center_v.tags.contains(&88),
+            "Intersection split vertex must inherit both parent vertex tags, got {:?}",
+            center_v.tags
         );
     }
 }

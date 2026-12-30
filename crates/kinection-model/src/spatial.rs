@@ -2,7 +2,6 @@
 //! Minkowski envelope construction shared by `kinection-place` and `kinection-route`.
 
 use crate::geom::{polygon_signed_area, round4, Point2D, Rect2D};
-use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 struct BvhNode {
@@ -152,7 +151,10 @@ pub struct SpatialGrid2D {
 impl SpatialGrid2D {
     pub fn new(bounds: Rect2D, cell_size_mm: f64, item_capacity: usize) -> Self {
         let b = bounds.normalized().expand(2.0);
-        let cell = cell_size_mm.max(0.5);
+        let cell = cell_size_mm
+            .max(0.5)
+            .max(b.width() / 256.0)
+            .max(b.height() / 256.0);
         let cols = ((b.width() / cell).ceil() as usize).clamp(1, 256);
         let rows = ((b.height() / cell).ceil() as usize).clamp(1, 256);
         Self {
@@ -214,12 +216,13 @@ impl SpatialGrid2D {
         self.item_spans[id] = Some(new_span);
     }
 
-    /// Collect unique candidate IDs overlapping the grid bins of `query`.
+    /// Collect unique candidate IDs overlapping the grid bins of `query` in deterministic ascending order.
     pub fn query_candidates(&self, query: Rect2D, out: &mut Vec<usize>) {
         out.clear();
         let (x0, y0, x1, y1) = self.span_for(query);
         if x0 == x1 && y0 == y1 {
             out.extend_from_slice(&self.bins[y0 * self.cols + x0]);
+            out.sort_unstable();
             return;
         }
         for iy in y0..=y1 {
@@ -286,25 +289,134 @@ pub fn offset_polygon_outward(poly: &[Point2D], margin: f64) -> Vec<Point2D> {
         let denom = t0.0 * t1.1 - t0.1 * t1.0;
 
         if denom.abs() <= 1e-6 {
-            out.push(p0.lerp(p1, 0.5));
+            let dot = t0.0 * t1.0 + t0.1 * t1.1;
+            if dot < 0.0 {
+                // 180-degree collinear hairpin reversal: emit both shifted endpoints instead of collapsing to `v`.
+                out.push(p0);
+                out.push(p1);
+            } else {
+                out.push(p0.lerp(p1, 0.5));
+            }
             continue;
         }
 
-        // Convex corner when `denom > 0` (for `margin > 0`); intersect shifted lines
+        // Intersect adjacent shifted edge lines
         let dp = (p1.u - p0.u, p1.v - p0.v);
         let s = (dp.0 * t1.1 - dp.1 * t1.0) / denom;
         let miter = Point2D::new(p0.u + t0.0 * s, p0.v + t0.1 * s);
 
-        if margin > 0.0 && denom > 0.0 && miter.dist(v) > miter_limit {
-            // Bevel sharp convex corner so clearance stays tight and clean
+        let is_outer_corner = (margin > 0.0 && denom > 0.0) || (margin < 0.0 && denom < 0.0);
+        let dist_v = miter.dist(v);
+        if is_outer_corner && dist_v > miter_limit {
+            // Bevel sharp convex (or inward-reflex) corner so clearance stays tight and clean
             out.push(p0);
             out.push(p1);
+        } else if !is_outer_corner && dist_v > miter_limit {
+            // Clamp acute reflex-corner miter so it never shoots an unbounded spike across the polygon
+            let scale = miter_limit / dist_v.max(1e-9);
+            out.push(Point2D::new(
+                v.u + (miter.u - v.u) * scale,
+                v.v + (miter.v - v.v) * scale,
+            ));
         } else {
             out.push(miter);
         }
     }
-    let _ = BTreeSet::<usize>::new();
+
+    // Clip local self-intersecting reflex notch loops (e.g., narrow U-notches narrower than `2 * margin`)
+    // so even-odd `point_in_polygon` never creates interior phantom holes.
+    clip_local_self_intersections(&mut out);
     out
+}
+
+fn non_adjacent_seg_intersection(
+    a0: Point2D,
+    a1: Point2D,
+    b0: Point2D,
+    b1: Point2D,
+) -> Option<Point2D> {
+    let rx = a1.u - a0.u;
+    let ry = a1.v - a0.v;
+    let sx = b1.u - b0.u;
+    let sy = b1.v - b0.v;
+    let denom = rx * sy - ry * sx;
+    if denom.abs() <= 1e-10 {
+        return None;
+    }
+    let qpx = b0.u - a0.u;
+    let qpy = b0.v - a0.v;
+    let t = (qpx * sy - qpy * sx) / denom;
+    let u = (qpx * ry - qpy * rx) / denom;
+    if (-1e-6..=1.0 + 1e-6).contains(&t) && (-1e-6..=1.0 + 1e-6).contains(&u) {
+        Some(Point2D::new(
+            a0.u + t.clamp(0.0, 1.0) * rx,
+            a0.v + t.clamp(0.0, 1.0) * ry,
+        ))
+    } else {
+        None
+    }
+}
+
+fn clip_local_self_intersections(ring: &mut Vec<Point2D>) {
+    for _pass in 0..16 {
+        let n = ring.len();
+        if n < 4 {
+            break;
+        }
+        let mut found: Option<(usize, usize, Point2D)> = None;
+        'outer: for i in 0..n {
+            let a0 = ring[i];
+            let a1 = ring[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let b0 = ring[j];
+                let b1 = ring[(j + 1) % n];
+                if let Some(ip) = non_adjacent_seg_intersection(a0, a1, b0, b1) {
+                    found = Some((i, j, ip));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j, ip)) = found else {
+            break;
+        };
+        let push_dedup = |dst: &mut Vec<Point2D>, pt: Point2D| {
+            if dst.last().is_none_or(|p| p.dist(pt) > 1e-6) {
+                dst.push(pt);
+            }
+        };
+        // Build the two candidate closed loops split at `ip` and keep the larger positive-area loop.
+        let mut loop_a = Vec::with_capacity(n);
+        for &pt in &ring[..=i] {
+            push_dedup(&mut loop_a, pt);
+        }
+        push_dedup(&mut loop_a, ip);
+        for &pt in &ring[(j + 1)..] {
+            push_dedup(&mut loop_a, pt);
+        }
+        if loop_a.len() >= 2 && loop_a[0].dist(*loop_a.last().unwrap()) <= 1e-6 {
+            loop_a.pop();
+        }
+
+        let mut loop_b = Vec::with_capacity(n);
+        push_dedup(&mut loop_b, ip);
+        for &pt in &ring[(i + 1)..=j] {
+            push_dedup(&mut loop_b, pt);
+        }
+        if loop_b.len() >= 2 && loop_b[0].dist(*loop_b.last().unwrap()) <= 1e-6 {
+            loop_b.pop();
+        }
+
+        let area_a = polygon_signed_area(&loop_a);
+        let area_b = polygon_signed_area(&loop_b);
+        let next = if area_a >= area_b { loop_a } else { loop_b };
+        if next.len() >= n {
+            break;
+        }
+        *ring = next;
+    }
 }
 
 /// Exact circumscribed regular octilinear octagon around `center` with apothem `radius`
@@ -382,5 +494,33 @@ mod tests {
             (d - 1.0).abs() < 1e-3,
             "Octagon apothem expected 1.0, got {d}"
         );
+
+        // Narrow U-notch (width 0.6 mm < 2 * margin 0.5 mm) must not self-intersect into an interior hole
+        let u_notch = vec![
+            Point2D::new(0.0, 0.0),
+            Point2D::new(10.0, 0.0),
+            Point2D::new(10.0, 10.0),
+            Point2D::new(5.3, 10.0),
+            Point2D::new(5.3, 4.0),
+            Point2D::new(4.7, 4.0),
+            Point2D::new(4.7, 10.0),
+            Point2D::new(0.0, 10.0),
+        ];
+        let u_off = offset_polygon_outward(&u_notch, 0.5);
+        assert!(
+            crate::geom::point_in_polygon(Point2D::new(5.0, 7.0), &u_off),
+            "Narrow U-notch offset must enclose notch interior without figure-8 inversion: {u_off:?}"
+        );
+
+        // Single-bin SpatialGrid2D queries must remain sorted deterministically after swap_remove mutations
+        let mut g = SpatialGrid2D::new(Rect2D::new(0.0, 0.0, 400.0, 400.0), 1.0, 10);
+        for id in [5, 2, 8, 1] {
+            g.insert_or_update(id, Rect2D::new(1.0, 1.0, 1.2, 1.2));
+        }
+        g.remove(2);
+        g.insert_or_update(2, Rect2D::new(1.0, 1.0, 1.2, 1.2));
+        let mut q = Vec::new();
+        g.query_candidates(Rect2D::new(1.0, 1.0, 1.2, 1.2), &mut q);
+        assert_eq!(q, vec![1, 2, 5, 8]);
     }
 }
