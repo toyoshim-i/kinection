@@ -1,19 +1,23 @@
+mod escape;
+
+use self::escape::{
+    attach_dp_pad, attach_extra_dp_sibling_pads, build_broadside_aligned_centerlines,
+    materialize_and_verify_single_layer_dp, smooth_centerline_for_offset, try_phase_match_diffpair,
+    verify_dp_copper, wrap_centerline_broadside, DiffPairCopper,
+};
 use super::embed::{
     emit_segments_into, synthesize_octilinear_run, two_octilinear_bridges, ContinuousRouteEnv,
 };
 use super::portal_graph::{
     build_board_portal_graph, build_job_topo_mask, is_via_site_allowed_for_job,
-    search_topological_branch, PadMouthLane, PortalCongestion, TopoEndpointSeed,
+    search_topological_branch, PortalCongestion, TopoEndpointSeed,
 };
 use super::{AutoRouteConfig, RouteJob, RoutedSolution};
-use crate::geom_util::{
-    build_net_clearance_map, coalesce_collinear_octilinear, copper_sets_conflict,
-    is_track_segment_clean, octilinearize_polyline, CachedOutline,
-};
+use crate::geom_util::{build_net_clearance_map, coalesce_collinear_octilinear, CachedOutline};
 use crate::manual::offset_octilinear_polyline;
 use kinection_model::{
     codes, deterministic_uuid, round4, BoardState, Diagnostic, DiffPairConstraint, Point2D,
-    Provenance, Rect2D, RoutingCorridor, TrackSegment, Via, WorldPad,
+    Provenance, Rect2D, TrackSegment, Via, WorldPad,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -63,41 +67,194 @@ pub(super) fn route_coupled_diffpairs(
             continue;
         }
 
-        if try_route_one_coupled_diffpair(board, &outline, &net_clr_map, dp, cfg, &provenance) {
-            outcome.routed_nets.insert(dp.pos_net.clone());
-            outcome.routed_nets.insert(dp.neg_net.clone());
-            let p_len = board.net_connectivity(&dp.pos_net).total_routed_length_mm;
-            let n_len = board.net_connectivity(&dp.neg_net).total_routed_length_mm;
-            let skew = (p_len - n_len).abs();
-            if dp.max_skew_mm > 0.0 && skew > dp.max_skew_mm + 1e-3 {
-                outcome.diagnostics.push(
-                    Diagnostic::warning(
-                        codes::DIFFPAIR_SKEW_EXCEEDED,
-                        format!(
-                            "Differential pair '{}' routed coupled with intra-pair skew {:.3} mm exceeding max_skew {:.3} mm (P={:.3} mm, N={:.3} mm)",
-                            dp.name, skew, dp.max_skew_mm, p_len, n_len
-                        ),
-                    )
-                    .with_nets([dp.pos_net.clone(), dp.neg_net.clone()]),
-                );
+        match try_route_one_coupled_diffpair(
+            board,
+            &outline,
+            &net_clr_map,
+            dp,
+            cfg,
+            &provenance,
+            deadline,
+        ) {
+            Ok(()) => {
+                outcome.routed_nets.insert(dp.pos_net.clone());
+                outcome.routed_nets.insert(dp.neg_net.clone());
+                let p_len = board.net_connectivity(&dp.pos_net).total_routed_length_mm;
+                let n_len = board.net_connectivity(&dp.neg_net).total_routed_length_mm;
+                let skew = (p_len - n_len).abs();
+                if dp.max_skew_mm > 0.0 && skew > dp.max_skew_mm + 1e-3 {
+                    outcome.diagnostics.push(
+                        Diagnostic::warning(
+                            codes::DIFFPAIR_SKEW_EXCEEDED,
+                            format!(
+                                "Differential pair '{}' routed coupled with intra-pair skew {:.3} mm exceeding max_skew {:.3} mm (P={:.3} mm, N={:.3} mm)",
+                                dp.name, skew, dp.max_skew_mm, p_len, n_len
+                            ),
+                        )
+                        .with_nets([dp.pos_net.clone(), dp.neg_net.clone()]),
+                    );
+                }
             }
-        } else if dp.max_uncoupled_mm.is_some_and(|m| m <= 1e-4) {
-            outcome.failed_strict_nets.insert(dp.pos_net.clone());
-            outcome.failed_strict_nets.insert(dp.neg_net.clone());
-            outcome.diagnostics.push(
-                Diagnostic::error(
-                    codes::ROUTE_INFEASIBLE,
-                    format!(
-                        "Differential pair '{}' could not be routed coupled and max_uncoupled_mm = 0 forbids uncoupled single-net fallback",
-                        dp.name
-                    ),
-                )
-                .with_nets([dp.pos_net.clone(), dp.neg_net.clone()]),
-            );
+            Err(reason) => {
+                if dp.max_uncoupled_mm.is_some_and(|m| m <= 1e-4) {
+                    outcome.failed_strict_nets.insert(dp.pos_net.clone());
+                    outcome.failed_strict_nets.insert(dp.neg_net.clone());
+                    outcome.diagnostics.push(
+                        Diagnostic::error(
+                            codes::ROUTE_INFEASIBLE,
+                            format!(
+                                "Differential pair '{}' could not be routed coupled ({reason}) and max_uncoupled_mm = 0 forbids uncoupled single-net fallback",
+                                dp.name
+                            ),
+                        )
+                        .with_nets([dp.pos_net.clone(), dp.neg_net.clone()]),
+                    );
+                }
+            }
         }
     }
 
     outcome
+}
+
+struct DiffPairEndpointGroup {
+    pos_pads: Vec<WorldPad>,
+    neg_pads: Vec<WorldPad>,
+    center: Point2D,
+}
+
+/// Cluster all pads of `(pos_net, neg_net)` into endpoint groups (supporting both same-component
+/// multi-pad receptacles like USB-C and cross-component paired series resistors like R8/R9).
+fn collect_diffpair_endpoint_groups(
+    pos_pads: &[WorldPad],
+    neg_pads: &[WorldPad],
+) -> Vec<DiffPairEndpointGroup> {
+    let mut all_ep: Vec<(bool, WorldPad)> = Vec::with_capacity(pos_pads.len() + neg_pads.len());
+    for p in pos_pads {
+        all_ep.push((true, p.clone()));
+    }
+    for n in neg_pads {
+        all_ep.push((false, n.clone()));
+    }
+    let n_all = all_ep.len();
+    let mut visited = vec![false; n_all];
+    let mut groups: Vec<DiffPairEndpointGroup> = Vec::new();
+
+    for i in 0..n_all {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut comp_pos: Vec<WorldPad> = Vec::new();
+        let mut comp_neg: Vec<WorldPad> = Vec::new();
+        let mut q = vec![i];
+        let mut head = 0usize;
+        while head < q.len() {
+            let cur = q[head];
+            head += 1;
+            let (is_p, ref pad) = all_ep[cur];
+            if is_p {
+                comp_pos.push(pad.clone());
+            } else {
+                comp_neg.push(pad.clone());
+            }
+            for j in 0..n_all {
+                if visited[j] {
+                    continue;
+                }
+                let op = &all_ep[j].1;
+                let same_comp = op.component_path == pad.component_path;
+                let thresh = if same_comp { 4.2 } else { 4.5 };
+                if op.center.dist(pad.center) <= thresh {
+                    visited[j] = true;
+                    q.push(j);
+                }
+            }
+        }
+        if comp_pos.is_empty() || comp_neg.is_empty() {
+            continue;
+        }
+        let mut sum_u = 0.0;
+        let mut sum_v = 0.0;
+        let cnt = (comp_pos.len() + comp_neg.len()) as f64;
+        for p in comp_pos.iter().chain(comp_neg.iter()) {
+            sum_u += p.center.u;
+            sum_v += p.center.v;
+        }
+        groups.push(DiffPairEndpointGroup {
+            pos_pads: comp_pos,
+            neg_pads: comp_neg,
+            center: Point2D::new(sum_u / cnt, sum_v / cnt),
+        });
+    }
+    groups
+}
+
+/// Choose the cleanest non-crossing `(pos_a, neg_a)` and `(pos_b, neg_b)` pair from two endpoint
+/// groups (preferring tight pad pitch + positive chirality alignment `(pos_a - neg_a) · (pos_b - neg_b) > 0`
+/// so interleaved multi-pad receptacles like USB-C pick the matching-polarity adjacent pair!).
+fn pick_chirality_matched_primary_pairs(
+    ep_a: &DiffPairEndpointGroup,
+    ep_b: &DiffPairEndpointGroup,
+) -> (
+    WorldPad,
+    WorldPad,
+    Vec<WorldPad>,
+    Vec<WorldPad>,
+    WorldPad,
+    WorldPad,
+) {
+    let mut best: Option<(usize, usize, usize, usize, f64)> = None;
+    for (pa_i, pa) in ep_a.pos_pads.iter().enumerate() {
+        for (na_i, na) in ep_a.neg_pads.iter().enumerate() {
+            let da = pa.center.dist(na.center);
+            let va = (pa.center.u - na.center.u, pa.center.v - na.center.v);
+            let la = va.0.hypot(va.1).max(1e-6);
+            let ua = (va.0 / la, va.1 / la);
+            for (pb_i, pb) in ep_b.pos_pads.iter().enumerate() {
+                for (nb_i, nb) in ep_b.neg_pads.iter().enumerate() {
+                    let db = pb.center.dist(nb.center);
+                    let vb = (pb.center.u - nb.center.u, pb.center.v - nb.center.v);
+                    let lb = vb.0.hypot(vb.1).max(1e-6);
+                    let ub = (vb.0 / lb, vb.1 / lb);
+                    // Chirality alignment: +1.0 when both pairs have identical P->N orientation
+                    let align = ua.0 * ub.0 + ua.1 * ub.1;
+                    let score = da + db - align * 0.85;
+                    if best.is_none_or(|b| score < b.4) {
+                        best = Some((pa_i, na_i, pb_i, nb_i, score));
+                    }
+                }
+            }
+        }
+    }
+    let (pa_i, na_i, pb_i, nb_i, _) = best.unwrap();
+    let pos_a = ep_a.pos_pads[pa_i].clone();
+    let neg_a = ep_a.neg_pads[na_i].clone();
+    let pos_b = ep_b.pos_pads[pb_i].clone();
+    let neg_b = ep_b.neg_pads[nb_i].clone();
+    let mut extra_pos = Vec::new();
+    for (i, p) in ep_a.pos_pads.iter().enumerate() {
+        if i != pa_i {
+            extra_pos.push(p.clone());
+        }
+    }
+    for (i, p) in ep_b.pos_pads.iter().enumerate() {
+        if i != pb_i {
+            extra_pos.push(p.clone());
+        }
+    }
+    let mut extra_neg = Vec::new();
+    for (i, p) in ep_a.neg_pads.iter().enumerate() {
+        if i != na_i {
+            extra_neg.push(p.clone());
+        }
+    }
+    for (i, p) in ep_b.neg_pads.iter().enumerate() {
+        if i != nb_i {
+            extra_neg.push(p.clone());
+        }
+    }
+    (pos_a, neg_a, extra_pos, extra_neg, pos_b, neg_b)
 }
 
 fn try_route_one_coupled_diffpair(
@@ -107,7 +264,8 @@ fn try_route_one_coupled_diffpair(
     dp: &DiffPairConstraint,
     cfg: &AutoRouteConfig,
     provenance: &Provenance,
-) -> bool {
+    deadline: Option<Instant>,
+) -> Result<(), String> {
     let all_pads = board.world_pads();
     let pos_pads: Vec<WorldPad> = all_pads
         .iter()
@@ -120,66 +278,37 @@ fn try_route_one_coupled_diffpair(
         .cloned()
         .collect();
     if pos_pads.len() < 2 || neg_pads.len() < 2 {
-        return false;
+        return Err(format!(
+            "insufficient placed pads ({} pos, {} neg)",
+            pos_pads.len(),
+            neg_pads.len()
+        ));
     }
 
-    let mut pairs: Vec<(WorldPad, WorldPad)> = Vec::new();
-    for pp in &pos_pads {
-        if let Some(np) = neg_pads
-            .iter()
-            .filter(|np| np.component_path == pp.component_path && np.center.dist(pp.center) <= 4.0)
-            .min_by(|a, b| {
-                a.center
-                    .dist(pp.center)
-                    .total_cmp(&b.center.dist(pp.center))
-            })
-        {
-            pairs.push((pp.clone(), np.clone()));
-        }
-    }
-    if pairs.len() < 2 {
-        for pp in &pos_pads {
-            if let Some(np) = neg_pads
-                .iter()
-                .filter(|np| np.center.dist(pp.center) <= 4.5)
-                .min_by(|a, b| {
-                    a.center
-                        .dist(pp.center)
-                        .total_cmp(&b.center.dist(pp.center))
-                })
-            {
-                if !pairs.iter().any(|(ep, _)| ep.center.dist(pp.center) < 0.05) {
-                    pairs.push((pp.clone(), np.clone()));
-                }
-            }
-        }
-    }
-    if pairs.len() < 2 {
-        return false;
+    let endpoints = collect_diffpair_endpoint_groups(&pos_pads, &neg_pads);
+    if endpoints.len() < 2 {
+        return Err(format!(
+            "could not form 2 paired P/N endpoint groups (found {})",
+            endpoints.len()
+        ));
     }
 
     let mut best_pair_indices: Option<(usize, usize, f64)> = None;
-    for i in 0..pairs.len() {
-        for j in (i + 1)..pairs.len() {
-            if pairs[i].0.component_path == pairs[j].0.component_path
-                && pairs[i].0.pad_number != pairs[j].0.pad_number
-                && pairs[i].0.center.dist(pairs[j].0.center) < 2.5
-            {
-                continue;
-            }
-            let mid_i = pairs[i].0.center.lerp(pairs[i].1.center, 0.5);
-            let mid_j = pairs[j].0.center.lerp(pairs[j].1.center, 0.5);
-            let d = mid_i.dist(mid_j);
+    for i in 0..endpoints.len() {
+        for j in (i + 1)..endpoints.len() {
+            let d = endpoints[i].center.dist(endpoints[j].center);
             if d > 0.5 && best_pair_indices.is_none_or(|b| d > b.2) {
                 best_pair_indices = Some((i, j, d));
             }
         }
     }
     let Some((ia, ib, _)) = best_pair_indices else {
-        return false;
+        return Err("paired endpoints are coincident (< 0.5 mm apart)".into());
     };
-    let (pos_a, neg_a) = (&pairs[ia].0, &pairs[ia].1);
-    let (pos_b, neg_b) = (&pairs[ib].0, &pairs[ib].1);
+    let (pos_a_val, neg_a_val, extra_pos_all, extra_neg_all, pos_b_val, neg_b_val) =
+        pick_chirality_matched_primary_pairs(&endpoints[ia], &endpoints[ib]);
+    let (pos_a, neg_a) = (&pos_a_val, &neg_a_val);
+    let (pos_b, neg_b) = (&pos_b_val, &neg_b_val);
 
     let width_mm = dp.width_mm.max(board.rules.min_track_width_mm);
     let gap_mm = dp.gap_mm.max(board.rules.min_clearance_mm);
@@ -192,14 +321,14 @@ fn try_route_one_coupled_diffpair(
 
     let (Some(pos_def), Some(neg_def)) = (board.find_net(&dp.pos_net), board.find_net(&dp.neg_net))
     else {
-        return false;
+        return Err("diffpair net definition missing from board".into());
     };
     let ext_clr = board
         .rules
         .effective_clearance(pos_def)
         .max(board.rules.effective_clearance(neg_def));
     let (via_diam, via_drill) = board.rules.effective_via(pos_def);
-    let pad_escape = dp.pad_escape_mm.unwrap_or(2.0).clamp(0.9, 2.0);
+    let pad_escape = dp.pad_escape_mm.unwrap_or(2.0).clamp(0.9, 6.0);
 
     // Map BOTH `pos_net` and `neg_net` to friendly owner ID `1`
     let mut dp_id_map: HashMap<String, i32> = HashMap::with_capacity(board.nets.len());
@@ -291,7 +420,9 @@ fn try_route_one_coupled_diffpair(
     let dummy_job = RouteJob {
         net: bundle_net_name.clone(),
         net_id: 1,
+        priority_tier: 0,
         nominal_width_mm: bundle_width,
+        min_width_mm: bundle_width,
         width_mm: bundle_width,
         clearance_mm: ext_clr,
         via_diam_mm: via_diam,
@@ -300,6 +431,7 @@ fn try_route_one_coupled_diffpair(
         skew_slack_mm: 0.0,
         mask: mask.clone(),
         clusters: Vec::new(),
+        pad_clusters: Vec::new(),
         pads: own_bundle_pads,
     };
     let dummy_jobs = [dummy_job];
@@ -422,6 +554,7 @@ fn try_route_one_coupled_diffpair(
                         exact_anchor: pt,
                         launch_pt: pt,
                         escape_width: None,
+                        is_steiner_tap: false,
                     };
                     if (pt.u - mid.u) * perp.0 + (pt.v - mid.v) * perp.1 >= 0.0 {
                         pos_out.push(seed.clone());
@@ -435,9 +568,17 @@ fn try_route_one_coupled_diffpair(
         (all_out, pos_out, neg_out)
     };
 
+    let mut stage_has_starts_a = false;
+    let mut stage_has_targets_b = false;
+    let mut stage_trunk_found = false;
+    let mut stage_primary_attached = false;
+
     // Pass 1: Single-layer coupled routing across candidate layers (broadside first, then angled;
     // tries combined seeds first, then opposite-chirality broadside halves to eliminate X-crossings!)
     for max_axis_dot in [0.42, 0.76] {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         for &li in &layer_order {
             let lname = &pgraph.layers[li].layer_name;
             let both_ends_on_layer = pos_a.copper_layers.contains(lname)
@@ -456,6 +597,12 @@ fn try_route_one_coupled_diffpair(
                 collect_launch_seeds(li, mid_a, pos_a, neg_a, max_axis_dot);
             let (targets_all, targets_pos, targets_neg) =
                 collect_launch_seeds(li, mid_b, pos_b, neg_b, max_axis_dot);
+            if !starts_all.is_empty() {
+                stage_has_starts_a = true;
+            }
+            if !targets_all.is_empty() {
+                stage_has_targets_b = true;
+            }
             if starts_all.is_empty() || targets_all.is_empty() {
                 continue;
             }
@@ -464,16 +611,25 @@ fn try_route_one_coupled_diffpair(
             single_mask.via_allowed.fill(false);
             let target_bb = Rect2D::new(mid_b.u, mid_b.v, mid_b.u, mid_b.v).expand(pad_escape);
 
-            let seed_pairs: [(&[TopoEndpointSeed], &[TopoEndpointSeed]); 5] = [
-                (&starts_all, &targets_all),
-                (&starts_pos, &targets_neg),
-                (&starts_neg, &targets_pos),
-                (&starts_pos, &targets_pos),
-                (&starts_neg, &targets_neg),
-            ];
-            for (s_slice, t_slice) in seed_pairs {
-                if s_slice.is_empty() || t_slice.is_empty() {
+            let mut seed_pairs: Vec<(&[TopoEndpointSeed], &[TopoEndpointSeed])> =
+                vec![(&starts_all, &targets_all)];
+            for &(s_sl, t_sl) in &[
+                (starts_pos.as_slice(), targets_neg.as_slice()),
+                (starts_neg.as_slice(), targets_pos.as_slice()),
+                (starts_pos.as_slice(), targets_pos.as_slice()),
+                (starts_neg.as_slice(), targets_neg.as_slice()),
+            ] {
+                if s_sl.is_empty() || t_sl.is_empty() {
                     continue;
+                }
+                if s_sl.len() == starts_all.len() && t_sl.len() == targets_all.len() {
+                    continue;
+                }
+                seed_pairs.push((s_sl, t_sl));
+            }
+            for (s_slice, t_slice) in seed_pairs {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
                 }
                 let rbs = if let Some(br) = search_topological_branch(
                     &pgraph,
@@ -501,7 +657,8 @@ fn try_route_one_coupled_diffpair(
                     vec![s_slice[0].launch_pt, t_slice[0].launch_pt]
                 };
 
-                let Some(raw_center) = synthesize_octilinear_run(
+                let mut cand_centerlines: Vec<Vec<Point2D>> = Vec::with_capacity(5);
+                if let Some(raw_center) = synthesize_octilinear_run(
                     &env,
                     &dummy_jobs,
                     &dummy_sols,
@@ -512,25 +669,40 @@ fn try_route_one_coupled_diffpair(
                     cfg,
                     0.0,
                     true,
-                ) else {
-                    continue;
-                };
-
-                let centerline = smooth_centerline_for_offset(
-                    &raw_center,
-                    (half_pitch * 2.2).max(0.36),
-                    pos_a.center,
-                    neg_a.center,
-                    pos_b.center,
-                    neg_b.center,
-                    pad_escape,
-                    pad_escape,
-                );
-                let mut cand_centerlines: Vec<Vec<Point2D>> = Vec::with_capacity(2);
-                if centerline.len() >= 2 {
-                    cand_centerlines.push(centerline);
+                ) {
+                    stage_trunk_found = true;
+                    let centerline = smooth_centerline_for_offset(
+                        &raw_center,
+                        (half_pitch * 2.2).max(0.36),
+                        pos_a.center,
+                        neg_a.center,
+                        pos_b.center,
+                        neg_b.center,
+                        pad_escape,
+                        pad_escape,
+                    );
+                    if centerline.len() >= 2 {
+                        cand_centerlines.push(centerline);
+                    }
+                    if let Some(wrapped) = wrap_centerline_broadside(
+                        &raw_center,
+                        mid_a,
+                        pos_a,
+                        neg_a,
+                        mid_b,
+                        pos_b,
+                        neg_b,
+                        s_slice[0].launch_pt,
+                        t_slice[0].launch_pt,
+                        half_pitch,
+                        width_mm,
+                        ext_clr,
+                        pad_escape,
+                    ) {
+                        cand_centerlines.push(wrapped);
+                    }
                 }
-                if let Some(broadside_cl) = build_broadside_aligned_centerline(
+                cand_centerlines.extend(build_broadside_aligned_centerlines(
                     mid_a,
                     pos_a,
                     neg_a,
@@ -543,11 +715,10 @@ fn try_route_one_coupled_diffpair(
                     width_mm,
                     ext_clr,
                     pad_escape,
-                ) {
-                    cand_centerlines.push(broadside_cl);
-                }
+                ));
+
                 for cand_cl in &cand_centerlines {
-                    if let Some((pt, pv, nt, nv)) = materialize_and_verify_single_layer_dp(
+                    if let Some((mut pt, pv, mut nt, nv)) = materialize_and_verify_single_layer_dp(
                         board,
                         outline,
                         &all_pads,
@@ -573,11 +744,37 @@ fn try_route_one_coupled_diffpair(
                         provenance,
                         cfg.lock_routed,
                     ) {
-                        board.tracks.extend(pt);
-                        board.vias.extend(pv);
-                        board.tracks.extend(nt);
-                        board.vias.extend(nv);
-                        return true;
+                        stage_primary_attached = true;
+                        let extra_ok = attach_extra_dp_sibling_pads(
+                            board,
+                            outline,
+                            &all_pads,
+                            net_clr_map,
+                            dp,
+                            lname,
+                            min_entry_w,
+                            ext_clr,
+                            min_gap,
+                            pos_a,
+                            pos_b,
+                            neg_a,
+                            neg_b,
+                            &extra_pos_all,
+                            &extra_neg_all,
+                            provenance,
+                            cfg.lock_routed,
+                            &mut pt,
+                            &pv,
+                            &mut nt,
+                            &nv,
+                        );
+                        if extra_ok {
+                            board.tracks.extend(pt);
+                            board.vias.extend(pv);
+                            board.tracks.extend(nt);
+                            board.vias.extend(nv);
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -592,6 +789,9 @@ fn try_route_one_coupled_diffpair(
         }
     }
     for max_axis_dot in [0.42, 0.76] {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let mut all_starts = Vec::new();
         let mut pos_starts = Vec::new();
         let mut neg_starts = Vec::new();
@@ -636,7 +836,7 @@ fn try_route_one_coupled_diffpair(
                 0.0,
             ) {
                 if !br.vias.is_empty() {
-                    if let Some((pt, pv, nt, nv)) = materialize_multilayer_twin_via_dp(
+                    if let Some((mut pt, pv, mut nt, nv)) = materialize_multilayer_twin_via_dp(
                         &env,
                         &empty_cong,
                         &dummy_jobs,
@@ -662,18 +862,84 @@ fn try_route_one_coupled_diffpair(
                         cfg,
                         provenance,
                     ) {
-                        board.tracks.extend(pt);
-                        board.vias.extend(pv);
-                        board.tracks.extend(nt);
-                        board.vias.extend(nv);
-                        return true;
+                        stage_primary_attached = true;
+                        let last_l = pt
+                            .last()
+                            .map(|t| t.layer.as_str())
+                            .unwrap_or("F.Cu")
+                            .to_string();
+                        if attach_extra_dp_sibling_pads(
+                            board,
+                            outline,
+                            &all_pads,
+                            net_clr_map,
+                            dp,
+                            &last_l,
+                            min_entry_w,
+                            ext_clr,
+                            min_gap,
+                            pos_a,
+                            pos_b,
+                            neg_a,
+                            neg_b,
+                            &extra_pos_all,
+                            &extra_neg_all,
+                            provenance,
+                            cfg.lock_routed,
+                            &mut pt,
+                            &pv,
+                            &mut nt,
+                            &nv,
+                        ) {
+                            board.tracks.extend(pt);
+                            board.vias.extend(pv);
+                            board.tracks.extend(nt);
+                            board.vias.extend(nv);
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
     }
 
-    false
+    let stage_msg = if !stage_has_starts_a {
+        format!(
+            "no obstacle-free launch seed at endpoint A ({:.2}, {:.2}) [{}.{} / {}.{}]",
+            mid_a.u,
+            mid_a.v,
+            pos_a.component_path,
+            pos_a.pad_number,
+            neg_a.component_path,
+            neg_a.pad_number
+        )
+    } else if !stage_has_targets_b {
+        format!(
+            "no obstacle-free launch seed at endpoint B ({:.2}, {:.2}) [{}.{} / {}.{}]",
+            mid_b.u,
+            mid_b.v,
+            pos_b.component_path,
+            pos_b.pad_number,
+            neg_b.component_path,
+            neg_b.pad_number
+        )
+    } else if !stage_trunk_found {
+        format!(
+            "coupled trunk infeasible between A ({:.2}, {:.2}) and B ({:.2}, {:.2})",
+            mid_a.u, mid_a.v, mid_b.u, mid_b.v
+        )
+    } else if !stage_primary_attached {
+        format!(
+            "pad escape/attachment failed between A ({:.2}, {:.2}) and B ({:.2}, {:.2})",
+            mid_a.u, mid_a.v, mid_b.u, mid_b.v
+        )
+    } else {
+        format!(
+            "secondary same-net pad bridge failed at multi-pad endpoint near ({:.2}, {:.2}) / ({:.2}, {:.2})",
+            mid_a.u, mid_a.v, mid_b.u, mid_b.v
+        )
+    };
+    Err(stage_msg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1298,885 +1564,4 @@ fn materialize_multilayer_twin_via_dp(
         neg_tracks,
         neg_vias,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn smooth_centerline_for_offset(
-    pts: &[Point2D],
-    min_seg_len: f64,
-    pos_a: Point2D,
-    neg_a: Point2D,
-    pos_b: Point2D,
-    neg_b: Point2D,
-    start_escape: f64,
-    end_escape: f64,
-) -> Vec<Point2D> {
-    let mut cur = coalesce_collinear_octilinear(pts);
-    for _ in 0..24 {
-        if cur.len() <= 2 {
-            break;
-        }
-        if cur[0].dist(cur[1]) < min_seg_len {
-            if start_escape > 0.0
-                && cur[1].dist(pos_a) <= start_escape
-                && cur[1].dist(neg_a) <= start_escape
-            {
-                cur.remove(0);
-                continue;
-            } else {
-                let rep = octilinearize_polyline(&[cur[0], cur[2]]);
-                let improved = rep.windows(2).all(|w| w[0].dist(w[1]) >= min_seg_len);
-                if improved {
-                    cur.splice(0..=2, rep);
-                    cur = coalesce_collinear_octilinear(&cur);
-                    continue;
-                }
-            }
-        }
-        let n = cur.len();
-        if cur[n - 2].dist(cur[n - 1]) < min_seg_len {
-            if end_escape > 0.0
-                && cur[n - 2].dist(pos_b) <= end_escape
-                && cur[n - 2].dist(neg_b) <= end_escape
-            {
-                cur.pop();
-                continue;
-            } else {
-                let rep = octilinearize_polyline(&[cur[n - 3], cur[n - 1]]);
-                let improved = rep.windows(2).all(|w| w[0].dist(w[1]) >= min_seg_len);
-                if improved {
-                    cur.splice((n - 3)..n, rep);
-                    cur = coalesce_collinear_octilinear(&cur);
-                    continue;
-                }
-            }
-        }
-        let mut changed = false;
-        for i in 1..(cur.len() - 2) {
-            if cur[i].dist(cur[i + 1]) < min_seg_len {
-                let rep = octilinearize_polyline(&[cur[i - 1], cur[i + 2]]);
-                cur.splice((i - 1)..=(i + 2), rep);
-                cur = coalesce_collinear_octilinear(&cur);
-                changed = true;
-                break;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    cur
-}
-
-type DiffPairCopper = (Vec<TrackSegment>, Vec<Via>, Vec<TrackSegment>, Vec<Via>);
-
-#[allow(clippy::too_many_arguments)]
-fn materialize_and_verify_single_layer_dp(
-    board: &BoardState,
-    outline: &CachedOutline,
-    all_pads: &[WorldPad],
-    net_clr_map: &HashMap<String, f64>,
-    mouth_lanes: &[PadMouthLane],
-    fixed_tracks: &[TrackSegment],
-    fixed_vias: &[Via],
-    corr: Option<&RoutingCorridor>,
-    dp: &DiffPairConstraint,
-    trunk_layer: &str,
-    width_mm: f64,
-    min_entry_w: f64,
-    half_pitch: f64,
-    min_gap: f64,
-    ext_clr: f64,
-    via_diam: f64,
-    via_drill: f64,
-    pos_a: &WorldPad,
-    pos_b: &WorldPad,
-    neg_a: &WorldPad,
-    neg_b: &WorldPad,
-    centerline: &[Point2D],
-    provenance: &Provenance,
-    locked: bool,
-) -> Option<DiffPairCopper> {
-    let off_plus = offset_octilinear_polyline(centerline, half_pitch).ok()?;
-    let off_minus = offset_octilinear_polyline(centerline, -half_pitch).ok()?;
-
-    let d_direct = off_plus[0].dist(pos_a.center) + off_minus[0].dist(neg_a.center);
-    let d_swapped = off_minus[0].dist(pos_a.center) + off_plus[0].dist(neg_a.center);
-    let polarities: [(&[Point2D], &[Point2D]); 2] = if d_direct <= d_swapped {
-        [(&off_plus, &off_minus), (&off_minus, &off_plus)]
-    } else {
-        [(&off_minus, &off_plus), (&off_plus, &off_minus)]
-    };
-
-    for (pos_trunk, neg_trunk) in polarities {
-        let mut pos_tracks = Vec::new();
-        let mut pos_vias = Vec::new();
-        let mut neg_tracks = Vec::new();
-        let mut neg_vias = Vec::new();
-        let mut p_cnt = 0usize;
-        let mut n_cnt = 0usize;
-
-        emit_segments_into(
-            &dp.pos_net,
-            trunk_layer,
-            width_mm,
-            provenance,
-            locked,
-            pos_trunk,
-            &mut p_cnt,
-            &mut pos_tracks,
-        );
-        emit_segments_into(
-            &dp.neg_net,
-            trunk_layer,
-            width_mm,
-            provenance,
-            locked,
-            neg_trunk,
-            &mut n_cnt,
-            &mut neg_tracks,
-        );
-
-        let req_internal = min_gap.max(board.rules.min_clearance_mm);
-        if copper_sets_conflict(
-            board,
-            &pos_tracks,
-            &pos_vias,
-            req_internal - 1e-3,
-            &neg_tracks,
-            &neg_vias,
-            req_internal - 1e-3,
-        ) {
-            continue;
-        }
-
-        let Some(&p_last) = pos_trunk.last() else {
-            continue;
-        };
-        let Some(&n_last) = neg_trunk.last() else {
-            continue;
-        };
-        if !attach_dp_pad(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            corr,
-            &dp.pos_net,
-            pos_a,
-            pos_trunk[0],
-            neg_a.center,
-            neg_trunk[0],
-            trunk_layer,
-            true,
-            width_mm,
-            min_entry_w,
-            ext_clr,
-            min_gap,
-            via_diam,
-            via_drill,
-            provenance,
-            locked,
-            &neg_tracks,
-            &neg_vias,
-            &mut pos_tracks,
-            &mut pos_vias,
-            &mut p_cnt,
-        ) || !attach_dp_pad(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            corr,
-            &dp.pos_net,
-            pos_b,
-            p_last,
-            neg_b.center,
-            n_last,
-            trunk_layer,
-            false,
-            width_mm,
-            min_entry_w,
-            ext_clr,
-            min_gap,
-            via_diam,
-            via_drill,
-            provenance,
-            locked,
-            &neg_tracks,
-            &neg_vias,
-            &mut pos_tracks,
-            &mut pos_vias,
-            &mut p_cnt,
-        ) || !attach_dp_pad(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            corr,
-            &dp.neg_net,
-            neg_a,
-            neg_trunk[0],
-            pos_a.center,
-            pos_trunk[0],
-            trunk_layer,
-            true,
-            width_mm,
-            min_entry_w,
-            ext_clr,
-            min_gap,
-            via_diam,
-            via_drill,
-            provenance,
-            locked,
-            &pos_tracks,
-            &pos_vias,
-            &mut neg_tracks,
-            &mut neg_vias,
-            &mut n_cnt,
-        ) || !attach_dp_pad(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            corr,
-            &dp.neg_net,
-            neg_b,
-            n_last,
-            pos_b.center,
-            p_last,
-            trunk_layer,
-            false,
-            width_mm,
-            min_entry_w,
-            ext_clr,
-            min_gap,
-            via_diam,
-            via_drill,
-            provenance,
-            locked,
-            &pos_tracks,
-            &pos_vias,
-            &mut neg_tracks,
-            &mut neg_vias,
-            &mut n_cnt,
-        ) {
-            continue;
-        }
-
-        try_phase_match_diffpair(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            dp,
-            ext_clr,
-            min_gap,
-            provenance,
-            locked,
-            &mut pos_tracks,
-            &pos_vias,
-            &mut neg_tracks,
-            &neg_vias,
-            &mut p_cnt,
-            &mut n_cnt,
-        );
-
-        if let Some(verified) = verify_dp_copper(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            corr,
-            ext_clr,
-            min_gap,
-            pos_tracks,
-            pos_vias,
-            neg_tracks,
-            neg_vias,
-        ) {
-            return Some(verified);
-        }
-    }
-    None
-}
-
-/// Build a 45°-chamfered broadside-aligned S-curve centerline that exits `(pos_a, neg_a)` along
-/// its perpendicular launch direction and enters `(pos_b, neg_b)` along its target broadside axis.
-/// This prevents 45° diagonal arrival crossings on identically oriented co-planar footprints.
-#[allow(clippy::too_many_arguments)]
-fn build_broadside_aligned_centerline(
-    mid_a: Point2D,
-    pos_a: &WorldPad,
-    neg_a: &WorldPad,
-    mid_b: Point2D,
-    pos_b: &WorldPad,
-    neg_b: &WorldPad,
-    s_launch: Point2D,
-    t_launch: Point2D,
-    half_pitch: f64,
-    width_mm: f64,
-    ext_clr: f64,
-    pad_escape: f64,
-) -> Option<Vec<Point2D>> {
-    let snap_cardinal = |dx: f64, dy: f64| -> Option<(f64, f64)> {
-        if dx.hypot(dy) < 1e-4 {
-            return None;
-        }
-        if dx.abs() >= dy.abs() {
-            Some((dx.signum(), 0.0))
-        } else {
-            Some((0.0, dy.signum()))
-        }
-    };
-    let na = snap_cardinal(s_launch.u - mid_a.u, s_launch.v - mid_a.v)?;
-    let nb = snap_cardinal(t_launch.u - mid_b.u, t_launch.v - mid_b.v)?;
-
-    let pad_ext = |p: &WorldPad, d: (f64, f64)| -> f64 {
-        let (ew, eh) = p.effective_size();
-        let rad = p.angle_deg.to_radians();
-        let (s, c) = rad.sin_cos();
-        ew * 0.5 * (c * d.0 + s * d.1).abs() + eh * 0.5 * (-s * d.0 + c * d.1).abs()
-    };
-    let r_in_a = (pad_ext(pos_a, na).max(pad_ext(neg_a, na)) + 0.30).min(pad_escape - 0.15);
-    let r_in_b = (pad_ext(pos_b, nb).max(pad_ext(neg_b, nb)) + 0.30).min(pad_escape - 0.15);
-    let lead = (half_pitch * 2.5 + width_mm * 0.5 + ext_clr).max(0.65);
-
-    let s_in = Point2D::new(mid_a.u + na.0 * r_in_a, mid_a.v + na.1 * r_in_a).round4();
-    let s_out = Point2D::new(s_in.u + na.0 * lead, s_in.v + na.1 * lead).round4();
-    let t_in = Point2D::new(mid_b.u + nb.0 * r_in_b, mid_b.v + nb.1 * r_in_b).round4();
-    let t_out = Point2D::new(t_in.u + nb.0 * lead, t_in.v + nb.1 * lead).round4();
-
-    let du = t_out.u - s_out.u;
-    let dv = t_out.v - s_out.v;
-    let mut raw = vec![s_in, s_out];
-    if du.abs() > dv.abs() + 0.5 {
-        let diag = dv.abs();
-        let h_each = (du.abs() - diag) * 0.5;
-        let m1 = Point2D::new(s_out.u + du.signum() * h_each, s_out.v).round4();
-        let m2 = Point2D::new(t_out.u - du.signum() * h_each, t_out.v).round4();
-        raw.push(m1);
-        raw.push(m2);
-    } else if dv.abs() > du.abs() + 0.5 {
-        let diag = du.abs();
-        let v_each = (dv.abs() - diag) * 0.5;
-        let m1 = Point2D::new(s_out.u, s_out.v + dv.signum() * v_each).round4();
-        let m2 = Point2D::new(t_out.u, t_out.v - dv.signum() * v_each).round4();
-        raw.push(m1);
-        raw.push(m2);
-    } else {
-        let bridge = octilinearize_polyline(&[s_out, t_out]);
-        raw.extend(bridge.into_iter().skip(1).take(1));
-    }
-    raw.push(t_out);
-    raw.push(t_in);
-    let collapsed = coalesce_collinear_octilinear(&raw);
-
-    // Chamfer any 90° corners by `chamf` so offset polylines stay 100% 45°-octilinear with zero miter collapse!
-    let chamf = (half_pitch * 1.45).clamp(0.24, lead * 0.45);
-    let mut out: Vec<Point2D> = Vec::with_capacity(collapsed.len() + 4);
-    for i in 0..collapsed.len() {
-        if i == 0 || i + 1 == collapsed.len() {
-            out.push(collapsed[i]);
-            continue;
-        }
-        let prev = collapsed[i - 1];
-        let curr = collapsed[i];
-        let next = collapsed[i + 1];
-        let l1 = prev.dist(curr);
-        let l2 = curr.dist(next);
-        if l1 <= 1e-4 || l2 <= 1e-4 {
-            continue;
-        }
-        let u1 = ((curr.u - prev.u) / l1, (curr.v - prev.v) / l1);
-        let u2 = ((next.u - curr.u) / l2, (next.v - curr.v) / l2);
-        let dot = u1.0 * u2.0 + u1.1 * u2.1;
-        if dot.abs() < 0.15 {
-            let c = chamf.min(l1 * 0.44).min(l2 * 0.44);
-            if c >= 0.12 {
-                out.push(Point2D::new(curr.u - u1.0 * c, curr.v - u1.1 * c).round4());
-                out.push(Point2D::new(curr.u + u2.0 * c, curr.v + u2.1 * c).round4());
-                continue;
-            }
-        }
-        out.push(curr);
-    }
-    let final_cl = coalesce_collinear_octilinear(&out);
-    if final_cl.len() >= 2 {
-        Some(final_cl)
-    } else {
-        None
-    }
-}
-
-/// Insert up to 3 DRC-verified outward-bowing 45° trapezoidal phase-matching bumps on the shorter
-/// diffpair member whenever intra-pair length skew exceeds `dp.max_skew_mm`.
-#[allow(clippy::too_many_arguments)]
-fn try_phase_match_diffpair(
-    board: &BoardState,
-    outline: &CachedOutline,
-    all_pads: &[WorldPad],
-    net_clr_map: &HashMap<String, f64>,
-    dp: &DiffPairConstraint,
-    ext_clr: f64,
-    min_gap: f64,
-    provenance: &Provenance,
-    locked: bool,
-    pos_tracks: &mut Vec<TrackSegment>,
-    pos_vias: &[Via],
-    neg_tracks: &mut Vec<TrackSegment>,
-    neg_vias: &[Via],
-    p_cnt: &mut usize,
-    n_cnt: &mut usize,
-) {
-    if dp.max_skew_mm <= 0.0 {
-        return;
-    }
-    let via_h = board.stackup.thickness_mm.max(0.0);
-    let total_len = |tr: &[TrackSegment], vs: &[Via]| -> f64 {
-        tr.iter().map(TrackSegment::length_mm).sum::<f64>() + (vs.len() as f64) * via_h
-    };
-    let req_internal = min_gap.max(board.rules.min_clearance_mm);
-    let k_extra = 2.0 * (std::f64::consts::SQRT_2 - 1.0); // 0.828427 per mm of 45° bump amplitude
-
-    for _round in 0..3 {
-        let lp = total_len(pos_tracks, pos_vias);
-        let ln = total_len(neg_tracks, neg_vias);
-        let skew = (lp - ln).abs();
-        if skew <= dp.max_skew_mm - 1e-3 {
-            break;
-        }
-        let bump_pos = lp < ln;
-        let (short_tracks, short_vias, long_tracks, long_vias, net_name, cnt) = if bump_pos {
-            (
-                pos_tracks as &mut Vec<TrackSegment>,
-                pos_vias,
-                neg_tracks as &[TrackSegment],
-                neg_vias,
-                &dp.pos_net,
-                p_cnt as &mut usize,
-            )
-        } else {
-            (
-                neg_tracks as &mut Vec<TrackSegment>,
-                neg_vias,
-                pos_tracks as &[TrackSegment],
-                pos_vias,
-                &dp.neg_net,
-                n_cnt as &mut usize,
-            )
-        };
-
-        // Rank candidate straight segments (longest first, >= 1.1 mm)
-        let mut cands: Vec<(usize, f64)> = short_tracks
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.length_mm()))
-            .filter(|&(_, l)| l >= 1.1)
-            .collect();
-        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let mut applied = false;
-        'seg_loop: for (seg_idx, seg_len) in cands {
-            let seg = short_tracks[seg_idx].clone();
-            let dir_u = (seg.end.u - seg.start.u) / seg_len;
-            let dir_v = (seg.end.v - seg.start.v) / seg_len;
-            // Only bump horizontal or vertical segments so 45° ramps remain strictly octilinear!
-            if dir_u.abs() > 1e-3 && dir_v.abs() > 1e-3 {
-                continue;
-            }
-            let nu = -dir_v;
-            let nv = dir_u;
-            let mid = seg.start.lerp(seg.end, 0.5);
-
-            // Prefer bowing AWAY from the sibling trace!
-            let sibling_dist = |sign: f64| -> f64 {
-                let probe = Point2D::new(mid.u + sign * nu * 0.5, mid.v + sign * nv * 0.5);
-                long_tracks
-                    .iter()
-                    .filter(|s| s.layer == seg.layer)
-                    .map(|s| {
-                        kinection_model::geom::point_to_segment_distance(probe, s.start, s.end)
-                    })
-                    .fold(f64::INFINITY, f64::min)
-            };
-            let signs = if sibling_dist(1.0) >= sibling_dist(-1.0) {
-                [1.0_f64, -1.0_f64]
-            } else {
-                [-1.0_f64, 1.0_f64]
-            };
-
-            let max_amp = ((seg_len - 0.36) * 0.44).min(1.5);
-            let target_amp = (skew / k_extra).clamp(0.16, max_amp);
-            if max_amp < 0.16 {
-                continue;
-            }
-
-            for sign in signs {
-                for scale in [1.0, 0.72, 0.48] {
-                    let amp = (target_amp * scale).min(max_amp);
-                    if amp < 0.15 {
-                        continue;
-                    }
-                    let flat = (seg_len - 2.0 * amp - 0.30).clamp(0.12, 0.45);
-                    let total_span = 2.0 * amp + flat;
-                    if total_span >= seg_len - 0.14 {
-                        continue;
-                    }
-                    let s0 = 0.5 * (seg_len - total_span);
-                    let p0 =
-                        Point2D::new(seg.start.u + dir_u * s0, seg.start.v + dir_v * s0).round4();
-                    let p1 = Point2D::new(
-                        p0.u + dir_u * amp + sign * nu * amp,
-                        p0.v + dir_v * amp + sign * nv * amp,
-                    )
-                    .round4();
-                    let p2 = Point2D::new(p1.u + dir_u * flat, p1.v + dir_v * flat).round4();
-                    let p3 = Point2D::new(
-                        p2.u + dir_u * amp - sign * nu * amp,
-                        p2.v + dir_v * amp - sign * nv * amp,
-                    )
-                    .round4();
-                    let pts = [seg.start, p0, p1, p2, p3, seg.end];
-                    let fixed_ok = pts.windows(2).all(|w| {
-                        w[0].dist(w[1]) <= 1e-5
-                            || is_track_segment_clean(
-                                board,
-                                outline,
-                                all_pads,
-                                net_clr_map,
-                                net_name,
-                                ext_clr,
-                                &seg.layer,
-                                w[0],
-                                w[1],
-                                seg.width_mm,
-                            )
-                    });
-                    if !fixed_ok {
-                        continue;
-                    }
-                    let mut bump_segs = Vec::new();
-                    let mut trial_cnt = *cnt;
-                    emit_segments_into(
-                        net_name,
-                        &seg.layer,
-                        seg.width_mm,
-                        provenance,
-                        locked,
-                        &pts,
-                        &mut trial_cnt,
-                        &mut bump_segs,
-                    );
-                    if copper_sets_conflict(
-                        board,
-                        &bump_segs,
-                        short_vias,
-                        req_internal,
-                        long_tracks,
-                        long_vias,
-                        req_internal,
-                    ) {
-                        continue;
-                    }
-                    // Also check bump segments don't self-conflict or collide with any other segment of same net?
-                    // (Same-net overlap is electrically legal, though verify we didn't fold onto non-adjacent own segments)
-                    short_tracks.splice(seg_idx..=seg_idx, bump_segs);
-                    *cnt = trial_cnt;
-                    applied = true;
-                    break 'seg_loop;
-                }
-            }
-        }
-        if !applied {
-            break;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn attach_dp_pad(
-    board: &BoardState,
-    outline: &CachedOutline,
-    all_pads: &[WorldPad],
-    net_clr_map: &HashMap<String, f64>,
-    mouth_lanes: &[PadMouthLane],
-    fixed_tracks: &[TrackSegment],
-    fixed_vias: &[Via],
-    corr: Option<&RoutingCorridor>,
-    net_name: &str,
-    pad: &WorldPad,
-    trunk_ep: Point2D,
-    sibling_pad_pt: Point2D,
-    sibling_ep: Point2D,
-    trunk_layer: &str,
-    is_start: bool,
-    width_mm: f64,
-    min_entry_w: f64,
-    ext_clr: f64,
-    min_gap: f64,
-    via_diam: f64,
-    via_drill: f64,
-    provenance: &Provenance,
-    locked: bool,
-    sibling_tracks: &[TrackSegment],
-    sibling_vias: &[Via],
-    tracks_out: &mut Vec<TrackSegment>,
-    vias_out: &mut Vec<Via>,
-    cnt: &mut usize,
-) -> bool {
-    let first_layer = board
-        .stackup
-        .copper_layers
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "F.Cu".into());
-    let last_layer = board
-        .stackup
-        .copper_layers
-        .last()
-        .cloned()
-        .unwrap_or_else(|| "B.Cu".into());
-
-    let pad_layer = if pad.copper_layers.iter().any(|l| l == trunk_layer) {
-        trunk_layer.to_string()
-    } else if let Some(first_cu) = pad.copper_layers.first() {
-        first_cu.clone()
-    } else {
-        return false;
-    };
-
-    let req_internal = min_gap.max(board.rules.min_clearance_mm);
-    let mut added_via: Option<Via> = None;
-    if pad_layer != trunk_layer {
-        if !is_via_site_allowed_for_job(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            net_name,
-            0,
-            width_mm,
-            ext_clr,
-            via_diam,
-            via_drill,
-            corr,
-            trunk_ep.round4(),
-            false,
-        ) {
-            return false;
-        }
-        let v = Via {
-            id: deterministic_uuid(&[
-                "dp_via",
-                net_name,
-                &format!("{:.4},{:.4}", trunk_ep.u, trunk_ep.v),
-            ]),
-            net: net_name.to_string(),
-            at: trunk_ep.round4(),
-            diameter_mm: round4(via_diam),
-            drill_mm: round4(via_drill),
-            layers: (first_layer, last_layer),
-            provenance: provenance.clone(),
-            locked,
-        };
-        if copper_sets_conflict(
-            board,
-            &[],
-            std::slice::from_ref(&v),
-            req_internal,
-            sibling_tracks,
-            sibling_vias,
-            req_internal,
-        ) {
-            return false;
-        }
-        added_via = Some(v);
-    }
-
-    if pad.center.dist(trunk_ep) <= 1e-4 {
-        if let Some(v) = added_via {
-            vias_out.push(v);
-        }
-        return true;
-    }
-
-    let (a, b) = if is_start {
-        (pad.center.round4(), trunk_ep.round4())
-    } else {
-        (trunk_ep.round4(), pad.center.round4())
-    };
-    let cand_a = octilinearize_polyline(&[a, b]);
-    let cand_b = {
-        let mut rev = octilinearize_polyline(&[b, a]);
-        rev.reverse();
-        rev
-    };
-    let sibling_mid = sibling_pad_pt.lerp(sibling_ep, 0.5);
-    let score_outward = |pts: &[Point2D]| -> f64 {
-        pts.windows(2)
-            .map(|w| {
-                kinection_model::geom::point_to_segment_distance(sibling_pad_pt, w[0], w[1])
-                    .min(kinection_model::geom::point_to_segment_distance(
-                        sibling_ep, w[0], w[1],
-                    ))
-                    .min(kinection_model::geom::point_to_segment_distance(
-                        sibling_mid,
-                        w[0],
-                        w[1],
-                    ))
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let ordered_cands = if score_outward(&cand_b) > score_outward(&cand_a) + 1e-5 {
-        [&cand_b, &cand_a]
-    } else {
-        [&cand_a, &cand_b]
-    };
-
-    let mut try_ws = vec![width_mm];
-    if min_entry_w + 1e-4 < width_mm {
-        try_ws.push(min_entry_w);
-    }
-    for w_stub in try_ws {
-        for pts in ordered_cands {
-            let ok = pts.windows(2).all(|w| {
-                w[0].dist(w[1]) <= 1e-5
-                    || is_track_segment_clean(
-                        board,
-                        outline,
-                        all_pads,
-                        net_clr_map,
-                        net_name,
-                        ext_clr,
-                        &pad_layer,
-                        w[0],
-                        w[1],
-                        w_stub,
-                    )
-            });
-            if !ok {
-                continue;
-            }
-            let mut trial_segs = Vec::new();
-            let mut trial_cnt = *cnt;
-            emit_segments_into(
-                net_name,
-                &pad_layer,
-                w_stub,
-                provenance,
-                locked,
-                pts,
-                &mut trial_cnt,
-                &mut trial_segs,
-            );
-            let via_slice = added_via.as_slice();
-            if copper_sets_conflict(
-                board,
-                &trial_segs,
-                via_slice,
-                req_internal,
-                sibling_tracks,
-                sibling_vias,
-                req_internal,
-            ) {
-                continue;
-            }
-            if let Some(v) = added_via {
-                vias_out.push(v);
-            }
-            *cnt = trial_cnt;
-            tracks_out.extend(trial_segs);
-            return true;
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_dp_copper(
-    board: &BoardState,
-    outline: &CachedOutline,
-    all_pads: &[WorldPad],
-    net_clr_map: &HashMap<String, f64>,
-    mouth_lanes: &[PadMouthLane],
-    fixed_tracks: &[TrackSegment],
-    fixed_vias: &[Via],
-    corr: Option<&RoutingCorridor>,
-    ext_clr: f64,
-    min_gap: f64,
-    pos_tracks: Vec<TrackSegment>,
-    pos_vias: Vec<Via>,
-    neg_tracks: Vec<TrackSegment>,
-    neg_vias: Vec<Via>,
-) -> Option<DiffPairCopper> {
-    for seg in pos_tracks.iter().chain(neg_tracks.iter()) {
-        if !is_track_segment_clean(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            &seg.net,
-            ext_clr,
-            &seg.layer,
-            seg.start,
-            seg.end,
-            seg.width_mm,
-        ) {
-            return None;
-        }
-    }
-    for via in pos_vias.iter().chain(neg_vias.iter()) {
-        if !is_via_site_allowed_for_job(
-            board,
-            outline,
-            all_pads,
-            net_clr_map,
-            mouth_lanes,
-            fixed_tracks,
-            fixed_vias,
-            &via.net,
-            0,
-            board.rules.min_track_width_mm,
-            ext_clr,
-            via.diameter_mm,
-            via.drill_mm,
-            corr,
-            via.at,
-            false,
-        ) {
-            return None;
-        }
-    }
-    let req_internal = min_gap.max(board.rules.min_clearance_mm);
-    if copper_sets_conflict(
-        board,
-        &pos_tracks,
-        &pos_vias,
-        req_internal,
-        &neg_tracks,
-        &neg_vias,
-        req_internal,
-    ) {
-        return None;
-    }
-    Some((pos_tracks, pos_vias, neg_tracks, neg_vias))
 }

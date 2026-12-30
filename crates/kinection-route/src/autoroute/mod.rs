@@ -1,3 +1,4 @@
+mod bus_channel;
 mod diagnostics;
 mod diffpair;
 mod embed;
@@ -6,9 +7,11 @@ mod shove;
 mod sketch;
 mod steiner;
 
+use self::bus_channel::pre_route_permuted_bus_channels;
 use self::diagnostics::{
-    build_portal_timeout_bottleneck, describe_unreachable_net, greedy_conflict_free_subset,
-    identify_nearby_blockers, identify_pad_blockers, nearest_components_to_rect,
+    build_portal_timeout_bottleneck, describe_narrowest_passage, describe_unreachable_net,
+    greedy_conflict_free_subset, identify_nearby_blockers, identify_pad_blockers,
+    nearest_components_to_rect,
 };
 use self::diffpair::route_coupled_diffpairs;
 use self::embed::{embed_job_branches, widen_committed_power_trunks, ContinuousRouteEnv};
@@ -47,6 +50,10 @@ pub struct BottleneckInfo {
     pub blocking_items: Vec<String>,
     pub requested_tracks: usize,
     pub estimated_capacity: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossing_pairs: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,7 +146,10 @@ pub struct PartialNetInfo {
 struct RouteJob {
     net: String,
     net_id: i32,
+    /// Routing priority tier (`0` = critical/max-length/skew/crystal, `1` = wide power, `2` = standard signals/buses, #33).
+    priority_tier: u8,
     nominal_width_mm: f64,
+    min_width_mm: f64,
     width_mm: f64,
     clearance_mm: f64,
     via_diam_mm: f64,
@@ -148,6 +158,7 @@ struct RouteJob {
     skew_slack_mm: f64,
     mask: JobTopoMask,
     clusters: Vec<TerminalCluster>,
+    pad_clusters: Vec<Vec<WorldPad>>,
     pads: Vec<WorldPad>,
 }
 
@@ -156,6 +167,7 @@ struct RoutedSolution {
     branches: Vec<TopoBranch>,
     tracks: Vec<TrackSegment>,
     vias: Vec<Via>,
+    tap_points: Vec<(String, Point2D)>,
     bbox: Rect2D,
 }
 
@@ -517,6 +529,7 @@ fn route_job_topological(
                     exact_anchor: c_pt,
                     launch_pt: c_pt,
                     escape_width: None,
+                    is_steiner_tap: true,
                 });
             }
         }
@@ -612,6 +625,43 @@ fn execute_gridless_pass(
         .track_width_mm
         .max(board.rules.min_track_width_mm);
 
+    // Precompute criticality-ordered routing tiers (#33):
+    // Tier 0 = max_lengths / skew_groups / crystal oscillator nets; Tier 1 = wide power; Tier 2 = signals/buses.
+    let mut critical_nets: BTreeSet<String> = BTreeSet::new();
+    for ml in &board.rules.max_lengths {
+        critical_nets.extend(board.select_nets(&ml.nets));
+    }
+    for sg in &board.rules.skew_groups {
+        critical_nets.extend(board.select_nets(&sg.nets));
+    }
+    for comp in &board.components {
+        let pfx: String = comp
+            .refdes
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let fp_u = comp.footprint_id.to_ascii_uppercase();
+        let is_xtal = (2..=4).contains(&comp.pads.len())
+            && (matches!(pfx.as_str(), "Y" | "X" | "XTAL")
+                || fp_u.contains("CRYSTAL")
+                || fp_u.contains("XTAL")
+                || fp_u.contains("RESONATOR"));
+        if is_xtal {
+            for p in &comp.pads {
+                if let Some(n) = &p.net {
+                    if board
+                        .find_net(n)
+                        .is_some_and(|nd| nd.role != NetRole::Pour && nd.pads.len() <= 5)
+                    {
+                        critical_nets.insert(n.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut already_routed = Vec::new();
     let mut jobs: Vec<RouteJob> = Vec::new();
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
@@ -648,6 +698,13 @@ fn execute_gridless_pass(
         }
 
         let nominal_width_mm = board.rules.effective_width(net_def);
+        let min_width_mm = board.rules.effective_min_width(net_def);
+        let has_explicit_min_w = net_def
+            .netclass
+            .as_deref()
+            .and_then(|nc| board.rules.netclasses.get(nc))
+            .and_then(|r| r.min_width_mm)
+            .is_some();
         let clearance_mm = board.rules.effective_clearance(net_def);
         let (via_diam_mm, via_drill_mm) = board.rules.effective_via(net_def);
         let net_id = *net_id_map.get(net_name).unwrap_or(&0);
@@ -659,21 +716,36 @@ fn execute_gridless_pass(
             .collect();
 
         // Always attempt full `nominal_width_mm` FIRST (relying on `steiner.rs` fine-pitch
-        // pad-entry neckdown!) so wide power trunks reserve real trunk space against signal nets
-        // instead of shrinking to `base_signal_w` unconditionally.
+        // pad-entry neckdown!) so wide power trunks reserve real trunk space against signal nets,
+        // then step cleanly down to `floor_w` (strictly `>= min_width_mm`) if needed (#32).
+        let floor_w = if has_explicit_min_w {
+            min_width_mm
+        } else {
+            base_signal_w.min(nominal_width_mm).max(min_width_mm)
+        };
         let mut candidate_widths = vec![nominal_width_mm];
-        if nominal_width_mm > base_signal_w + 1e-4 {
-            if nominal_width_mm > 0.45 && 0.40 > base_signal_w + 0.05 {
-                candidate_widths.push(0.40);
+        if nominal_width_mm > floor_w + 1e-4 {
+            for frac in [0.75, 0.50] {
+                let mid_w = kinection_model::round4(floor_w + (nominal_width_mm - floor_w) * frac);
+                if mid_w < nominal_width_mm - 0.02
+                    && mid_w > floor_w + 0.02
+                    && !candidate_widths.iter().any(|&w| (w - mid_w).abs() < 0.02)
+                {
+                    candidate_widths.push(mid_w);
+                }
             }
-            candidate_widths.push(base_signal_w);
+            candidate_widths.push(floor_w);
         }
 
         let mut built: Option<(f64, Vec<TerminalCluster>, JobTopoMask)> = None;
         let mut best_partial: Option<(Vec<usize>, f64, Vec<TerminalCluster>, JobTopoMask)> = None;
 
         for &cand_w in &candidate_widths {
-            let neck_w = base_signal_w.min(cand_w).min(nominal_width_mm);
+            let neck_w = if has_explicit_min_w {
+                min_width_mm.min(cand_w).min(nominal_width_mm)
+            } else {
+                base_signal_w.min(cand_w).min(nominal_width_mm)
+            };
             let clusters = build_gridless_terminal_clusters(
                 board,
                 &pgraph,
@@ -772,11 +844,20 @@ fn execute_gridless_pass(
         };
 
         let skew_slack_mm = short_skew_nets.get(net_name).copied().unwrap_or(0.0);
+        let priority_tier = if critical_nets.contains(net_name) {
+            0
+        } else if nominal_width_mm > base_signal_w + 1e-4 || net_def.role == NetRole::Power {
+            1
+        } else {
+            2
+        };
 
         jobs.push(RouteJob {
             net: net_name.clone(),
             net_id,
+            priority_tier,
             nominal_width_mm,
+            min_width_mm: floor_w,
             width_mm,
             clearance_mm,
             via_diam_mm,
@@ -785,12 +866,17 @@ fn execute_gridless_pass(
             skew_slack_mm,
             mask,
             clusters,
+            pad_clusters: conn.pad_clusters,
             pads: net_pads,
         });
     }
 
-    // Wide nets first; within a width class preserve caller selection order (bus order for `BUS[*]`)!
-    jobs.sort_by(|a, b| b.width_mm.total_cmp(&a.width_mm));
+    // Critical nets first, then wide power nets, then signals/buses (preserving caller bus order within each tier, #33)!
+    jobs.sort_by(|a, b| {
+        a.priority_tier
+            .cmp(&b.priority_tier)
+            .then_with(|| b.width_mm.total_cmp(&a.width_mm))
+    });
 
     let provenance = Provenance::Auto {
         group: if is_repair {
@@ -801,13 +887,33 @@ fn execute_gridless_pass(
         phase: cfg.phase,
     };
 
+    let mut solutions: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
+    let mut fixed_infeasible: Vec<bool> = vec![false; jobs.len()];
+
+    // Global 2-layer orthogonal channel stage (#31): solve fine-pitch permuted buses via
+    // 45-degree F.Cu fanout + VCG/Left-Edge B.Cu row packing BEFORE iterative PathFinder!
+    let bus_seeded = pre_route_permuted_bus_channels(
+        &env,
+        &jobs,
+        &mut solutions,
+        &fixed_infeasible,
+        cfg,
+        &provenance,
+    );
+    if cfg.progress && bus_seeded > 0 {
+        eprintln!("route-auto: global bus channel stage pre-routed {bus_seeded} net(s)");
+    }
+
     let mut congestion = PortalCongestion::new(&pgraph);
-    // Global Topological Pre-Sketch: stamp every job's initial CDT portal & via flow before
-    // geometric embedding on `iter == 0` so River-Routing portal lane partitioning (`sketch.rs`)
-    // sees the entire multi-net bus simultaneously instead of letting early nets hog the center!
+    // Global Topological Pre-Sketch: stamp every unseeded job's initial CDT portal & via flow
+    // before geometric embedding on `iter == 0` so River-Routing portal lane partitioning
+    // (`sketch.rs`) sees the entire multi-net bus simultaneously!
     let mut pre_sketched: Vec<Option<Vec<TopoBranch>>> = vec![None; jobs.len()];
     if jobs.len() >= 2 {
         for (ji, job) in jobs.iter().enumerate() {
+            if solutions[ji].is_some() {
+                continue;
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
@@ -818,11 +924,17 @@ fn execute_gridless_pass(
         }
     }
 
-    let mut solutions: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
-    let max_iters = cfg.max_iters.max(1);
+    let empty_congestion = PortalCongestion::new(&pgraph);
+    let empty_sols: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
+    let max_iters = if jobs.is_empty() {
+        0
+    } else {
+        cfg.max_iters.max(1)
+    };
     let mut iterations_used = 0usize;
     let mut best_snapshot: Option<(usize, f64, Vec<Option<RoutedSolution>>)> = None;
     let mut no_improve_iters = 0usize;
+    let mut stagnated = false;
 
     for iter in 0..max_iters {
         if iter > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
@@ -837,9 +949,14 @@ fn execute_gridless_pass(
 
         let mut need_reroute = vec![false; jobs.len()];
         if iter == 0 {
-            need_reroute.fill(true);
+            for (ji, flag) in need_reroute.iter_mut().enumerate() {
+                *flag = solutions[ji].is_none() && !fixed_infeasible[ji];
+            }
         } else {
             for (ji, sol_opt) in solutions.iter().enumerate() {
+                if fixed_infeasible[ji] {
+                    continue;
+                }
                 if sol_opt.is_none() {
                     need_reroute[ji] = true;
                     // Also rip up & penalize nearby peer solutions around `ji`'s terminals so
@@ -852,7 +969,7 @@ fn execute_gridless_pass(
                             }
                         }
                         for (pj, p_opt) in solutions.iter().enumerate() {
-                            if pj != ji {
+                            if pj != ji && !fixed_infeasible[pj] {
                                 if let Some(psol) = p_opt {
                                     if psol.bbox.expand(2.0).intersects(j_bb.expand(2.0)) {
                                         need_reroute[pj] = true;
@@ -892,7 +1009,7 @@ fn execute_gridless_pass(
 
         let mut any_changed = false;
         for ji in 0..jobs.len() {
-            if !need_reroute[ji] {
+            if !need_reroute[ji] || fixed_infeasible[ji] {
                 continue;
             }
             if (iter > 0 || ji > 0) && deadline.is_some_and(|d| Instant::now() >= d) {
@@ -985,6 +1102,237 @@ fn execute_gridless_pass(
                     }
                 }
             }
+
+            // 4. Geometric width fallback down to `job.min_width_mm` (#32):
+            //    Distinguish fixed-obstacle width bottlenecks (where even solo routing against
+            //    fixed obstacles alone fails at `width_mm` -> narrow immediately on `iter == 0`)
+            //    from negotiable peer congestion (where solo routing succeeds at `width_mm` ->
+            //    preserve full nominal width while PathFinder negotiates peers, falling back
+            //    only if still blocked after `iter >= 5`)!
+            let mut solo_failed_at_cur_w = false;
+            if solutions[ji].is_none() {
+                let solo_cur = route_job_topological(&pgraph, &empty_congestion, &jobs[ji], 0.0)
+                    .and_then(|brs| {
+                        embed_job_branches(
+                            &env,
+                            &empty_congestion,
+                            &jobs,
+                            &empty_sols,
+                            ji,
+                            &brs,
+                            cfg,
+                            &provenance,
+                            0.0,
+                            true,
+                        )
+                    });
+                solo_failed_at_cur_w = solo_cur.is_none();
+            }
+
+            if solutions[ji].is_none()
+                && jobs[ji].width_mm > jobs[ji].min_width_mm + 1e-4
+                && (solo_failed_at_cur_w || iter >= 5)
+            {
+                let cur_w = jobs[ji].width_mm;
+                let floor_w = jobs[ji].min_width_mm;
+                let mut fallback_widths: Vec<f64> = Vec::new();
+                for frac in [0.65, 0.35] {
+                    let mw = kinection_model::round4(floor_w + (cur_w - floor_w) * frac);
+                    if mw < cur_w - 0.02 && mw > floor_w + 0.02 {
+                        fallback_widths.push(mw);
+                    }
+                }
+                fallback_widths.push(floor_w);
+                let orig_job = jobs[ji].clone();
+                let corr = board.corridor_for_net(&orig_job.net);
+                let mut narrowed_ok = false;
+                for cand_w in fallback_widths {
+                    let neck_w = orig_job.min_width_mm.min(cand_w);
+                    let clusters = build_gridless_terminal_clusters(
+                        board,
+                        &pgraph,
+                        &outline,
+                        &all_pads,
+                        &net_clr_map,
+                        &orig_job.net,
+                        orig_job.clearance_mm,
+                        neck_w,
+                        cand_w,
+                        &orig_job.pad_clusters,
+                    );
+                    let mask = build_job_topo_mask(
+                        board,
+                        &pgraph,
+                        &outline,
+                        &all_pads,
+                        &net_clr_map,
+                        &fixed_tracks,
+                        &fixed_vias,
+                        &orig_job.net,
+                        orig_job.net_id,
+                        &orig_job.pads,
+                        cand_w,
+                        orig_job.clearance_mm,
+                        orig_job.via_diam_mm,
+                        orig_job.via_drill_mm,
+                        corr,
+                        cfg.default_via_cost,
+                        false,
+                    );
+                    jobs[ji].width_mm = cand_w;
+                    jobs[ji].portal_pitch_mm =
+                        (cand_w + orig_job.clearance_mm + orig_job.skew_slack_mm) as f32;
+                    jobs[ji].clusters = clusters;
+                    jobs[ji].mask = mask;
+
+                    if let Some(brs) =
+                        route_job_topological(&pgraph, &congestion, &jobs[ji], pressure)
+                    {
+                        if let Some(sol) = embed_job_branches(
+                            &env,
+                            &congestion,
+                            &jobs,
+                            &solutions,
+                            ji,
+                            &brs,
+                            cfg,
+                            &provenance,
+                            pressure,
+                            true,
+                        )
+                        .or_else(|| {
+                            embed_job_branches(
+                                &env,
+                                &congestion,
+                                &jobs,
+                                &solutions,
+                                ji,
+                                &brs,
+                                cfg,
+                                &provenance,
+                                pressure,
+                                false,
+                            )
+                        }) {
+                            congestion.stamp_branches(
+                                &pgraph,
+                                ji,
+                                jobs[ji].portal_pitch_mm,
+                                &sol.branches,
+                            );
+                            solutions[ji] = Some(sol);
+                            any_changed = true;
+                            narrowed_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !narrowed_ok {
+                    jobs[ji] = orig_job;
+                }
+            }
+
+            // 5. Multi-terminal partial-cluster geometric fallback & fixed-infeasible early detection (#32):
+            //    If a net STILL failed even after any width fallback down to `min_width_mm`,
+            //    test solo geometric embeddability against fixed obstacles alone. For 3+ cluster
+            //    nets, drop unreachable cluster(s) so routable branches still commit cleanly; if 0
+            //    branches can embed solo, mark `fixed_infeasible[ji] = true` so subsequent
+            //    iterations never spin or rip up peers!
+            if solutions[ji].is_none() && solo_failed_at_cur_w {
+                let solo_ok = route_job_topological(&pgraph, &empty_congestion, &jobs[ji], 0.0)
+                    .and_then(|brs| {
+                        embed_job_branches(
+                            &env,
+                            &empty_congestion,
+                            &jobs,
+                            &empty_sols,
+                            ji,
+                            &brs,
+                            cfg,
+                            &provenance,
+                            0.0,
+                            true,
+                        )
+                    });
+                if solo_ok.is_none() {
+                    let req_indices: Vec<usize> = jobs[ji]
+                        .clusters
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| !c.is_trunk_only)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let mut recovered_partial = false;
+                    if req_indices.len() >= 3 && !partial_jobs.contains_key(&jobs[ji].net) {
+                        let orig_clusters = jobs[ji].clusters.clone();
+                        let total_req = req_indices.len();
+                        for &drop_ci in &req_indices {
+                            jobs[ji].clusters = orig_clusters
+                                .iter()
+                                .enumerate()
+                                .filter(|&(idx, _)| idx != drop_ci)
+                                .map(|(_, c)| c.clone())
+                                .collect();
+                            if let Some(brs) =
+                                route_job_topological(&pgraph, &congestion, &jobs[ji], pressure)
+                            {
+                                if let Some(sol) = embed_job_branches(
+                                    &env,
+                                    &congestion,
+                                    &jobs,
+                                    &solutions,
+                                    ji,
+                                    &brs,
+                                    cfg,
+                                    &provenance,
+                                    pressure,
+                                    true,
+                                )
+                                .or_else(|| {
+                                    embed_job_branches(
+                                        &env,
+                                        &congestion,
+                                        &jobs,
+                                        &solutions,
+                                        ji,
+                                        &brs,
+                                        cfg,
+                                        &provenance,
+                                        pressure,
+                                        false,
+                                    )
+                                }) {
+                                    let unreachable = jobs[ji]
+                                        .pad_clusters
+                                        .get(drop_ci)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    partial_jobs.insert(
+                                        jobs[ji].net.clone(),
+                                        (total_req - 1, total_req, unreachable),
+                                    );
+                                    congestion.stamp_branches(
+                                        &pgraph,
+                                        ji,
+                                        jobs[ji].portal_pitch_mm,
+                                        &sol.branches,
+                                    );
+                                    solutions[ji] = Some(sol);
+                                    any_changed = true;
+                                    recovered_partial = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !recovered_partial {
+                            jobs[ji].clusters = orig_clusters;
+                        }
+                    }
+                    if !recovered_partial {
+                        fixed_infeasible[ji] = true;
+                    }
+                }
+            }
         }
 
         // Update CDT portal & via congestion history where demand exceeds physical portal free span
@@ -1028,19 +1376,31 @@ fn execute_gridless_pass(
             no_improve_iters += 1;
         }
 
+        let routable_jobs = jobs.len() - fixed_infeasible.iter().filter(|&&b| b).count();
         if cfg.progress && jobs.len() > 1 {
-            let conflicts = jobs.len().saturating_sub(committed_now.len());
-            let missing = solutions.iter().filter(|s| s.is_none()).count();
+            let conflicts = routable_jobs.saturating_sub(committed_now.len());
+            let missing = solutions
+                .iter()
+                .enumerate()
+                .filter(|&(ji, s)| s.is_none() && !fixed_infeasible[ji])
+                .count();
             eprintln!(
                 "route-auto: iter {}/{max_iters}: {conflicts} conflict(s), {missing} unrouted",
                 iter + 1
             );
         }
 
-        if committed_now.len() == jobs.len() {
+        if committed_now.len() >= routable_jobs {
             break;
         }
-        if (!any_over && !any_changed) || (iter >= 24 && no_improve_iters >= 18) {
+        if !any_over && !any_changed {
+            break;
+        }
+        // Stagnation / oscillation early-stop (#31): if conflict count fails to improve across
+        // consecutive iterations without progress, stop early and diagnose crossing pairs!
+        let stag_limit = if routable_jobs <= 4 { 10 } else { 16 };
+        if iter >= stag_limit && no_improve_iters >= stag_limit {
+            stagnated = true;
             break;
         }
     }
@@ -1067,11 +1427,13 @@ fn execute_gridless_pass(
     let committed_set: BTreeSet<usize> = committed_indices.iter().copied().collect();
 
     // Evaluate solo reachability for any uncommitted jobs against fixed obstacles BEFORE mutating `board`!
-    let empty_congestion = PortalCongestion::new(&pgraph);
-    let empty_sols: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
     let mut solo_outcomes: Vec<(usize, Option<Vec<TopoBranch>>)> = Vec::new();
     for (ji, job) in jobs.iter().enumerate() {
         if committed_set.contains(&ji) {
+            continue;
+        }
+        if fixed_infeasible[ji] {
+            solo_outcomes.push((ji, None));
             continue;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1122,7 +1484,62 @@ fn execute_gridless_pass(
     for &ji in &committed_indices {
         let net = &jobs[ji].net;
         let Some((routed_clusters, total_clusters, pads)) = partial_jobs.get(net) else {
-            routed.push(net.clone());
+            // Post-commit connectivity gate (#29): verify with the exact same `net_connectivity`
+            // check used by `inspect` so a net with any open cluster is NEVER falsely reported routed!
+            let post_conn = board.net_connectivity(net);
+            if post_conn.is_fully_routed() {
+                routed.push(net.clone());
+                continue;
+            }
+            let open_clusters = post_conn.pad_clusters.len();
+            let largest_idx = post_conn
+                .pad_clusters
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, c)| c.len())
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let mut open_pads: Vec<UnreachablePad> = Vec::new();
+            let mut insts: Vec<String> = Vec::new();
+            for (ci, cl) in post_conn.pad_clusters.iter().enumerate() {
+                if ci == largest_idx {
+                    continue;
+                }
+                for p in cl {
+                    insts.push(p.component_path.clone());
+                    open_pads.push(UnreachablePad {
+                        pad: format!("{}.{}", p.component_path, p.pad_number),
+                        location: p.center.round4(),
+                        blocked_by: vec!["post-commit copper discontinuity".to_string()],
+                    });
+                }
+            }
+            let pts: Vec<Point2D> = open_pads.iter().map(|u| u.location).collect();
+            let mut d = Diagnostic::error(
+                codes::ROUTE_INFEASIBLE,
+                format!(
+                    "Net '{net}' committed copper left {open_clusters} disconnected pad clusters (open pads: {})",
+                    open_pads
+                        .iter()
+                        .map(|u| u.pad.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .with_nets([net.clone()])
+            .with_instances(insts);
+            if pts.len() == 1 {
+                d = d.with_location(pts[0]);
+            } else if let Some(r) = Rect2D::from_points(&pts) {
+                d = d.with_region(r.expand(0.5));
+            }
+            diagnostics.push(d);
+            partial.push(PartialNetInfo {
+                net: net.clone(),
+                routed_clusters: 1,
+                total_clusters: open_clusters,
+                unreachable_pads: open_pads,
+            });
             continue;
         };
         let unreachable_pads: Vec<UnreachablePad> = pads
@@ -1206,26 +1623,49 @@ fn execute_gridless_pass(
             solo_branches_for_timeout.push((ji, brs));
         } else {
             let blockers = identify_nearby_blockers(board, &all_pads, &job.net);
+            let passage = describe_narrowest_passage(&pgraph, job);
             if first_infeasible_blockers.is_empty() {
                 first_infeasible_blockers = blockers.clone();
                 let pts: Vec<Point2D> = job.pads.iter().map(|p| p.center).collect();
                 first_infeasible_region = Rect2D::from_points(&pts).map(|r| r.expand(2.0));
             }
-            diagnostics.push(
-                Diagnostic::error(
-                    codes::ROUTE_INFEASIBLE,
+            let passage_note = passage
+                .as_ref()
+                .map(|(layer, pt, avail, req)| {
                     format!(
-                        "Net '{}' is topologically unreachable against fixed obstacles/corridors (blocking items: {})",
-                        job.net,
-                        if blockers.is_empty() {
-                            "keepout/corridor/outline".to_string()
-                        } else {
-                            blockers.join(", ")
+                        "; narrowest passage on {layer} at ({:.2}, {:.2}): available {:.2} mm < required {:.2} mm",
+                        pt.u, pt.v, avail, req
+                    )
+                })
+                .unwrap_or_default();
+            let mut diag = Diagnostic::error(
+                codes::ROUTE_INFEASIBLE,
+                format!(
+                    "Net '{}' is topologically unreachable against fixed obstacles/corridors (blocking items: {}){}",
+                    job.net,
+                    if blockers.is_empty() {
+                        "keepout/corridor/outline".to_string()
+                    } else {
+                        blockers.join(", ")
+                    },
+                    passage_note
+                ),
+            )
+            .with_nets([job.net.clone()]);
+            if let Some((layer, pt, avail, req)) = passage {
+                diag = diag
+                    .with_layer(layer.clone())
+                    .with_location(pt)
+                    .with_details(serde_json::json!({
+                        "narrowest_passage": {
+                            "layer": layer,
+                            "location": pt,
+                            "available_mm": kinection_model::round4(avail),
+                            "required_mm": kinection_model::round4(req),
                         }
-                    ),
-                )
-                .with_nets([job.net.clone()]),
-            );
+                    }));
+            }
+            diagnostics.push(diag);
             infeasible.push(job.net.clone());
         }
     }
@@ -1239,18 +1679,26 @@ fn execute_gridless_pass(
             &solutions,
             &committed_indices,
             &solo_branches_for_timeout,
+            stagnated,
         );
+        let hint_suffix = bn
+            .hint
+            .as_deref()
+            .map(|h| format!(" — {h}"))
+            .unwrap_or_default();
         diagnostics.push(
             Diagnostic::warning(
                 codes::ROUTE_TIMEOUT,
                 format!(
-                    "Negotiation timed out after {} iterations ({} nets unrouted; bottleneck on {} between [{}]: requested {} tracks vs estimated capacity {})",
+                    "Negotiation {} after {} iterations ({} nets unrouted; bottleneck on {} between [{}]: requested {} tracks vs estimated capacity {}){}",
+                    if stagnated { "stagnated" } else { "timed out" },
                     iterations_used,
                     timeout.len(),
                     bn.layer,
                     bn.between.join(", "),
                     bn.requested_tracks,
-                    bn.estimated_capacity
+                    bn.estimated_capacity,
+                    hint_suffix
                 ),
             )
             .with_layer(bn.layer.clone())
@@ -1273,6 +1721,8 @@ fn execute_gridless_pass(
             blocking_items: first_infeasible_blockers,
             requested_tracks: infeasible.len(),
             estimated_capacity: 0,
+            crossing_pairs: Vec::new(),
+            hint: None,
         })
     } else {
         None

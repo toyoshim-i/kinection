@@ -109,6 +109,32 @@ impl<'a> ContinuousRouteEnv<'a> {
                 return false;
             }
         }
+        for gfx in &self.pgraph.fp_copper {
+            if &gfx.layer == lname
+                && !gfx.allows_net(net_name)
+                && gfx.bbox.expand(half_w + net_clr + 0.05).contains(pt)
+                && gfx.dist_to_point(pt) < half_w + net_clr - 1e-5
+            {
+                return false;
+            }
+        }
+        for op in &self.pgraph.mask_openings {
+            if &op.copper_layer == lname
+                && op.bbox.expand(half_w + 0.05).contains(pt)
+                && op.dist_to_point(pt) < half_w - 1e-4
+            {
+                let min_own = own_pads
+                    .iter()
+                    .filter(|p| {
+                        p.component_path == op.component_path && p.copper_layers.contains(lname)
+                    })
+                    .map(|p| p.dist_to_point(pt))
+                    .fold(f64::INFINITY, f64::min);
+                if !(min_own <= 0.02 || (min_own <= 0.18 && op.dist_to_boundary(pt) <= 0.20)) {
+                    return false;
+                }
+            }
+        }
         let max_clr = net_clr.max(0.50);
         let mut hits = Vec::new();
         self.pad_bvh.query_rect(
@@ -232,6 +258,25 @@ impl<'a> ContinuousRouteEnv<'a> {
         for kz in &self.board.keepouts {
             if keepout_forbids_track(kz, lname, net_name)
                 && segment_hits_keepout(a, b, half_w, &kz.polygon)
+            {
+                return false;
+            }
+        }
+        for gfx in &self.pgraph.fp_copper {
+            if &gfx.layer == lname
+                && !gfx.allows_net(net_name)
+                && gfx
+                    .bbox
+                    .expand(half_w + net_clr + 0.05)
+                    .intersects_segment(a, b)
+                && gfx.dist_to_segment(a, b) < half_w + net_clr - 1e-5
+            {
+                return false;
+            }
+        }
+        for op in &self.pgraph.mask_openings {
+            if &op.copper_layer == lname
+                && op.segment_intrudes_outside_own_pads(a, b, width_mm, net_name, self.all_pads)
             {
                 return false;
             }
@@ -475,10 +520,11 @@ pub(super) fn embed_job_branches(
 
     let mut tracks: Vec<TrackSegment> = Vec::new();
     let mut vias: Vec<Via> = Vec::new();
+    let mut tap_points: Vec<(String, Point2D)> = Vec::new();
     let mut seg_counter = 0usize;
     let mut via_counter = 0usize;
 
-    for br in branches {
+    for (br_idx, br) in branches.iter().enumerate() {
         // Resolve continuous via coordinates first (nudging around peer vias/tracks when needed!)
         let mut resolved_vias: Vec<Point2D> = Vec::with_capacity(br.vias.len());
         for (vi_idx, &(_, raw_vpt)) in br.vias.iter().enumerate() {
@@ -531,6 +577,73 @@ pub(super) fn embed_job_branches(
 
             let lname = &env.pgraph.layers[adj_run.layer].layer_name;
 
+            // 0. If this branch begins at a topological Steiner T-tap on an earlier branch, snap
+            //    its start strictly onto the nearest real embedded track/via of earlier branches
+            //    on the same layer so T-junctions NEVER start in free space (#29)!
+            let mut snapped_from_tap = false;
+            if ri == 0 && adj_run.start_is_tap {
+                if br_idx == 0 {
+                    return None;
+                }
+                let raw_tap = adj_run.start_anchor;
+                let mut best_pt: Option<Point2D> = None;
+                let mut best_dist = f64::INFINITY;
+                let mut best_seg_idx: Option<usize> = None;
+
+                for (si, prev_seg) in tracks.iter().enumerate() {
+                    if prev_seg.layer != *lname {
+                        continue;
+                    }
+                    let (proj, _) = raw_tap.project_onto_segment(prev_seg.start, prev_seg.end);
+                    let d = raw_tap.dist(proj);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_pt = Some(proj.round4());
+                        best_seg_idx = Some(si);
+                    }
+                }
+                for prev_via in &vias {
+                    if env.board.via_spans_layer(prev_via, lname) {
+                        let d = raw_tap.dist(prev_via.at);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_pt = Some(prev_via.at.round4());
+                            best_seg_idx = None;
+                        }
+                    }
+                }
+                let snapped_tap = best_pt?;
+                // Split the tapped parent segment at `snapped_tap` if interior so both KiCad and
+                // downstream shovers see an explicit shared T-junction vertex.
+                if let Some(si) = best_seg_idx {
+                    let orig = tracks[si].clone();
+                    if snapped_tap.dist(orig.start) > 1e-4 && snapped_tap.dist(orig.end) > 1e-4 {
+                        tracks[si].end = snapped_tap;
+                        seg_counter += 1;
+                        tracks.push(TrackSegment {
+                            id: deterministic_uuid(&[
+                                "auto_tap_split",
+                                &orig.id,
+                                &seg_counter.to_string(),
+                                &format!("{:.4},{:.4}", snapped_tap.u, snapped_tap.v),
+                            ]),
+                            net: orig.net,
+                            layer: orig.layer,
+                            width_mm: orig.width_mm,
+                            start: snapped_tap,
+                            end: orig.end,
+                            provenance: orig.provenance,
+                            locked: orig.locked,
+                        });
+                    }
+                }
+                adj_run.start_anchor = snapped_tap;
+                adj_run.start_launch = snapped_tap;
+                adj_run.start_escape_width = None;
+                tap_points.push((lname.clone(), snapped_tap));
+                snapped_from_tap = true;
+            }
+
             // 1. Emit start pad-axis escape stub if present (checking peer conflicts when forbidden!)
             if let Some(neck_w) = adj_run.start_escape_width {
                 if adj_run.start_anchor.dist(adj_run.start_launch) > 1e-5 {
@@ -581,7 +694,7 @@ pub(super) fn embed_job_branches(
                     &adj_run,
                 );
 
-                let oct_pts = synthesize_octilinear_run(
+                let oct_pts = match synthesize_octilinear_run(
                     env,
                     jobs,
                     solutions,
@@ -592,7 +705,22 @@ pub(super) fn embed_job_branches(
                     cfg,
                     pressure,
                     forbid_peer_conflicts,
-                )?;
+                ) {
+                    Some(pts) => pts,
+                    None if snapped_from_tap => synthesize_octilinear_run(
+                        env,
+                        jobs,
+                        solutions,
+                        job_idx,
+                        adj_run.layer,
+                        corr,
+                        &[adj_run.start_launch, adj_run.end_launch],
+                        cfg,
+                        pressure,
+                        forbid_peer_conflicts,
+                    )?,
+                    None => return None,
+                };
 
                 emit_segments_into(
                     &job.net,
@@ -649,6 +777,7 @@ pub(super) fn embed_job_branches(
         branches: branches.to_vec(),
         tracks,
         vias,
+        tap_points,
         bbox,
     })
 }
@@ -800,6 +929,18 @@ pub(super) fn synthesize_octilinear_run(
         }
     }
 
+    let corridor_prefers_bcu_at = |pt: Point2D| -> bool {
+        corridor.is_some_and(|c| {
+            c.layer_costs
+                .get(lname)
+                .is_some_and(|&v| (0.0..=1.0).contains(&v))
+                || c.regions
+                    .iter()
+                    .any(|r| &r.layer == lname && r.rect.contains(pt) && r.cost >= 0.0)
+        })
+    };
+    let is_bcu_return_layer = env.pgraph.has_two_layer_pour && layer_idx == 1;
+
     let bridge_ok = |pts: &[Point2D]| -> bool {
         pts.windows(2).all(|w| {
             if w[0].dist(w[1]) <= 1e-6 {
@@ -823,6 +964,26 @@ pub(super) fn synthesize_octilinear_run(
             });
             if crosses_mouth {
                 return false;
+            }
+            // Do not take the blind direct shortcut through a foreign diffpair/series-resistor gap
+            // or across a protected 2-layer B.Cu return-plane island; let tangent A* route around it!
+            let crosses_gap = env.pgraph.protected_gap_zones.iter().any(|gz| {
+                gz.layer_idx == layer_idx
+                    && !gz.allowed_net_ids.contains(&job.net_id)
+                    && gz.rect.intersects_segment(w[0], w[1])
+            });
+            if crosses_gap {
+                return false;
+            }
+            if is_bcu_return_layer && !corridor_prefers_bcu_at(w[0].lerp(w[1], 0.5)) {
+                let crosses_rp = env
+                    .pgraph
+                    .return_plane_zones
+                    .iter()
+                    .any(|rpz| rpz.rect.intersects_segment(w[0], w[1]));
+                if crosses_rp {
+                    return false;
+                }
             }
             !forbid_peer_conflicts
                 || count_segment_peer_conflicts(
@@ -1235,6 +1396,39 @@ fn route_continuous_tangent_astar(
         }
     }
 
+    // 7. Detour corners around foreign diffpair/pad-gap zones & 2-layer B.Cu return-plane islands (#33)
+    for gz in &env.pgraph.protected_gap_zones {
+        if gz.layer_idx == layer_idx
+            && !gz.allowed_net_ids.contains(&job.net_id)
+            && gz.rect.intersects(search_box)
+        {
+            for c in gz
+                .rect
+                .expand(half_w + job.clearance_mm + 0.25)
+                .to_polygon()
+            {
+                if search_box.contains(c) {
+                    raw_wps.push(c.round4());
+                }
+            }
+        }
+    }
+    if env.pgraph.has_two_layer_pour && layer_idx == 1 {
+        for rpz in &env.pgraph.return_plane_zones {
+            if rpz.rect.intersects(search_box) {
+                for c in rpz
+                    .rect
+                    .expand(half_w + job.clearance_mm + 0.35)
+                    .to_polygon()
+                {
+                    if search_box.contains(c) {
+                        raw_wps.push(c.round4());
+                    }
+                }
+            }
+        }
+    }
+
     // Filter fixed-clean waypoints (`start` = index 0, `goal` = index 1), deduplicate within 0.06 mm,
     // and cap total waypoints to 260 closest to the Funnel rubber-band!
     let mut wps: Vec<Point2D> = Vec::with_capacity(264);
@@ -1415,9 +1609,37 @@ fn route_continuous_tangent_astar(
                         break;
                     }
                     let mid = w[0].lerp(w[1], 0.5);
-                    let cmult = corridor
+                    let mut cmult = corridor
                         .map(|c| c.cell_cost(lname, mid).max(0.25))
                         .unwrap_or(1.0);
+                    if env.pgraph.has_two_layer_pour && layer_idx == 1 {
+                        let corr_wants_bcu = corridor.is_some_and(|c| {
+                            c.layer_costs
+                                .get(lname)
+                                .is_some_and(|&v| (0.0..=1.0).contains(&v))
+                                || c.regions.iter().any(|r| {
+                                    &r.layer == lname && r.rect.contains(mid) && r.cost >= 0.0
+                                })
+                        });
+                        if !corr_wants_bcu {
+                            let mut rp_mult = 1.0_f64;
+                            for rpz in &env.pgraph.return_plane_zones {
+                                if rpz.rect.intersects_segment(w[0], w[1]) {
+                                    rp_mult = rp_mult.max(rpz.bcu_mult as f64);
+                                }
+                            }
+                            cmult *= rp_mult;
+                        }
+                    }
+                    let mut gap_pen = 0.0;
+                    for gz in &env.pgraph.protected_gap_zones {
+                        if gz.layer_idx == layer_idx
+                            && !gz.allowed_net_ids.contains(&job.net_id)
+                            && gz.rect.intersects_segment(w[0], w[1])
+                        {
+                            gap_pen += 28.0;
+                        }
+                    }
                     let mut mouth_pen = 0.0;
                     for lane in &env.pgraph.mouth_lanes {
                         if lane.net_id != job.net_id {
@@ -1447,6 +1669,7 @@ fn route_continuous_tangent_astar(
                     }
                     seg_cost += len * cmult
                         + mouth_pen
+                        + gap_pen
                         + (peer_c as f64) * (pressure as f64).max(1.0) * 18.0;
                 }
                 if !valid {
@@ -1552,6 +1775,35 @@ pub(super) fn tighten_and_chamfer_polyline(
                 && lane.segment_crosses_lane_with_width(a, b, layer_idx, job.width_mm)
         }) {
             return false;
+        }
+        // Never shortcut a deliberate detour back across a foreign diffpair/pad-gap zone
+        // or a protected 2-layer B.Cu return-plane island (#33).
+        if env.pgraph.protected_gap_zones.iter().any(|gz| {
+            gz.layer_idx == layer_idx
+                && !gz.allowed_net_ids.contains(&job.net_id)
+                && gz.rect.intersects_segment(a, b)
+        }) {
+            return false;
+        }
+        if env.pgraph.has_two_layer_pour && layer_idx == 1 {
+            let mid = a.lerp(b, 0.5);
+            let corr_wants_bcu = corridor.is_some_and(|c| {
+                c.layer_costs
+                    .get(lname)
+                    .is_some_and(|&v| (0.0..=1.0).contains(&v))
+                    || c.regions
+                        .iter()
+                        .any(|r| &r.layer == lname && r.rect.contains(mid) && r.cost >= 0.0)
+            });
+            if !corr_wants_bcu
+                && env
+                    .pgraph
+                    .return_plane_zones
+                    .iter()
+                    .any(|rpz| rpz.rect.intersects_segment(a, b))
+            {
+                return false;
+            }
         }
         if forbid_peer_conflicts
             && count_segment_peer_conflicts(
@@ -1914,7 +2166,100 @@ pub(super) fn widen_committed_power_trunks(
                             provenance: orig.provenance,
                             locked: orig.locked,
                         });
+                        did_split = true;
                         break;
+                    }
+                }
+            }
+            // Interior-pinch split: when a long trunk passes through a narrow gap in the middle,
+            // subdivide into ~1.0 mm probes and merge contiguous clean wide runs vs narrow runs!
+            if !did_split && len >= 4.0 {
+                let steps = ((len / 1.0).ceil() as usize).clamp(4, 48);
+                let mut chunk_wide: Vec<bool> = Vec::with_capacity(steps);
+                for s in 0..steps {
+                    let p0 = a.lerp(b, s as f64 / steps as f64).round4();
+                    let p1 = a.lerp(b, (s + 1) as f64 / steps as f64).round4();
+                    chunk_wide.push(is_track_segment_clean(
+                        board,
+                        outline,
+                        all_pads,
+                        net_clr_map,
+                        &job.net,
+                        job.clearance_mm,
+                        &seg_layer,
+                        p0,
+                        p1,
+                        nom,
+                    ));
+                }
+                if chunk_wide.iter().any(|&w| w) && chunk_wide.iter().any(|&w| !w) {
+                    let orig = board.tracks[idx].clone();
+                    let mut runs: Vec<(Point2D, Point2D, f64)> = Vec::new();
+                    let mut s = 0usize;
+                    while s < steps {
+                        let is_w = chunk_wide[s];
+                        let mut e = s + 1;
+                        while e < steps && chunk_wide[e] == is_w {
+                            e += 1;
+                        }
+                        let p0 = if s == 0 {
+                            a
+                        } else {
+                            a.lerp(b, s as f64 / steps as f64).round4()
+                        };
+                        let p1 = if e == steps {
+                            b
+                        } else {
+                            a.lerp(b, e as f64 / steps as f64).round4()
+                        };
+                        let w_run = if is_w
+                            && is_track_segment_clean(
+                                board,
+                                outline,
+                                all_pads,
+                                net_clr_map,
+                                &job.net,
+                                job.clearance_mm,
+                                &seg_layer,
+                                p0,
+                                p1,
+                                nom,
+                            ) {
+                            round4(nom)
+                        } else {
+                            orig.width_mm
+                        };
+                        if let Some(last) = runs.last_mut() {
+                            if (last.2 - w_run).abs() <= 1e-4 {
+                                last.1 = p1;
+                                s = e;
+                                continue;
+                            }
+                        }
+                        runs.push((p0, p1, w_run));
+                        s = e;
+                    }
+                    if runs.len() >= 2 && runs.iter().any(|r| r.2 >= nom - 1e-4) {
+                        board.tracks[idx].start = runs[0].0;
+                        board.tracks[idx].end = runs[0].1;
+                        board.tracks[idx].width_mm = runs[0].2;
+                        for (ri, &(p0, p1, w_run)) in runs.iter().enumerate().skip(1) {
+                            split_new.push(TrackSegment {
+                                id: deterministic_uuid(&[
+                                    "auto_widen_pinch",
+                                    &orig.id,
+                                    &ri.to_string(),
+                                    &format!("{:.4},{:.4}->{:.4},{:.4}", p0.u, p0.v, p1.u, p1.v),
+                                ]),
+                                net: orig.net.clone(),
+                                layer: orig.layer.clone(),
+                                width_mm: w_run,
+                                start: p0,
+                                end: p1,
+                                provenance: orig.provenance.clone(),
+                                locked: orig.locked,
+                            });
+                        }
                     }
                 }
             }

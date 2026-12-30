@@ -281,6 +281,14 @@ fn try_continuous_via_nudge(
 
     for via in &mut new_vias {
         let orig_pt = via.at;
+        // Never nudge a via that anchors an explicit T-tap junction of a multi-terminal branch (#29)!
+        if orig_sol
+            .tap_points
+            .iter()
+            .any(|(_, tp)| tp.dist(orig_pt) <= 0.05)
+        {
+            return false;
+        }
         let vr = via.diameter_mm * 0.5;
         let dr = via.drill_mm * 0.5;
 
@@ -487,6 +495,7 @@ fn try_continuous_via_nudge(
         branches: orig_sol.branches,
         tracks: new_tracks,
         vias: new_vias,
+        tap_points: orig_sol.tap_points,
         bbox,
     });
     true
@@ -535,6 +544,13 @@ fn try_lateral_segment_slide(
     let mut any_shifted = false;
 
     for seg in &orig_sol.tracks {
+        // Protect segments anchored at an explicit T-tap junction so lateral sliding never detaches a T-branch (#29)!
+        if orig_sol.tap_points.iter().any(|(tl, tp)| {
+            tl == &seg.layer && point_to_segment_distance(*tp, seg.start, seg.end) <= 0.05
+        }) {
+            new_tracks.push(seg.clone());
+            continue;
+        }
         let Some(li) = env
             .pgraph
             .layers
@@ -736,6 +752,7 @@ fn try_lateral_segment_slide(
         branches: orig_sol.branches,
         tracks: new_tracks,
         vias: orig_sol.vias,
+        tap_points: orig_sol.tap_points,
         bbox,
     });
     true
@@ -807,6 +824,7 @@ pub(super) fn prune_redundant_via_detours(
                             start_anchor: br.runs[0].start_anchor,
                             start_launch: br.runs[0].start_launch,
                             start_escape_width: br.runs[0].start_escape_width,
+                            start_is_tap: br.runs[0].start_is_tap,
                             end_anchor: br.runs[2].end_anchor,
                             end_launch: br.runs[2].end_launch,
                             end_escape_width: br.runs[2].end_escape_width,

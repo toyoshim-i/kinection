@@ -61,6 +61,7 @@ pub(super) fn build_gridless_terminal_clusters(
                     exact_anchor: exact_anchor.round4(),
                     launch_pt: lp,
                     escape_width,
+                    is_steiner_tap: false,
                 });
                 pushed_any = true;
             }
@@ -74,6 +75,7 @@ pub(super) fn build_gridless_terminal_clusters(
                         exact_anchor: exact_anchor.round4(),
                         launch_pt: lp,
                         escape_width,
+                        is_steiner_tap: false,
                     });
                 }
             }
@@ -238,6 +240,64 @@ pub(super) fn build_gridless_terminal_clusters(
                             })
                     }
                 };
+
+                // When a pad sits inside a non-pad solder-mask opening (e.g., edge-connector gold
+                // fingers), emit axis-aligned exit seeds stepping cleanly out the pad's inner end
+                // beyond the mask opening so tracks never enter sideways through inter-finger gaps!
+                let active_mask_op = pgraph.mask_openings.iter().find(|op| {
+                    &op.copper_layer == lname
+                        && op.component_path == pad.component_path
+                        && op.dist_to_point(pad.center) <= 0.05
+                });
+                if let Some(op) = active_mask_op {
+                    let rad = pad.angle_deg.to_radians();
+                    let (sn, cs) = rad.sin_cos();
+                    let (long_axis, half_long) = if pad.size_w >= pad.size_h {
+                        ((cs, sn), pad.size_w * 0.5)
+                    } else {
+                        ((-sn, cs), pad.size_h * 0.5)
+                    };
+                    let mut emitted_mask_exit = false;
+                    for sign in [1.0_f64, -1.0_f64] {
+                        let du = long_axis.0 * sign;
+                        let dv = long_axis.1 * sign;
+                        for extra in [0.22, 0.45, 0.75] {
+                            let exit_pt = Point2D::new(
+                                pad.center.u + du * (half_long + extra),
+                                pad.center.v + dv * (half_long + extra),
+                            )
+                            .round4();
+                            if op.dist_to_point(exit_pt) >= track_width_mm * 0.5 + 0.02
+                                && is_track_segment_clean(
+                                    board,
+                                    outline,
+                                    all_pads,
+                                    net_clr_map,
+                                    net_name,
+                                    clearance_mm,
+                                    lname,
+                                    pad.center,
+                                    exit_pt,
+                                    track_width_mm,
+                                )
+                            {
+                                push_seed(
+                                    li,
+                                    pad.center,
+                                    exit_pt,
+                                    Some(track_width_mm),
+                                    &mut seen,
+                                    &mut seeds,
+                                );
+                                emitted_mask_exit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if emitted_mask_exit {
+                        continue;
+                    }
+                }
 
                 if direct_full_width_ok {
                     push_seed(li, pad.center, pad.center, None, &mut seen, &mut seeds);
@@ -470,6 +530,7 @@ fn add_continuous_pad_axis_seeds(
                                 exact_anchor: pad.center.round4(),
                                 launch_pt: launch,
                                 escape_width: Some(w_esc),
+                                is_steiner_tap: false,
                             });
                             added += 1;
                             added_dir += 1;

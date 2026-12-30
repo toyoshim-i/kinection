@@ -7,7 +7,8 @@ use kinection_model::geom::{
     point_in_polygon, point_to_segment_distance, segment_to_segment_distance, segments_intersect,
 };
 use kinection_model::{
-    BoardState, PadKind, Point2D, Rect2D, RoutingCorridor, TrackSegment, Via, WorldPad,
+    BoardState, NetRole, PadKind, Point2D, Rect2D, RoutingCorridor, TrackSegment, Via,
+    WorldFootprintCopper, WorldMaskOpening, WorldPad,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
@@ -337,6 +338,10 @@ pub(super) struct LayerCdtGraph {
     pub(super) mesh: CdtMesh,
     pub(super) tri_inside_outline: Vec<bool>,
     pub(super) tri_keepouts: Vec<Vec<usize>>,
+    /// Indices into `BoardPortalGraph::fp_copper` covering this triangle's centroid.
+    pub(super) tri_fp_copper: Vec<Vec<usize>>,
+    /// Indices into `BoardPortalGraph::mask_openings` covering this triangle's centroid.
+    pub(super) tri_mask_openings: Vec<Vec<usize>>,
     /// Owner pad net_id if `tri.centroid` sits directly inside a pad on this layer (`0` otherwise).
     pub(super) tri_pad_owner: Vec<i32>,
     /// Endpoint obstacle metadata `(end_v0, end_v1)` for each CDT portal.
@@ -347,11 +352,32 @@ pub(super) struct LayerCdtGraph {
     pub(super) tri_via_sites: Vec<Vec<usize>>,
 }
 
+/// Soft return-plane preservation region on `B.Cu` (2-layer boards with a Pour net, #33).
+#[derive(Debug, Clone)]
+pub(super) struct ReturnPlaneZone {
+    pub(super) rect: Rect2D,
+    pub(super) bcu_mult: f32,
+}
+
+/// Soft-protected narrow gap between pads of a diffpair series component or between
+/// coupled diffpair tracks, discouraging foreign signal intrusion (#33).
+#[derive(Debug, Clone)]
+pub(super) struct ProtectedGapZone {
+    pub(super) layer_idx: usize,
+    pub(super) rect: Rect2D,
+    pub(super) allowed_net_ids: BTreeSet<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BoardPortalGraph {
     pub(super) layers: Vec<LayerCdtGraph>,
     pub(super) via_sites: Vec<ViaSite>,
     pub(super) mouth_lanes: Vec<PadMouthLane>,
+    pub(super) fp_copper: Vec<WorldFootprintCopper>,
+    pub(super) mask_openings: Vec<WorldMaskOpening>,
+    pub(super) has_two_layer_pour: bool,
+    pub(super) return_plane_zones: Vec<ReturnPlaneZone>,
+    pub(super) protected_gap_zones: Vec<ProtectedGapZone>,
     pub(super) bounds: Rect2D,
 }
 
@@ -361,6 +387,9 @@ pub(super) struct PlanarTopoRun {
     pub(super) start_anchor: Point2D,
     pub(super) start_launch: Point2D,
     pub(super) start_escape_width: Option<f64>,
+    /// True when this run starts from a synthetic topological Steiner T-tap on an earlier branch
+    /// and must snap onto real embedded copper from earlier branches during embedding.
+    pub(super) start_is_tap: bool,
     pub(super) end_anchor: Point2D,
     pub(super) end_launch: Point2D,
     pub(super) end_escape_width: Option<f64>,
@@ -720,6 +749,144 @@ pub(super) fn build_board_portal_graph(
         }
     }
 
+    let fp_copper = board.world_footprint_copper();
+    let mask_openings = board.world_mask_openings();
+
+    // Precompute 2-layer return-plane protection zones & diffpair/pad-gap guard zones (#33)
+    let has_two_layer_pour = board.stackup.copper_layers.len() == 2
+        && board.nets.iter().any(|n| n.role == NetRole::Pour);
+    let dp_net_names: BTreeSet<&str> = board
+        .rules
+        .diffpairs
+        .iter()
+        .flat_map(|dp| [dp.pos_net.as_str(), dp.neg_net.as_str()])
+        .collect();
+    let max_len_nets: BTreeSet<String> = board
+        .rules
+        .max_lengths
+        .iter()
+        .flat_map(|ml| board.select_nets(&ml.nets))
+        .collect();
+
+    let mut return_plane_zones: Vec<ReturnPlaneZone> = Vec::new();
+    if has_two_layer_pour {
+        for comp in &board.components {
+            if comp.placement.is_some() && comp.pads.len() >= 8 {
+                if let Some(poly) = board.component_world_courtyard(comp) {
+                    if let Some(r) = Rect2D::from_points(&poly) {
+                        return_plane_zones.push(ReturnPlaneZone {
+                            rect: r.expand(0.25),
+                            bcu_mult: 3.8,
+                        });
+                    }
+                }
+            }
+        }
+        let fcu_name = board
+            .stackup
+            .copper_layers
+            .first()
+            .map(String::as_str)
+            .unwrap_or("F.Cu");
+        for seg in &board.tracks {
+            if seg.layer != fcu_name {
+                continue;
+            }
+            if dp_net_names.contains(seg.net.as_str()) {
+                let r = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v).expand(0.60);
+                return_plane_zones.push(ReturnPlaneZone {
+                    rect: r,
+                    bcu_mult: 4.5,
+                });
+            } else if max_len_nets.contains(&seg.net) {
+                let r = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v).expand(0.45);
+                return_plane_zones.push(ReturnPlaneZone {
+                    rect: r,
+                    bcu_mult: 3.5,
+                });
+            }
+        }
+    }
+
+    let mut protected_gap_zones: Vec<ProtectedGapZone> = Vec::new();
+    if !dp_net_names.is_empty() {
+        // 1. Inter-pad gap of 2-pin SMD series components on any diffpair net (e.g. USB termination R8/R9)
+        for comp in &board.components {
+            if comp.placement.is_none() || comp.pads.len() != 2 {
+                continue;
+            }
+            let touches_dp = comp
+                .pads
+                .iter()
+                .any(|p| p.net.as_deref().is_some_and(|n| dp_net_names.contains(n)));
+            if !touches_dp {
+                continue;
+            }
+            let cpads: Vec<&WorldPad> = all_pads
+                .iter()
+                .filter(|p| p.component_path == comp.path && p.kind == PadKind::Smd)
+                .collect();
+            if cpads.len() == 2 {
+                let (p0, p1) = (cpads[0], cpads[1]);
+                for (li, lname) in board.stackup.copper_layers.iter().enumerate() {
+                    if p0.copper_layers.contains(lname) && p1.copper_layers.contains(lname) {
+                        let base = Rect2D::new(p0.center.u, p0.center.v, p1.center.u, p1.center.v);
+                        let pad_margin = p0.size_w.min(p0.size_h).max(0.45) * 0.55;
+                        let mut allowed = BTreeSet::new();
+                        for p in [p0, p1] {
+                            if let Some(n) = &p.net {
+                                if let Some(&nid) = net_id_map.get(n) {
+                                    allowed.insert(nid);
+                                }
+                            }
+                        }
+                        protected_gap_zones.push(ProtectedGapZone {
+                            layer_idx: li,
+                            rect: base.expand(pad_margin),
+                            allowed_net_ids: allowed,
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Narrow corridor between already-routed coupled diffpair tracks on the same layer
+        for dp in &board.rules.diffpairs {
+            let mut allowed = BTreeSet::new();
+            if let Some(&id) = net_id_map.get(&dp.pos_net) {
+                allowed.insert(id);
+            }
+            if let Some(&id) = net_id_map.get(&dp.neg_net) {
+                allowed.insert(id);
+            }
+            for (li, lname) in board.stackup.copper_layers.iter().enumerate() {
+                let pos_segs: Vec<&TrackSegment> = board
+                    .tracks
+                    .iter()
+                    .filter(|s| &s.layer == lname && s.net == dp.pos_net)
+                    .collect();
+                let neg_segs: Vec<&TrackSegment> = board
+                    .tracks
+                    .iter()
+                    .filter(|s| &s.layer == lname && s.net == dp.neg_net)
+                    .collect();
+                for ps in &pos_segs {
+                    for ns in &neg_segs {
+                        if segment_to_segment_distance(ps.start, ps.end, ns.start, ns.end) <= 1.25 {
+                            let r = Rect2D::from_points(&[ps.start, ps.end, ns.start, ns.end])
+                                .unwrap_or_default()
+                                .expand(0.15);
+                            protected_gap_zones.push(ProtectedGapZone {
+                                layer_idx: li,
+                                rect: r,
+                                allowed_net_ids: allowed.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for lname in &board.stackup.copper_layers {
         let mut builder = CdtBuilder::new();
         let mut tag_meta: Vec<PortalObstacleEnd> = Vec::new();
@@ -762,6 +929,43 @@ pub(super) fn build_board_portal_graph(
                 && kz.polygon.len() >= 3
             {
                 add_subdivided_ring(&mut builder, &kz.polygon, 0, 0, 3.5);
+            }
+        }
+
+        // 2b. Footprint copper graphics (NetTies, printed antennas, etc.) and solder-mask openings
+        for gfx in &fp_copper {
+            if &gfx.layer == lname && gfx.points.len() >= 2 {
+                if gfx.filled && gfx.points.len() >= 3 {
+                    add_subdivided_ring(&mut builder, &gfx.points, 0, 0, 2.5);
+                } else {
+                    for w in gfx.points.windows(2) {
+                        builder.add_constraint_segment(w[0], w[1], 0, 0);
+                    }
+                }
+            }
+        }
+        for op in &mask_openings {
+            if &op.copper_layer == lname && op.points.len() >= 3 {
+                add_subdivided_ring(&mut builder, &op.points, 0, 0, 2.5);
+            }
+        }
+
+        // 2c. Soft return-plane boundary hints on B.Cu so CDT triangles separate IC ground islands cleanly (#33)
+        if has_two_layer_pour
+            && lname
+                == board
+                    .stackup
+                    .copper_layers
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("B.Cu")
+        {
+            for rpz in &return_plane_zones {
+                for corner in rpz.rect.to_polygon() {
+                    if outline.circle_inside(corner, 0.05, board.rules.edge_clearance_mm) {
+                        builder.add_point(corner.round4(), 0);
+                    }
+                }
             }
         }
 
@@ -867,6 +1071,8 @@ pub(super) fn build_board_portal_graph(
         let tri_count = mesh.triangles.len();
         let mut tri_inside_outline = vec![false; tri_count];
         let mut tri_keepouts = vec![Vec::new(); tri_count];
+        let mut tri_fp_copper = vec![Vec::new(); tri_count];
+        let mut tri_mask_openings = vec![Vec::new(); tri_count];
         let mut tri_pad_owner = vec![0i32; tri_count];
 
         for (ti, tri) in mesh.triangles.iter().enumerate() {
@@ -879,6 +1085,16 @@ pub(super) fn build_board_portal_graph(
                     && point_in_polygon(c, &kz.polygon)
                 {
                     tri_keepouts[ti].push(ki);
+                }
+            }
+            for (gi, gfx) in fp_copper.iter().enumerate() {
+                if &gfx.layer == lname && gfx.bbox.contains(c) && gfx.dist_to_point(c) <= 1e-4 {
+                    tri_fp_copper[ti].push(gi);
+                }
+            }
+            for (oi, op) in mask_openings.iter().enumerate() {
+                if &op.copper_layer == lname && op.bbox.contains(c) && op.dist_to_point(c) <= 1e-4 {
+                    tri_mask_openings[ti].push(oi);
                 }
             }
             for pad in all_pads {
@@ -933,6 +1149,8 @@ pub(super) fn build_board_portal_graph(
             mesh,
             tri_inside_outline,
             tri_keepouts,
+            tri_fp_copper,
+            tri_mask_openings,
             tri_pad_owner,
             portal_ends,
             portal_free_span_mm,
@@ -979,6 +1197,11 @@ pub(super) fn build_board_portal_graph(
         layers: layer_graphs,
         via_sites,
         mouth_lanes,
+        fp_copper,
+        mask_openings,
+        has_two_layer_pour,
+        return_plane_zones,
+        protected_gap_zones,
         bounds,
     }
 }
@@ -1052,6 +1275,16 @@ pub(super) fn is_via_site_allowed_for_job(
         if keepout_forbids_via(kz, &board.stackup.copper_layers, net_name)
             && circle_hits_keepout(pt, via_r, &kz.polygon)
         {
+            return false;
+        }
+    }
+    for gfx in board.world_footprint_copper() {
+        if !gfx.allows_net(net_name) && gfx.dist_to_point(pt) < via_r + clr_mm - 1e-4 {
+            return false;
+        }
+    }
+    for op in board.world_mask_openings() {
+        if op.via_intrudes(pt, via_r) {
             return false;
         }
     }
@@ -1165,8 +1398,11 @@ pub(super) fn build_job_topo_mask(
 
     for (li, lg) in pgraph.layers.iter().enumerate() {
         let lname = &lg.layer_name;
+        let is_bcu_return_layer = pgraph.has_two_layer_pour && li == 1;
         let default_mult = if li == 0 {
             1.0_f32
+        } else if is_bcu_return_layer {
+            1.55_f32
         } else if li + 1 == l_count {
             1.28_f32
         } else {
@@ -1187,7 +1423,25 @@ pub(super) fn build_job_topo_mask(
             if blocked_ko {
                 continue;
             }
+            let blocked_fp_cu = lg.tri_fp_copper[ti]
+                .iter()
+                .any(|&gi| !pgraph.fp_copper[gi].allows_net(net_name));
+            if blocked_fp_cu {
+                continue;
+            }
             let c_pt = tri.centroid;
+            let blocked_mask = lg.tri_mask_openings[ti].iter().any(|&oi| {
+                let op = &pgraph.mask_openings[oi];
+                let on_own_comp_pad = job_pads.iter().any(|p| {
+                    p.component_path == op.component_path
+                        && p.copper_layers.contains(lname)
+                        && dist_point_to_pad(c_pt, p) <= 0.05
+                });
+                !on_own_comp_pad
+            });
+            if blocked_mask {
+                continue;
+            }
             let mut mult = if let Some(corr) = corridor {
                 let cv = corr.cell_cost(lname, c_pt);
                 if cv < 0.0 {
@@ -1218,6 +1472,35 @@ pub(super) fn build_job_topo_mask(
             for lane in &pgraph.mouth_lanes {
                 if lane.net_id != net_id && lane.contains_point_on_layer(c_pt, li) {
                     mult *= FOREIGN_LANE_COST_MULT;
+                }
+            }
+            // 2-layer return-plane preservation under ICs & critical F.Cu corridors (#33)
+            if is_bcu_return_layer {
+                let corridor_prefers_bcu = corridor.is_some_and(|c| {
+                    c.layer_costs
+                        .get(lname)
+                        .is_some_and(|&v| (0.0..=1.0).contains(&v))
+                        || c.regions
+                            .iter()
+                            .any(|r| &r.layer == lname && r.rect.contains(c_pt) && r.cost >= 0.0)
+                });
+                if !corridor_prefers_bcu {
+                    let mut rp_mult = 1.0_f32;
+                    for rpz in &pgraph.return_plane_zones {
+                        if rpz.rect.contains(c_pt) {
+                            rp_mult = rp_mult.max(rpz.bcu_mult);
+                        }
+                    }
+                    mult *= rp_mult;
+                }
+            }
+            // Diffpair & series-resistor pad-gap soft protection (#33)
+            for gz in &pgraph.protected_gap_zones {
+                if gz.layer_idx == li
+                    && !gz.allowed_net_ids.contains(&net_id)
+                    && gz.rect.contains(c_pt)
+                {
+                    mult *= 18.0_f32;
                 }
             }
             if mult > 0.0 && mult < h_min {
@@ -1468,6 +1751,7 @@ pub(super) struct TopoEndpointSeed {
     pub(super) exact_anchor: Point2D,
     pub(super) launch_pt: Point2D,
     pub(super) escape_width: Option<f64>,
+    pub(super) is_steiner_tap: bool,
 }
 
 /// Search the multi-layer CDT portal + 3D via graph using negotiated congestion costs
@@ -1770,6 +2054,7 @@ pub(super) fn search_topological_branch(
     let mut cur_start_anc = start_ep.exact_anchor;
     let mut cur_start_launch = start_ep.launch_pt;
     let mut cur_start_esc = start_ep.escape_width;
+    let mut cur_start_is_tap = start_ep.is_steiner_tap;
     let mut cur_tris: Vec<usize> = Vec::new();
     let mut cur_portals: Vec<usize> = Vec::new();
 
@@ -1790,6 +2075,7 @@ pub(super) fn search_topological_branch(
                 start_anchor: cur_start_anc,
                 start_launch: cur_start_launch,
                 start_escape_width: cur_start_esc,
+                start_is_tap: cur_start_is_tap,
                 end_anchor: v_pt,
                 end_launch: v_pt,
                 end_escape_width: None,
@@ -1800,6 +2086,7 @@ pub(super) fn search_topological_branch(
             cur_start_anc = v_pt;
             cur_start_launch = v_pt;
             cur_start_esc = None;
+            cur_start_is_tap = false;
         }
     }
 
@@ -1808,6 +2095,7 @@ pub(super) fn search_topological_branch(
         start_anchor: cur_start_anc,
         start_launch: cur_start_launch,
         start_escape_width: cur_start_esc,
+        start_is_tap: cur_start_is_tap,
         end_anchor: target_ep.exact_anchor,
         end_launch: target_ep.launch_pt,
         end_escape_width: target_ep.escape_width,
