@@ -85,6 +85,7 @@ fn populate_two_resistor_board(board_path: &std::path::Path) {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 

@@ -129,6 +129,7 @@ mod tests {
                 silk_lines: Vec::new(),
                 fab_lines: Vec::new(),
                 raw_kicad_mod: None,
+                ..Default::default()
             },
         );
         for (idx, u) in [(1, 10.0), (2, 20.0)] {

@@ -343,12 +343,21 @@ pub fn cmd_sync(
         }
     };
 
-    let project_dir = kinema_toml_path
-        .and_then(|p| p.parent())
-        .or_else(|| ir_path.and_then(|p| p.parent()))
-        .or_else(|| board_path.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf);
+    let parent_or_dot = |p: &Path| -> PathBuf {
+        match p.parent() {
+            Some(par) if !par.as_os_str().is_empty() => par.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+    let project_dir = Some(if let Some(kp) = kinema_toml_path {
+        parent_or_dot(kp)
+    } else if Path::new("kinema.toml").exists() {
+        PathBuf::from(".")
+    } else if let Some(irp) = ir_path {
+        parent_or_dot(irp)
+    } else {
+        parent_or_dot(board_path)
+    });
 
     let search = FootprintSearchConfig {
         project_dir,

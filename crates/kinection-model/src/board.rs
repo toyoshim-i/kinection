@@ -206,6 +206,8 @@ pub fn net_matches_pattern(net_name: &str, pattern: &str) -> bool {
 pub struct NetclassRule {
     pub clearance_mm: f64,
     pub track_width_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width_mm: Option<f64>,
     pub via_diameter_mm: f64,
     pub via_drill_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +221,7 @@ impl Default for NetclassRule {
         Self {
             clearance_mm: 0.15,
             track_width_mm: 0.20,
+            min_width_mm: None,
             via_diameter_mm: 0.60,
             via_drill_mm: 0.30,
             diff_pair_width_mm: Some(0.20),
@@ -308,6 +311,7 @@ impl DesignRules {
             default_netclass: NetclassRule {
                 clearance_mm: 0.15,
                 track_width_mm: 0.20,
+                min_width_mm: None,
                 via_diameter_mm: 0.60,
                 via_drill_mm: 0.30,
                 diff_pair_width_mm: Some(0.20),
@@ -334,6 +338,7 @@ impl DesignRules {
             default_netclass: NetclassRule {
                 clearance_mm: 0.127,
                 track_width_mm: 0.15,
+                min_width_mm: None,
                 via_diameter_mm: 0.45,
                 via_drill_mm: 0.20,
                 diff_pair_width_mm: Some(0.15),
@@ -360,6 +365,7 @@ impl DesignRules {
             default_netclass: NetclassRule {
                 clearance_mm: 0.1524,
                 track_width_mm: 0.1524,
+                min_width_mm: None,
                 via_diameter_mm: 0.6858,
                 via_drill_mm: 0.254,
                 diff_pair_width_mm: Some(0.1524),
@@ -386,6 +392,7 @@ impl DesignRules {
             default_netclass: NetclassRule {
                 clearance_mm: 0.127,
                 track_width_mm: 0.127,
+                min_width_mm: None,
                 via_diameter_mm: 0.4572,
                 via_drill_mm: 0.254,
                 diff_pair_width_mm: Some(0.127),
@@ -408,6 +415,16 @@ impl DesignRules {
         net.width_mm
             .unwrap_or_else(|| self.netclass_for(net.netclass.as_deref()).track_width_mm)
             .max(self.min_track_width_mm)
+    }
+
+    /// Minimum permitted fallback/neckdown track width for `net`, respecting any netclass
+    /// `min_width_mm` override and the board manufacturing floor `min_track_width_mm`.
+    pub fn effective_min_width(&self, net: &NetDef) -> f64 {
+        let nc = self.netclass_for(net.netclass.as_deref());
+        nc.min_width_mm
+            .unwrap_or(self.min_track_width_mm)
+            .max(self.min_track_width_mm)
+            .min(self.effective_width(net))
     }
 
     pub fn effective_clearance(&self, net: &NetDef) -> f64 {
@@ -469,7 +486,19 @@ pub struct FootprintLine {
     pub width: f64,
 }
 
+/// Graphic primitive extracted from a `.kicad_mod` footprint (`*.Cu` copper graphics such as
+/// net-tie bridges, printed antennas, or thermal shapes, or `*.Mask` non-pad solder-mask openings).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootprintGraphic {
+    pub layer: String,
+    pub points: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub stroke_width_mm: f64,
+    #[serde(default)]
+    pub filled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FootprintDef {
     pub footprint_id: String,
     pub pads: Vec<PadDef>,
@@ -480,6 +509,15 @@ pub struct FootprintDef {
     pub silk_lines: Vec<FootprintLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fab_lines: Vec<FootprintLine>,
+    /// Non-pad copper graphics (`fp_poly`/`fp_line`/`fp_rect`/`fp_circle`/`fp_arc` on `*.Cu`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copper_graphics: Vec<FootprintGraphic>,
+    /// Non-pad solder-mask openings (`fp_rect`/`fp_poly`/`fp_circle`/`fp_line` on `*.Mask`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_openings: Vec<FootprintGraphic>,
+    /// KiCad `net_tie_pad_groups` listing pad numbers deliberately shorted by copper graphics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_tie_pad_groups: Vec<Vec<String>>,
     /// Raw `.kicad_mod` source preserved for lossless `.kicad_pcb` emission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_kicad_mod: Option<String>,
@@ -1399,6 +1437,348 @@ impl BoardState {
                 copper_layers,
                 net,
             });
+        }
+        out
+    }
+}
+
+/// World-space non-pad copper graphic from a placed footprint (e.g. NetTie bridge, printed
+/// antenna, copper logo, or thermal shape). Foreign nets must maintain full copper clearance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldFootprintCopper {
+    pub component_path: String,
+    pub component_ref: String,
+    pub layer: String,
+    pub points: Vec<Point2D>,
+    pub stroke_width_mm: f64,
+    pub filled: bool,
+    pub bbox: Rect2D,
+    /// Nets explicitly permitted to touch this copper (derived from `net_tie_pad_groups`).
+    pub allowed_nets: BTreeSet<String>,
+}
+
+impl WorldFootprintCopper {
+    pub fn allows_net(&self, net_name: &str) -> bool {
+        self.allowed_nets.contains(net_name)
+    }
+
+    pub fn dist_to_point(&self, pt: Point2D) -> f64 {
+        let half_s = self.stroke_width_mm * 0.5;
+        if self.points.is_empty() {
+            return f64::INFINITY;
+        }
+        if self.points.len() == 1 {
+            return (pt.dist(self.points[0]) - half_s).max(0.0);
+        }
+        if self.filled && self.points.len() >= 3 && point_in_polygon(pt, &self.points) {
+            return 0.0;
+        }
+        let n = self.points.len();
+        let edge_count = if self.filled && n >= 3 { n } else { n - 1 };
+        let mut best = f64::INFINITY;
+        for i in 0..edge_count {
+            let p0 = self.points[i];
+            let p1 = self.points[(i + 1) % n];
+            best = best.min(point_to_segment_distance(pt, p0, p1));
+        }
+        (best - half_s).max(0.0)
+    }
+
+    pub fn dist_to_segment(&self, a: Point2D, b: Point2D) -> f64 {
+        let half_s = self.stroke_width_mm * 0.5;
+        if self.points.is_empty() {
+            return f64::INFINITY;
+        }
+        if self.points.len() == 1 {
+            return (point_to_segment_distance(self.points[0], a, b) - half_s).max(0.0);
+        }
+        if self.filled
+            && self.points.len() >= 3
+            && (point_in_polygon(a, &self.points)
+                || point_in_polygon(b, &self.points)
+                || point_in_polygon(a.lerp(b, 0.5), &self.points))
+        {
+            return 0.0;
+        }
+        let n = self.points.len();
+        let edge_count = if self.filled && n >= 3 { n } else { n - 1 };
+        let mut best = f64::INFINITY;
+        for i in 0..edge_count {
+            let p0 = self.points[i];
+            let p1 = self.points[(i + 1) % n];
+            best = best.min(segment_to_segment_distance(a, b, p0, p1));
+            if best <= half_s {
+                return 0.0;
+            }
+        }
+        (best - half_s).max(0.0)
+    }
+}
+
+/// World-space non-pad solder-mask opening from a placed footprint (e.g. gold-finger mask window).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldMaskOpening {
+    pub component_path: String,
+    pub component_ref: String,
+    /// Corresponding copper layer exposed by this opening (`"F.Cu"` for `F.Mask`, `"B.Cu"` for `B.Mask`).
+    pub copper_layer: String,
+    pub points: Vec<Point2D>,
+    pub stroke_width_mm: f64,
+    pub filled: bool,
+    pub bbox: Rect2D,
+}
+
+impl WorldMaskOpening {
+    pub fn dist_to_point(&self, pt: Point2D) -> f64 {
+        let half_s = self.stroke_width_mm * 0.5;
+        if self.points.is_empty() {
+            return f64::INFINITY;
+        }
+        if self.filled && self.points.len() >= 3 && point_in_polygon(pt, &self.points) {
+            return 0.0;
+        }
+        let n = self.points.len();
+        let edge_count = if self.filled && n >= 3 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        let mut best = f64::INFINITY;
+        for i in 0..edge_count {
+            best = best.min(point_to_segment_distance(
+                pt,
+                self.points[i],
+                self.points[(i + 1) % n],
+            ));
+        }
+        (best - half_s).max(0.0)
+    }
+
+    pub fn dist_to_boundary(&self, pt: Point2D) -> f64 {
+        let n = self.points.len();
+        if n < 2 {
+            return f64::INFINITY;
+        }
+        let edge_count = if self.filled && n >= 3 { n } else { n - 1 };
+        let mut best = f64::INFINITY;
+        for i in 0..edge_count {
+            best = best.min(point_to_segment_distance(
+                pt,
+                self.points[i],
+                self.points[(i + 1) % n],
+            ));
+        }
+        best
+    }
+
+    /// True if a via centered at `pt` (radius `via_r`) encroaches on this solder-mask opening.
+    /// Large openings (e.g. edge-connector gold-finger windows) keep vias >= 1.0 mm away.
+    pub fn via_intrudes(&self, pt: Point2D, via_r: f64) -> bool {
+        let margin = if self.filled && self.bbox.width().max(self.bbox.height()) >= 3.0 {
+            1.0_f64.max(via_r + 0.25)
+        } else {
+            via_r + 0.25
+        };
+        if !self.bbox.expand(margin + 0.05).contains(pt) {
+            return false;
+        }
+        self.dist_to_point(pt) < margin - 1e-4
+    }
+
+    /// True if track segment `(a, b)` of `net_name` (width `width_mm`) on `self.copper_layer`
+    /// exposes copper inside this solder-mask opening outside the net's own pads on this component.
+    pub fn segment_intrudes_outside_own_pads(
+        &self,
+        a: Point2D,
+        b: Point2D,
+        width_mm: f64,
+        net_name: &str,
+        all_pads: &[WorldPad],
+    ) -> bool {
+        let half_w = width_mm * 0.5;
+        let seg_bb = Rect2D::new(a.u, a.v, b.u, b.v).expand(half_w + 0.05);
+        if !self.bbox.intersects(seg_bb) {
+            return false;
+        }
+        let own_comp_pads: Vec<&WorldPad> = all_pads
+            .iter()
+            .filter(|p| {
+                p.component_path == self.component_path
+                    && p.net.as_deref() == Some(net_name)
+                    && p.copper_layers.iter().any(|l| l == &self.copper_layer)
+            })
+            .collect();
+
+        let seg_len = a.dist(b);
+        let steps = ((seg_len / 0.15).ceil() as usize).clamp(4, 256);
+        for k in 0..=steps {
+            let t = (k as f64) / (steps as f64);
+            let pt = a.lerp(b, t);
+            if self.dist_to_point(pt) >= half_w - 1e-4 {
+                continue;
+            }
+            // Point exposes bare copper inside this solder-mask opening.
+            // Legal ONLY if sitting on top of an own-net pad of this component, or crossing a
+            // narrow (<= 0.18 mm) solder-mask expansion lip directly into that own pad!
+            let min_own_pad_dist = own_comp_pads
+                .iter()
+                .map(|p| p.dist_to_point(pt))
+                .fold(f64::INFINITY, f64::min);
+            if min_own_pad_dist <= 0.02 {
+                continue;
+            }
+            if min_own_pad_dist <= 0.18 && self.dist_to_boundary(pt) <= 0.20 {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl BoardState {
+    /// Collect all non-pad footprint copper graphics in world `(u, v)` coordinates across placed
+    /// components, annotating `allowed_nets` from `net_tie_pad_groups` where present.
+    pub fn world_footprint_copper(&self) -> Vec<WorldFootprintCopper> {
+        let mut out = Vec::new();
+        for comp in &self.components {
+            if comp.dnp {
+                continue;
+            }
+            let Some(pl) = comp.placement else {
+                continue;
+            };
+            let Some(fp) = self.footprints.get(&comp.footprint_id) else {
+                continue;
+            };
+            if fp.copper_graphics.is_empty() {
+                continue;
+            }
+            let comp_pads = self.component_world_pads(comp);
+            let mut pad_net_by_num: BTreeMap<&str, &str> = BTreeMap::new();
+            for b in &comp.pads {
+                if let Some(n) = b.net.as_deref() {
+                    pad_net_by_num.insert(b.pad_number.as_str(), n);
+                }
+            }
+
+            for gfx in &fp.copper_graphics {
+                if gfx.points.is_empty() {
+                    continue;
+                }
+                let mapped_layer = pl.map_layer(&gfx.layer);
+                let expand_layers: Vec<String> = if mapped_layer == "*.Cu" {
+                    self.stackup.copper_layers.clone()
+                } else {
+                    vec![mapped_layer]
+                };
+                let world_pts: Vec<Point2D> = gfx
+                    .points
+                    .iter()
+                    .map(|&(lx, ly)| pl.local_to_board(lx, ly))
+                    .collect();
+                let Some(raw_bb) = Rect2D::from_points(&world_pts) else {
+                    continue;
+                };
+                let bbox = raw_bb.expand(gfx.stroke_width_mm * 0.5);
+
+                for layer in expand_layers {
+                    let mut allowed_nets = BTreeSet::new();
+                    if !fp.net_tie_pad_groups.is_empty() {
+                        let trial = WorldFootprintCopper {
+                            component_path: comp.path.clone(),
+                            component_ref: comp.refdes.clone(),
+                            layer: layer.clone(),
+                            points: world_pts.clone(),
+                            stroke_width_mm: gfx.stroke_width_mm,
+                            filled: gfx.filled,
+                            bbox,
+                            allowed_nets: BTreeSet::new(),
+                        };
+                        for group in &fp.net_tie_pad_groups {
+                            let touches_group = fp.net_tie_pad_groups.len() == 1
+                                || group.iter().any(|pnum| {
+                                    comp_pads.iter().any(|wp| {
+                                        wp.pad_number == *pnum
+                                            && wp.copper_layers.iter().any(|l| l == &layer)
+                                            && trial.dist_to_point(wp.center)
+                                                <= wp.size_w.max(wp.size_h) * 0.5 + 0.15
+                                    })
+                                });
+                            if touches_group {
+                                for pnum in group {
+                                    if let Some(&net) = pad_net_by_num.get(pnum.as_str()) {
+                                        allowed_nets.insert(net.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.push(WorldFootprintCopper {
+                        component_path: comp.path.clone(),
+                        component_ref: comp.refdes.clone(),
+                        layer,
+                        points: world_pts.clone(),
+                        stroke_width_mm: gfx.stroke_width_mm,
+                        filled: gfx.filled,
+                        bbox,
+                        allowed_nets,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect all non-pad footprint solder-mask openings (`F.Mask`/`B.Mask`/`*.Mask`) in world
+    /// `(u, v)` coordinates across placed components.
+    pub fn world_mask_openings(&self) -> Vec<WorldMaskOpening> {
+        let mut out = Vec::new();
+        for comp in &self.components {
+            if comp.dnp {
+                continue;
+            }
+            let Some(pl) = comp.placement else {
+                continue;
+            };
+            let Some(fp) = self.footprints.get(&comp.footprint_id) else {
+                continue;
+            };
+            if fp.mask_openings.is_empty() {
+                continue;
+            }
+            for gfx in &fp.mask_openings {
+                if gfx.points.is_empty() {
+                    continue;
+                }
+                let mapped_layer = pl.map_layer(&gfx.layer);
+                let cu_layers: Vec<&str> = match mapped_layer.as_str() {
+                    "F.Mask" => vec!["F.Cu"],
+                    "B.Mask" => vec!["B.Cu"],
+                    "*.Mask" => vec!["F.Cu", "B.Cu"],
+                    _ => continue,
+                };
+                let world_pts: Vec<Point2D> = gfx
+                    .points
+                    .iter()
+                    .map(|&(lx, ly)| pl.local_to_board(lx, ly))
+                    .collect();
+                let Some(raw_bb) = Rect2D::from_points(&world_pts) else {
+                    continue;
+                };
+                let bbox = raw_bb.expand(gfx.stroke_width_mm * 0.5);
+                for cu_l in cu_layers {
+                    out.push(WorldMaskOpening {
+                        component_path: comp.path.clone(),
+                        component_ref: comp.refdes.clone(),
+                        copper_layer: cu_l.to_string(),
+                        points: world_pts.clone(),
+                        stroke_width_mm: gfx.stroke_width_mm,
+                        filled: gfx.filled,
+                        bbox,
+                    });
+                }
+            }
         }
         out
     }

@@ -170,13 +170,15 @@ pub fn cmd_audit(board_path: &Path) -> CommandResult {
     let report = audit_board(&board);
     let summary = &report.summary;
     let msg = format!(
-        "SI audit: {} ({} flagged return path(s), {} diffpair crossing(s), {} active pour island(s), {} 90-deg bend(s) [{} high-priority])",
+        "SI audit: {} ({} flagged return path(s), {} diffpair crossing(s), {} active pour island(s), {} 90-deg bend(s) [{} high-priority], {} footprint-copper violation(s), {} mask-opening violation(s))",
         if report.passed { "PASSED" } else { "ISSUES FOUND" },
         summary.flagged_return_paths,
         summary.diffpair_crossings,
         summary.active_pour_islands,
         summary.bends_90deg,
-        summary.high_priority_bends_90deg
+        summary.high_priority_bends_90deg,
+        summary.footprint_copper_violations,
+        summary.mask_opening_violations
     );
     CommandResult::ok(
         msg,

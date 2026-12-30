@@ -935,6 +935,17 @@ fn apply_netclass_table(
     if let Some(v) = get_opt_mm(tbl, width_keys)? {
         rule.track_width_mm = v;
     }
+    if let Some(v) = get_opt_mm(
+        tbl,
+        &[
+            "min_width",
+            "min_width_mm",
+            "min_track_width",
+            "min_track_width_mm",
+        ],
+    )? {
+        rule.min_width_mm = Some(v);
+    }
     if let Some(v) = get_opt_mm(tbl, via_d_keys)? {
         rule.via_diameter_mm = v;
     }

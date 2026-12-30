@@ -52,6 +52,7 @@ fn add_test_r0402_footprint(board: &mut BoardState) {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 }
@@ -96,6 +97,7 @@ fn add_test_tht_header_footprint(board: &mut BoardState) {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 }

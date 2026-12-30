@@ -749,6 +749,7 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 
@@ -1539,6 +1540,7 @@ fn test_dnp_export_strips_paste_layers_graphics_and_excludes_pos() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: Some(raw_r_pop.into()),
+            ..Default::default()
         },
     );
     board.footprints.insert(
@@ -1575,6 +1577,7 @@ fn test_dnp_export_strips_paste_layers_graphics_and_excludes_pos() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: Some(raw_r.into()),
+            ..Default::default()
         },
     );
     board.footprints.insert(
@@ -1597,6 +1600,7 @@ fn test_dnp_export_strips_paste_layers_graphics_and_excludes_pos() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: Some(raw_qfn.into()),
+            ..Default::default()
         },
     );
     board.footprints.insert(
@@ -1633,6 +1637,7 @@ fn test_dnp_export_strips_paste_layers_graphics_and_excludes_pos() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 

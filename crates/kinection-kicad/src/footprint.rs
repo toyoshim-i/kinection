@@ -77,6 +77,8 @@ pub fn resolve_footprint_path(
 
     let mod_filename = format!("{fp_name}.kicad_mod");
     let mut searched: Vec<String> = Vec::new();
+    let mut searched_tables: Vec<String> = Vec::new();
+    let mut searched_dirs: Vec<String> = Vec::new();
 
     // 1. Explicit `cfg.fp_lib_table` and project `fp-lib-table`
     if let Some(lib_name) = lib_opt {
@@ -97,6 +99,7 @@ pub fn resolve_footprint_path(
         }
 
         for table_path in table_candidates {
+            searched_tables.push(table_path.display().to_string());
             if !table_path.is_file() {
                 continue;
             }
@@ -115,6 +118,7 @@ pub fn resolve_footprint_path(
 
     // 2. Explicit `search_paths`
     for dir in &cfg.search_paths {
+        searched_dirs.push(dir.display().to_string());
         if let Some(found) = check_dir_for_footprint(dir, lib_opt, &mod_filename, &mut searched) {
             return Ok(found);
         }
@@ -122,6 +126,7 @@ pub fn resolve_footprint_path(
 
     // 3. Explicit `cfg.kicad_footprint_dir`
     if let Some(fp_dir) = &cfg.kicad_footprint_dir {
+        searched_dirs.push(fp_dir.display().to_string());
         if let Some(found) = check_dir_for_footprint(fp_dir, lib_opt, &mod_filename, &mut searched)
         {
             return Ok(found);
@@ -134,6 +139,7 @@ pub fn resolve_footprint_path(
             let trimmed_val = val.trim();
             if !trimmed_val.is_empty() {
                 let env_dir = PathBuf::from(trimmed_val);
+                searched_dirs.push(env_dir.display().to_string());
                 if let Some(found) =
                     check_dir_for_footprint(&env_dir, lib_opt, &mod_filename, &mut searched)
                 {
@@ -147,6 +153,7 @@ pub fn resolve_footprint_path(
     for sys_str in SYSTEM_FOOTPRINT_DIRS {
         let sys_dir = Path::new(sys_str);
         if sys_dir.is_dir() {
+            searched_dirs.push(sys_dir.display().to_string());
             if let Some(found) =
                 check_dir_for_footprint(sys_dir, lib_opt, &mod_filename, &mut searched)
             {
@@ -155,12 +162,26 @@ pub fn resolve_footprint_path(
         }
     }
 
+    let tables_desc = if searched_tables.is_empty() {
+        "none".to_string()
+    } else {
+        searched_tables.join(", ")
+    };
+    let dirs_desc = if searched_dirs.is_empty() {
+        "none".to_string()
+    } else {
+        searched_dirs.join(", ")
+    };
     let diag = Diagnostic::error(
         codes::FOOTPRINT_NOT_FOUND,
-        format!("Footprint '{trimmed}' could not be resolved via fp-lib-table or search paths"),
+        format!(
+            "Footprint '{trimmed}' could not be resolved via fp-lib-table [{tables_desc}] or search dirs [{dirs_desc}]"
+        ),
     )
     .with_details(serde_json::json!({
         "footprint_id": trimmed,
+        "searched_tables": searched_tables,
+        "searched_dirs": searched_dirs,
         "searched_candidates": searched,
     }));
     Err(KicadError::FootprintResolution {
@@ -356,12 +377,30 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
     let mut courtyard_segments: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut silk_lines: Vec<FootprintLine> = Vec::new();
     let mut fab_lines: Vec<FootprintLine> = Vec::new();
+    let mut copper_graphics: Vec<kinection_model::FootprintGraphic> = Vec::new();
+    let mut mask_openings: Vec<kinection_model::FootprintGraphic> = Vec::new();
+    let mut net_tie_pad_groups: Vec<Vec<String>> = Vec::new();
 
     for child in ast.as_list().unwrap_or(&[]).iter().skip(1) {
         let Some(tag) = child.head() else {
             continue;
         };
         match tag {
+            "net_tie_pad_groups" => {
+                for tok in child.as_list().unwrap_or(&[]).iter().skip(1) {
+                    if let Some(s) = tok.as_atom() {
+                        let grp: Vec<String> = s
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !grp.is_empty() {
+                            net_tie_pad_groups.push(grp);
+                        }
+                    }
+                }
+            }
             "pad" => {
                 if let Some(pad) = parse_pad_node(child) {
                     pads.push(pad);
@@ -377,6 +416,21 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     continue;
                 };
                 let w = extract_stroke_width(child);
+                if is_copper_layer(&layer) {
+                    copper_graphics.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: vec![(round4(x0), round4(y0)), (round4(x1), round4(y1))],
+                        stroke_width_mm: w,
+                        filled: false,
+                    });
+                } else if is_mask_layer(&layer) {
+                    mask_openings.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: vec![(round4(x0), round4(y0)), (round4(x1), round4(y1))],
+                        stroke_width_mm: w,
+                        filled: false,
+                    });
+                }
                 push_graphic_segment(
                     &layer,
                     (x0, y0),
@@ -397,6 +451,7 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     continue;
                 };
                 let w = extract_stroke_width(child);
+                let filled = extract_graphic_filled(child, false);
                 let min_x = x0.min(x1);
                 let max_x = x0.max(x1);
                 let min_y = y0.min(y1);
@@ -407,6 +462,21 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     (round4(max_x), round4(max_y)),
                     (round4(min_x), round4(max_y)),
                 ];
+                if is_copper_layer(&layer) && max_x > min_x && max_y > min_y {
+                    copper_graphics.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: corners.to_vec(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
+                } else if is_mask_layer(&layer) && max_x > min_x && max_y > min_y {
+                    mask_openings.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: corners.to_vec(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
+                }
                 if is_courtyard_layer(&layer) {
                     if max_x > min_x && max_y > min_y {
                         courtyard_rings.push(corners.to_vec());
@@ -430,7 +500,23 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     continue;
                 };
                 let w = extract_stroke_width(child);
+                let filled = extract_graphic_filled(child, true);
                 let pts = extract_pts_list(child);
+                if pts.len() >= 3 && is_copper_layer(&layer) {
+                    copper_graphics.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: pts.clone(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
+                } else if pts.len() >= 3 && is_mask_layer(&layer) {
+                    mask_openings.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: pts.clone(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
+                }
                 if pts.len() >= 3 && is_courtyard_layer(&layer) {
                     courtyard_rings.push(pts);
                 } else if pts.len() >= 2 {
@@ -461,11 +547,27 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     continue;
                 }
                 let w = extract_stroke_width(child);
+                let filled = extract_graphic_filled(child, false);
                 let steps = 24usize;
                 let mut ring = Vec::with_capacity(steps);
                 for i in 0..steps {
                     let ang = 2.0 * PI * (i as f64) / (steps as f64);
                     ring.push((round4(cx + r * ang.cos()), round4(cy + r * ang.sin())));
+                }
+                if is_copper_layer(&layer) {
+                    copper_graphics.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: ring.clone(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
+                } else if is_mask_layer(&layer) {
+                    mask_openings.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: ring.clone(),
+                        stroke_width_mm: w,
+                        filled,
+                    });
                 }
                 if is_courtyard_layer(&layer) {
                     courtyard_rings.push(ring);
@@ -501,6 +603,23 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
                     Point2D::new(xe, ye),
                     0.05,
                 );
+                let local_arc: Vec<(f64, f64)> =
+                    arc_pts.iter().map(|p| (round4(p.u), round4(p.v))).collect();
+                if local_arc.len() >= 2 && is_copper_layer(&layer) {
+                    copper_graphics.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: local_arc.clone(),
+                        stroke_width_mm: w,
+                        filled: false,
+                    });
+                } else if local_arc.len() >= 2 && is_mask_layer(&layer) {
+                    mask_openings.push(kinection_model::FootprintGraphic {
+                        layer: layer.clone(),
+                        points: local_arc.clone(),
+                        stroke_width_mm: w,
+                        filled: false,
+                    });
+                }
                 for pair in arc_pts.windows(2) {
                     push_graphic_segment(
                         &layer,
@@ -528,8 +647,27 @@ pub fn parse_kicad_mod(footprint_id: &str, content: &str) -> Result<FootprintDef
         courtyards: courtyard_rings,
         silk_lines,
         fab_lines,
+        copper_graphics,
+        mask_openings,
+        net_tie_pad_groups,
         raw_kicad_mod: Some(content.to_string()),
     })
+}
+
+fn is_copper_layer(layer: &str) -> bool {
+    layer.ends_with(".Cu")
+}
+
+fn is_mask_layer(layer: &str) -> bool {
+    matches!(layer, "F.Mask" | "B.Mask" | "*.Mask")
+}
+
+fn extract_graphic_filled(node: &Sexpr, default_filled: bool) -> bool {
+    match node.child_str("fill") {
+        Some("yes" | "solid" | "true") => true,
+        Some("no" | "none" | "false") => false,
+        _ => default_filled,
+    }
 }
 
 fn normalize_layer_name(raw: &str) -> String {
@@ -975,5 +1113,58 @@ mod tests {
         let p = expand_kicad_uri("${KIPRJMOD}/../lib.pretty", Path::new("fp-lib-table"), &cfg);
         assert_eq!(p, PathBuf::from("./../lib.pretty"));
         assert!(!p.starts_with("/"));
+    }
+
+    #[test]
+    fn test_parse_net_tie_copper_graphics_and_mask_openings() {
+        let net_tie_mod = r#"(footprint "NetTie-2_SMD_Pad2.0mm"
+            (layer "F.Cu")
+            (net_tie_pad_groups "1,2")
+            (fp_poly
+                (pts (xy -2.0 -1.0) (xy 2.0 -1.0) (xy 2.0 1.0) (xy -2.0 1.0))
+                (stroke (width 0.0) (type solid))
+                (fill solid)
+                (layer "F.Cu")
+            )
+            (fp_rect (start -4.0 -4.0) (end 4.0 4.0) (stroke (width 0.0) (type solid)) (fill yes) (layer "F.Mask"))
+            (pad "1" smd circle (at -2.0 0) (size 2.0 2.0) (layers "F.Cu"))
+            (pad "2" smd circle (at 2.0 0) (size 2.0 2.0) (layers "F.Cu"))
+        )"#;
+        let fp = parse_kicad_mod("NetTie:NetTie-2_SMD_Pad2.0mm", net_tie_mod).unwrap();
+        assert_eq!(
+            fp.net_tie_pad_groups,
+            vec![vec!["1".to_string(), "2".to_string()]]
+        );
+        assert_eq!(fp.copper_graphics.len(), 1);
+        assert!(fp.copper_graphics[0].filled);
+        assert_eq!(fp.copper_graphics[0].layer, "F.Cu");
+        assert_eq!(fp.mask_openings.len(), 1);
+        assert!(fp.mask_openings[0].filled);
+        assert_eq!(fp.mask_openings[0].layer, "F.Mask");
+
+        // Missing footprint diagnostic lists searched tables and directories
+        let cfg = FootprintSearchConfig {
+            project_dir: Some(PathBuf::from("/nonexistent/proj")),
+            search_paths: vec![PathBuf::from("/nonexistent/lib")],
+            ..Default::default()
+        };
+        let err = resolve_footprint_path("CustomLib:MissingPart", &cfg).unwrap_err();
+        let diags = err.diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("fp-lib-table"));
+        let details = diags[0].details.as_ref().unwrap();
+        assert!(details["searched_tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v
+                .as_str()
+                .unwrap()
+                .contains("/nonexistent/proj/fp-lib-table")));
+        assert!(details["searched_dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("/nonexistent/lib")));
     }
 }

@@ -46,6 +46,7 @@ fn make_horizontal_2pin_fp(id: &str, pitch: f64) -> FootprintDef {
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -74,6 +75,7 @@ fn make_fine_pitch_row_fp(id: &str, count: usize, pitch: f64) -> FootprintDef {
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 

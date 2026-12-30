@@ -34,6 +34,7 @@ fn make_bus_ic_fp(id: &str, pins: usize, pitch: f64) -> FootprintDef {
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -66,6 +67,7 @@ fn test_local_cost_delta_matches_total_cost_delta() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
     for i in 0..12 {
@@ -216,6 +218,7 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 
@@ -502,6 +505,7 @@ fn test_audit_passives_back_filter_and_front_reset() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 
@@ -638,6 +642,7 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 

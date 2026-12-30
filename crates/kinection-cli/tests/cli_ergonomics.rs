@@ -55,6 +55,7 @@ fn seed_demo_board(board_path: &Path) {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
 
@@ -324,3 +325,96 @@ fn test_issue_10_cli_ergonomics_end_to_end() {
         .filter(|t| t.net == "SIG_A")
         .all(|t| !t.locked));
 }
+
+#[test]
+fn test_issue_24_sync_bare_kinema_toml_resolves_project_fp_lib_table() {
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("local_fp.pretty");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let kicad_mod = r#"(footprint "BarePart"
+        (layer "F.Cu")
+        (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+        (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))
+    )"#;
+    std::fs::write(lib_dir.join("BarePart.kicad_mod"), kicad_mod).unwrap();
+    std::fs::write(
+        tmp.path().join("fp-lib-table"),
+        "(fp_lib_table\n  (version 7)\n  (lib (name \"ProjLib\") (type \"KiCad\") (uri \"${KIPRJMOD}/local_fp.pretty\") (options \"\") (descr \"\"))\n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("kinema.toml"),
+        "[project]\nname = \"bare_sync\"\n[netclass.Power5V]\ntrack_width = \"1.0mm\"\nmin_width = \"0.5mm\"\n",
+    )
+    .unwrap();
+    let ir_json = r#"{
+        "top": "bare_sync",
+        "components": [
+            {
+                "path": "R1",
+                "module": "Resistor",
+                "refdes": "R1",
+                "value": "10k",
+                "footprint": "ProjLib:BarePart",
+                "pads": [
+                    {"number": "1", "port": "A", "etype": "passive", "net": "V5"},
+                    {"number": "2", "port": "B", "etype": "passive", "net": "GND"}
+                ]
+            }
+        ],
+        "nets": [
+            {"name": "V5", "netclass": "Power5V", "pads": [{"component": "R1", "ref": "R1", "pad": "1", "port": "A", "etype": "passive"}]},
+            {"name": "GND", "pads": [{"component": "R1", "ref": "R1", "pad": "2", "port": "B", "etype": "passive"}]}
+        ]
+    }"#;
+    std::fs::write(tmp.path().join("ir.json"), ir_json).unwrap();
+
+    // 1. Bare `--kinema-toml kinema.toml` from project cwd must find `./fp-lib-table`
+    let out = Command::new(env!("CARGO_BIN_EXE_kinection"))
+        .current_dir(tmp.path())
+        .args([
+            "sync",
+            "--board",
+            "board.kinection.json",
+            "--ir",
+            "ir.json",
+            "--kinema-toml",
+            "kinema.toml",
+        ])
+        .output()
+        .expect("run bare sync");
+    assert!(
+        out.status.success(),
+        "bare --kinema-toml failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let board = BoardState::load_from_path(&tmp.path().join("board.kinection.json")).unwrap();
+    assert!(board.footprints.contains_key("ProjLib:BarePart"));
+    assert_eq!(
+        board
+            .rules
+            .netclasses
+            .get("Power5V")
+            .and_then(|nc| nc.min_width_mm),
+        Some(0.5)
+    );
+
+    // 2. Omitting `--kinema-toml` when `./kinema.toml` exists must also find `./fp-lib-table`
+    let out2 = Command::new(env!("CARGO_BIN_EXE_kinection"))
+        .current_dir(tmp.path())
+        .args([
+            "sync",
+            "--board",
+            "board2.kinection.json",
+            "--ir",
+            "ir.json",
+        ])
+        .output()
+        .expect("run implicit kinema.toml sync");
+    assert!(
+        out2.status.success(),
+        "implicit kinema.toml sync failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+}
+

@@ -72,6 +72,26 @@ pub struct Bend90Finding {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FootprintCopperViolation {
+    pub kind: String,
+    pub net: String,
+    pub layer: String,
+    pub component_path: String,
+    pub at: Point2D,
+    pub actual_gap_mm: f64,
+    pub required_gap_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskOpeningViolation {
+    pub kind: String,
+    pub net: String,
+    pub layer: String,
+    pub component_path: String,
+    pub at: Point2D,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditSummary {
     pub flagged_return_paths: usize,
     pub diffpair_crossings: usize,
@@ -79,6 +99,10 @@ pub struct AuditSummary {
     pub empty_pour_islands: usize,
     pub bends_90deg: usize,
     pub high_priority_bends_90deg: usize,
+    #[serde(default)]
+    pub footprint_copper_violations: usize,
+    #[serde(default)]
+    pub mask_opening_violations: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +112,10 @@ pub struct AuditReport {
     pub diffpairs: Vec<DiffPairAudit>,
     pub pour_islands: Vec<PourIslandAlert>,
     pub bends_90deg: Vec<Bend90Finding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footprint_copper_violations: Vec<FootprintCopperViolation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_opening_violations: Vec<MaskOpeningViolation>,
     pub summary: AuditSummary,
 }
 
@@ -384,22 +412,30 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
     let diffpairs = audit_diffpairs(board, &grids);
     let pour_islands = audit_pour_islands(board, &all_pads, &grids);
     let bends_90deg = audit_90deg_bends(board);
+    let footprint_copper_violations = audit_footprint_copper(board);
+    let mask_opening_violations = audit_mask_openings(board, &all_pads);
 
     let flagged_return_paths = return_paths.iter().filter(|r| r.flagged).count();
     let diffpair_crossings = diffpairs.iter().map(|d| d.crossings.len()).sum();
     let active_pour_islands = pour_islands.iter().filter(|i| i.has_active_items).count();
     let empty_pour_islands = pour_islands.len().saturating_sub(active_pour_islands);
     let high_priority_bends_90deg = bends_90deg.iter().filter(|b| b.high_priority).count();
+    let fp_cu_count = footprint_copper_violations.len();
+    let mask_count = mask_opening_violations.len();
     let passed = flagged_return_paths == 0
         && diffpair_crossings == 0
         && active_pour_islands == 0
-        && high_priority_bends_90deg == 0;
+        && high_priority_bends_90deg == 0
+        && fp_cu_count == 0
+        && mask_count == 0;
 
     AuditReport {
         passed,
         return_paths,
         diffpairs,
         pour_islands,
+        footprint_copper_violations,
+        mask_opening_violations,
         summary: AuditSummary {
             flagged_return_paths,
             diffpair_crossings,
@@ -407,9 +443,120 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
             empty_pour_islands,
             bends_90deg: bends_90deg.len(),
             high_priority_bends_90deg,
+            footprint_copper_violations: fp_cu_count,
+            mask_opening_violations: mask_count,
         },
         bends_90deg,
     }
+}
+
+fn audit_footprint_copper(board: &BoardState) -> Vec<FootprintCopperViolation> {
+    let fp_copper = board.world_footprint_copper();
+    if fp_copper.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in &board.tracks {
+        let req_clr = board
+            .find_net(&seg.net)
+            .map_or(board.rules.min_clearance_mm, |n| {
+                board.rules.effective_clearance(n)
+            });
+        let half_w = seg.width_mm * 0.5;
+        let seg_bb = Rect2D::new(seg.start.u, seg.start.v, seg.end.u, seg.end.v)
+            .expand(half_w + req_clr + 0.05);
+        for gfx in &fp_copper {
+            if gfx.layer != seg.layer || gfx.allows_net(&seg.net) || !gfx.bbox.intersects(seg_bb) {
+                continue;
+            }
+            let gap = (gfx.dist_to_segment(seg.start, seg.end) - half_w).max(0.0);
+            if gap < req_clr - 1e-4 {
+                out.push(FootprintCopperViolation {
+                    kind: "track".into(),
+                    net: seg.net.clone(),
+                    layer: seg.layer.clone(),
+                    component_path: gfx.component_path.clone(),
+                    at: seg.start.lerp(seg.end, 0.5).round4(),
+                    actual_gap_mm: round4(gap),
+                    required_gap_mm: round4(req_clr),
+                });
+            }
+        }
+    }
+    for via in &board.vias {
+        let req_clr = board
+            .find_net(&via.net)
+            .map_or(board.rules.min_clearance_mm, |n| {
+                board.rules.effective_clearance(n)
+            });
+        let vr = via.diameter_mm * 0.5;
+        for gfx in &fp_copper {
+            if !board.via_spans_layer(via, &gfx.layer)
+                || gfx.allows_net(&via.net)
+                || !gfx.bbox.expand(vr + req_clr + 0.05).contains(via.at)
+            {
+                continue;
+            }
+            let gap = (gfx.dist_to_point(via.at) - vr).max(0.0);
+            if gap < req_clr - 1e-4 {
+                out.push(FootprintCopperViolation {
+                    kind: "via".into(),
+                    net: via.net.clone(),
+                    layer: gfx.layer.clone(),
+                    component_path: gfx.component_path.clone(),
+                    at: via.at.round4(),
+                    actual_gap_mm: round4(gap),
+                    required_gap_mm: round4(req_clr),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn audit_mask_openings(board: &BoardState, all_pads: &[WorldPad]) -> Vec<MaskOpeningViolation> {
+    let openings = board.world_mask_openings();
+    if openings.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in &board.tracks {
+        for op in &openings {
+            if op.copper_layer != seg.layer {
+                continue;
+            }
+            if op.segment_intrudes_outside_own_pads(
+                seg.start,
+                seg.end,
+                seg.width_mm,
+                &seg.net,
+                all_pads,
+            ) {
+                out.push(MaskOpeningViolation {
+                    kind: "track".into(),
+                    net: seg.net.clone(),
+                    layer: seg.layer.clone(),
+                    component_path: op.component_path.clone(),
+                    at: seg.start.lerp(seg.end, 0.5).round4(),
+                });
+            }
+        }
+    }
+    for via in &board.vias {
+        let vr = via.diameter_mm * 0.5;
+        for op in &openings {
+            if board.via_spans_layer(via, &op.copper_layer) && op.via_intrudes(via.at, vr) {
+                out.push(MaskOpeningViolation {
+                    kind: "via".into(),
+                    net: via.net.clone(),
+                    layer: op.copper_layer.clone(),
+                    component_path: op.component_path.clone(),
+                    at: via.at.round4(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn audit_return_paths(
@@ -1046,6 +1193,7 @@ mod tests {
                 silk_lines: Vec::new(),
                 fab_lines: Vec::new(),
                 raw_kicad_mod: None,
+                ..Default::default()
             },
         );
         board.components.push(ComponentInstance {
@@ -1112,5 +1260,181 @@ mod tests {
         let rep = audit_board(&board);
         assert_eq!(rep.summary.active_pour_islands, 1, "report: {rep:#?}");
         assert_eq!(rep.pour_islands[0].trapped_pads, vec!["U4.1".to_string()]);
+    }
+
+    #[test]
+    fn test_audit_detects_net_tie_short_and_mask_opening_intrusion() {
+        let mut board = BoardState::new(
+            "fp_gfx_audit",
+            LayerStackup::two_layer(1.6),
+            DesignRules::jlcpcb_2layer(),
+        );
+        board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
+        board.footprints.insert(
+            "NetTie:NT2".into(),
+            FootprintDef {
+                footprint_id: "NetTie:NT2".into(),
+                pads: vec![
+                    PadDef {
+                        number: "1".into(),
+                        kind: PadKind::Smd,
+                        shape: PadShape::Circle,
+                        local_x: -2.0,
+                        local_y: 0.0,
+                        local_angle_deg: 0.0,
+                        size_w: 2.0,
+                        size_h: 2.0,
+                        drill_mm: None,
+                        layers: vec!["F.Cu".into()],
+                    },
+                    PadDef {
+                        number: "2".into(),
+                        kind: PadKind::Smd,
+                        shape: PadShape::Circle,
+                        local_x: 2.0,
+                        local_y: 0.0,
+                        local_angle_deg: 0.0,
+                        size_w: 2.0,
+                        size_h: 2.0,
+                        drill_mm: None,
+                        layers: vec!["F.Cu".into()],
+                    },
+                ],
+                copper_graphics: vec![kinection_model::FootprintGraphic {
+                    layer: "F.Cu".into(),
+                    points: vec![(-2.0, -1.0), (2.0, -1.0), (2.0, 1.0), (-2.0, 1.0)],
+                    stroke_width_mm: 0.0,
+                    filled: true,
+                }],
+                net_tie_pad_groups: vec![vec!["1".into(), "2".into()]],
+                ..Default::default()
+            },
+        );
+        board.footprints.insert(
+            "Edge:Fingers".into(),
+            FootprintDef {
+                footprint_id: "Edge:Fingers".into(),
+                pads: vec![
+                    PadDef {
+                        number: "1".into(),
+                        kind: PadKind::Smd,
+                        shape: PadShape::Rect,
+                        local_x: -1.5,
+                        local_y: 0.0,
+                        local_angle_deg: 0.0,
+                        size_w: 1.4,
+                        size_h: 8.0,
+                        drill_mm: None,
+                        layers: vec!["F.Cu".into()],
+                    },
+                    PadDef {
+                        number: "2".into(),
+                        kind: PadKind::Smd,
+                        shape: PadShape::Rect,
+                        local_x: 1.5,
+                        local_y: 0.0,
+                        local_angle_deg: 0.0,
+                        size_w: 1.4,
+                        size_h: 8.0,
+                        drill_mm: None,
+                        layers: vec!["F.Cu".into()],
+                    },
+                ],
+                mask_openings: vec![kinection_model::FootprintGraphic {
+                    layer: "F.Mask".into(),
+                    points: vec![(-3.0, -4.0), (3.0, -4.0), (3.0, 4.0), (-3.0, 4.0)],
+                    stroke_width_mm: 0.0,
+                    filled: true,
+                }],
+                ..Default::default()
+            },
+        );
+        board.components.push(ComponentInstance {
+            uuid: "nt1".into(),
+            path: "NT1".into(),
+            module_name: "NetTie".into(),
+            refdes: "NT1".into(),
+            value: "NetTie".into(),
+            footprint_id: "NetTie:NT2".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![
+                ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("GND".into()),
+                },
+                ComponentPadBinding {
+                    pad_number: "2".into(),
+                    port_name: "2".into(),
+                    etype: "passive".into(),
+                    net: Some("AGND".into()),
+                },
+            ],
+            placement: Some(Placement::new(10.0, 15.0, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        });
+        board.components.push(ComponentInstance {
+            uuid: "j1".into(),
+            path: "J_SLOT".into(),
+            module_name: "Edge".into(),
+            refdes: "J1".into(),
+            value: "Edge".into(),
+            footprint_id: "Edge:Fingers".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![
+                ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("D0".into()),
+                },
+                ComponentPadBinding {
+                    pad_number: "2".into(),
+                    port_name: "2".into(),
+                    etype: "passive".into(),
+                    net: Some("D1".into()),
+                },
+            ],
+            placement: Some(Placement::new(25.0, 5.0, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        });
+
+        // Foreign track crossing NT1 copper bridge + track running down gap between gold fingers
+        board.tracks.push(TrackSegment {
+            id: "bad_nt".into(),
+            net: "MSX_5V".into(),
+            layer: "F.Cu".into(),
+            width_mm: 0.5,
+            start: Point2D::new(10.0, 10.0),
+            end: Point2D::new(10.0, 20.0),
+            provenance: Provenance::Manual,
+            locked: false,
+        });
+        board.tracks.push(TrackSegment {
+            id: "bad_finger_gap".into(),
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            width_mm: 0.2,
+            start: Point2D::new(25.0, 10.0),
+            end: Point2D::new(25.0, 5.0),
+            provenance: Provenance::Manual,
+            locked: false,
+        });
+
+        let rep = audit_board(&board);
+        assert!(!rep.passed);
+        assert_eq!(rep.summary.footprint_copper_violations, 1);
+        assert_eq!(rep.summary.mask_opening_violations, 1);
+        assert_eq!(rep.footprint_copper_violations[0].component_path, "NT1");
+        assert_eq!(rep.mask_opening_violations[0].component_path, "J_SLOT");
     }
 }

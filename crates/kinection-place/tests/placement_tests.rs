@@ -46,6 +46,7 @@ fn make_two_pad_smd_footprint(id: &str, pitch: f64, crtyd_w: f64, crtyd_h: f64) 
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -128,6 +129,7 @@ fn make_qfn_footprint(id: &str, pins_per_side: usize, pitch: f64, body_mm: f64) 
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -181,6 +183,7 @@ fn make_dual_row_footprint(
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -220,6 +223,7 @@ fn make_connector_footprint(
         silk_lines: Vec::new(),
         fab_lines: Vec::new(),
         raw_kicad_mod: None,
+        ..Default::default()
     }
 }
 
@@ -1579,6 +1583,7 @@ fn test_double_sided_edge_connector_back_collision_and_slide_overhang() {
             silk_lines: Vec::new(),
             fab_lines: Vec::new(),
             raw_kicad_mod: None,
+            ..Default::default()
         },
     );
     board.footprints.insert(

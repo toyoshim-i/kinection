@@ -1112,6 +1112,36 @@ fn build_layer_flood_grid(
         stamp_circle_exclusion(&mut valid, grid_bbox, pitch, cols, rows, via.at, excl);
     }
 
+    // Exclude non-pad footprint copper graphics (e.g. NetTie bridges, printed antennas) on this layer
+    // unless `pour_net` is explicitly allowed via `net_tie_pad_groups`.
+    for gfx in board.world_footprint_copper() {
+        if gfx.layer != layer || gfx.allows_net(pour_net) {
+            continue;
+        }
+        let excl = zone_clearance + gfx.stroke_width_mm * 0.5;
+        if gfx.filled && gfx.points.len() >= 3 {
+            fill_polygon_scanline(&mut valid, false, &gfx.points, grid_bbox, pitch, cols, rows);
+        }
+        let n = gfx.points.len();
+        let edge_count = if gfx.filled && n >= 3 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        for i in 0..edge_count {
+            stamp_segment_exclusion(
+                &mut valid,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+                gfx.points[i],
+                gfx.points[(i + 1) % n],
+                excl,
+            );
+        }
+    }
+
     LayerFloodGrid {
         layer: layer.to_string(),
         grid_bbox,
@@ -1263,6 +1293,80 @@ fn pack_stitch_vias(
                 rows,
                 pad.center,
                 hole_excl,
+            );
+        }
+    }
+
+    // 6. Clear of non-pad footprint copper graphics (unless allowed by `net_tie_pad_groups`)
+    //    and non-pad solder-mask openings (gold-finger windows, etc.).
+    for gfx in board.world_footprint_copper() {
+        if gfx.allows_net(pour_net) {
+            continue;
+        }
+        let excl = via_r + zone_clearance.max(default_other_clearance) + gfx.stroke_width_mm * 0.5;
+        if gfx.filled && gfx.points.len() >= 3 {
+            fill_polygon_scanline(
+                &mut eligible,
+                false,
+                &gfx.points,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+            );
+        }
+        let n = gfx.points.len();
+        let edge_count = if gfx.filled && n >= 3 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        for i in 0..edge_count {
+            stamp_segment_exclusion(
+                &mut eligible,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+                gfx.points[i],
+                gfx.points[(i + 1) % n],
+                excl,
+            );
+        }
+    }
+    for opening in board.world_mask_openings() {
+        let margin = if opening.filled && opening.bbox.width().max(opening.bbox.height()) >= 3.0 {
+            1.0_f64.max(via_r + 0.25)
+        } else {
+            via_r + 0.25
+        };
+        if opening.filled && opening.points.len() >= 3 {
+            fill_polygon_scanline(
+                &mut eligible,
+                false,
+                &opening.points,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+            );
+        }
+        let n = opening.points.len();
+        let edge_count = if opening.filled && n >= 3 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        for i in 0..edge_count {
+            stamp_segment_exclusion(
+                &mut eligible,
+                grid_bbox,
+                pitch,
+                cols,
+                rows,
+                opening.points[i],
+                opening.points[(i + 1) % n],
+                margin,
             );
         }
     }
