@@ -1568,12 +1568,14 @@
   });
 
   function buildPlaceAutoAction() {
+    const maxSecRaw = document.getElementById("place-max-seconds").value.trim();
     return {
       action: "place_auto",
       seed: Number(document.getElementById("place-seed").value) || 42,
       iters: Number(document.getElementById("place-iters").value) || 2500,
       channel_margin: Number(document.getElementById("place-margin").value) || 0.8,
       sides: document.getElementById("place-sides").value || "front",
+      max_seconds: maxSecRaw ? Number(maxSecRaw) : null,
       only_unplaced: document.getElementById("place-only-unplaced").checked,
       patterns: document.getElementById("place-patterns").value.trim() || "*",
     };
@@ -1590,6 +1592,12 @@
 
   function buildRouteAutoAction() {
     const maxSecRaw = document.getElementById("route-max-seconds").value.trim();
+    const shoveRaw = document.getElementById("route-shove-depth").value.trim();
+    const parsedShove = Number(shoveRaw);
+    const shoveDepth =
+      shoveRaw !== "" && Number.isFinite(parsedShove) && parsedShove >= 0
+        ? Math.floor(parsedShove)
+        : 6;
     return {
       action: "route_auto",
       nets: document.getElementById("route-nets").value.trim() || "*",
@@ -1597,6 +1605,7 @@
       phase: 1,
       iters: Number(document.getElementById("route-iters").value) || 40,
       via_cost: Number(document.getElementById("route-via-cost").value) || 12.0,
+      shove_depth: shoveDepth,
       max_seconds: maxSecRaw ? Number(maxSecRaw) : null,
       ripup_unlocked: document.getElementById("route-ripup").checked,
       lock: document.getElementById("route-lock").checked,

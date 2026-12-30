@@ -114,6 +114,8 @@ pub enum SingleAction {
         #[serde(default = "default_sides")]
         sides: String,
         #[serde(default)]
+        max_seconds: Option<f64>,
+        #[serde(default)]
         only_unplaced: bool,
         #[serde(default)]
         patterns: Option<String>,
@@ -140,6 +142,8 @@ pub enum SingleAction {
         iters: usize,
         #[serde(default = "default_via_cost")]
         via_cost: f64,
+        #[serde(default = "default_shove_depth")]
+        shove_depth: usize,
         #[serde(default)]
         max_seconds: Option<f64>,
         #[serde(default)]
@@ -246,6 +250,9 @@ fn default_route_iters() -> usize {
 }
 fn default_via_cost() -> f64 {
     12.0
+}
+fn default_shove_depth() -> usize {
+    6
 }
 fn default_max_amp() -> f64 {
     3.0
@@ -366,6 +373,7 @@ impl SingleAction {
                 iters,
                 channel_margin,
                 sides,
+                max_seconds,
                 only_unplaced,
                 patterns,
             } => {
@@ -383,6 +391,11 @@ impl SingleAction {
                 if let Some(s) = non_empty(Some(sides.as_str())) {
                     if s != "front" {
                         args.extend(["--sides".into(), s.into()]);
+                    }
+                }
+                if let Some(sec) = max_seconds {
+                    if *sec > 0.0 {
+                        args.extend(["--max-seconds".into(), format!("{sec}")]);
                     }
                 }
                 if *only_unplaced {
@@ -425,6 +438,7 @@ impl SingleAction {
                 phase,
                 iters,
                 via_cost,
+                shove_depth,
                 max_seconds,
                 ripup_unlocked,
                 lock,
@@ -445,6 +459,9 @@ impl SingleAction {
                     "--via-cost".into(),
                     format!("{via_cost}"),
                 ]);
+                if *shove_depth != 6 {
+                    args.extend(["--shove-depth".into(), shove_depth.to_string()]);
+                }
                 if let Some(sec) = max_seconds {
                     if *sec > 0.0 {
                         args.extend(["--max-seconds".into(), format!("{sec}")]);

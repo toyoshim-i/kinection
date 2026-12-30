@@ -240,6 +240,7 @@ warning[decouple-distance-exceeded]: Decoupling capacitor C4 is 6.20 mm from U1 
             phase: 1,
             iters: 40,
             via_cost: 12.0,
+            shove_depth: 6,
             max_seconds: None,
             ripup_unlocked: true,
             lock: false,
@@ -251,6 +252,42 @@ warning[decouple-distance-exceeded]: Decoupling capacitor C4 is 6.20 mm from U1 
         assert_eq!(
             display,
             "kinection route-auto --board board.kinection.json --nets \"CHR[*]\" --iters 40 --via-cost 12 --ripup-unlocked"
+        );
+
+        let act_shove0 = SingleAction::RouteAuto {
+            nets: Some("*".into()),
+            group: "auto".into(),
+            phase: 1,
+            iters: 20,
+            via_cost: 10.0,
+            shove_depth: 0,
+            max_seconds: Some(15.0),
+            ripup_unlocked: false,
+            lock: true,
+        };
+        let args0 = act_shove0
+            .build_cli_args(Path::new("board.kinection.json"))
+            .unwrap();
+        assert_eq!(
+            format_cli_command(&args0),
+            "kinection route-auto --board board.kinection.json --nets \"*\" --iters 20 --via-cost 10 --shove-depth 0 --max-seconds 15 --lock"
+        );
+
+        let place_act = SingleAction::PlaceAuto {
+            seed: 7,
+            iters: 1000,
+            channel_margin: 0.8,
+            sides: "passives-back".into(),
+            max_seconds: Some(8.5),
+            only_unplaced: false,
+            patterns: Some("*".into()),
+        };
+        let pargs = place_act
+            .build_cli_args(Path::new("board.kinection.json"))
+            .unwrap();
+        assert_eq!(
+            format_cli_command(&pargs),
+            "kinection place-auto --board board.kinection.json --seed 7 --iters 1000 --channel-margin 0.8 --sides passives-back --max-seconds 8.5"
         );
     }
 }

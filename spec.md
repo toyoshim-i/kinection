@@ -220,14 +220,17 @@ All subcommands below (excluding `guide`, `explain`, `mcp`) are exposed identica
 | `route-tune` | Length-match or meander-tune selected nets / skew groups to a target length or max skew. |
 | `route-auto` | Run steerable multi-layer gridless CDT topological + continuous geometric Push-and-Shove routing (including single/multi-layer twin-via diffpairs), returning structured bottleneck diagnostics on partial/failed runs. |
 | `route-clear` | Remove unlocked copper matching a net selector, provenance tag, or bounding box. |
+| `route-lock` / `route-unlock` | Lock or unlock existing copper tracks and vias matching net selectors, provenance tags, or a bounding region without rerouting. |
 | `pour` | Add/update copper pour zones, analyze isolated pour islands, and place stitching vias. |
 | `cleanup` | Prune dangling unlocked track stubs and redundant vias. |
 | `silk` | Auto-place or manually offset component Reference Designator silkscreen labels. |
 | `inspect` | Return comprehensive JSON status: placement summary, overlaps, decoupling violations, unrouted nets, routed lengths/skews, and pour islands. |
+| `audit` | Run a comprehensive physical and electrical design audit across placement, clearance, connectivity, skew/length budgets, and pours. |
 | `render` | Render the full board or a zoomed `(u0, v0, u1, v1)` window to SVG/PNG (returned directly as an MCP image content block). |
 | `snapshot` | Save, list, diff/compare, or restore named board state snapshots for non-destructive what-if exploration. |
 | `export-kicad` | Deterministically export `board.kicad_pcb` (and optional `.kicad_pro`/`.kicad_dru`) for KiCad viewing, `kinema check --strict`, and manufacturing. |
 | `drc` | Export and run headless `kicad-cli pcb drc --refill-zones` (and optional Gerber/drill/CPL export), mapping violations back to `(u, v)` and Kinema paths. |
+| `ui` | Launch the embedded pure-Rust HTTP/SSE local web workbench for live board observation and CLI workflow triggering. |
 | `guide` / `explain` / `mcp` | `agent-man` embedded documentation browser, diagnostic code explainer, and stdio MCP server. |
 
 ---
@@ -262,7 +265,7 @@ Every diagnostic emitted by Kinection carries a stable kebab-case code backed by
 2. **Milestone 2 — Placement Engine & Pre-Route Capacity Estimator**:
    - `kinection-place` (`place-set`, `place-move`, `place-align`, `place-block` with attached copper transform & boundary-net detection, overlap/keepout/decouple-distance checks, seeded `place-auto`, and `estimate` channel-cut capacity analysis).
 3. **Milestone 3 — Steerable Routing Engine, Fanout & Length Tuning**:
-   - `kinection-route` (SMD pour `fanout`, `route-manual` + diffpair, `route-tune` serpentine meanders, multi-layer variable-width octilinear A* + PathFinder `route-auto` with regional corridors, unlocked rip-up repair, and `infeasible` vs. `timeout` bottleneck JSON diagnostics).
+   - `kinection-route` (SMD pour & staggered QFN `fanout`, `route-manual` + diffpair, `route-tune` serpentine meanders, multi-layer variable-width gridless CDT topological + continuous geometric Push-and-Shove `route-auto` with regional corridors, single/multi-layer twin-via diffpairs, unlocked rip-up repair, and `infeasible` vs. `timeout` bottleneck JSON diagnostics).
 4. **Milestone 4 — Finishing & Pure-Rust Multimodal Renderer**:
    - `kinection-finish` (`pour` island analysis & stitching vias, `cleanup` stub pruning, `silk` collision-free label placement, and pure-Rust SVG + PNG renderer with zoom & bottleneck overlays).
 5. **Milestone 5 — CLI, `agent-man` Documentation & Multimodal MCP Verification**:

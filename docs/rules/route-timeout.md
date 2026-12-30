@@ -17,7 +17,7 @@ Every unrouted net has at least one obstacle-free path in isolation, but too man
 1. Inspect `bottleneck.between`, `bottleneck.layer`, and `bottleneck.region`, and view `kinection render --zoom ...`.
 2. Widen the physical channel by sliding a connector (`place-move`) or shifting an adjacent block (`place-block`).
 3. Separate crossing buses onto orthogonal layers using `kinection corridor` (e.g. data bus on `B.Cu`, address bus on `F.Cu` with a dedicated hop box).
-4. Increase `--iters` if contention is nearly resolved (1–2 remaining shared cells), or revise pin order in Kinema to eliminate bus permutations.
+4. Increase `--iters` or `--shove-depth` if contention is nearly resolved (1–2 remaining overloaded CDT portals or conflicting nets), or revise pin order in Kinema to eliminate bus permutations.
 
 See also:
 - [Steerable Incremental Routing & Autorouter](../guides/routing.md)

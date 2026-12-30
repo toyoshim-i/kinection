@@ -2,7 +2,7 @@
 id: ui
 title: Human Web UI & Live Co-Pilot Observation
 aliases: [gui, web-ui, frontend, viewer, watch]
-category: guides
+category: guide
 summary: Using `kinection ui` to interactively observe live board edits and trigger CLI auto-placement and routing workflows in a browser.
 ---
 

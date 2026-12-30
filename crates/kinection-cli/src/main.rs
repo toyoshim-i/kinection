@@ -448,6 +448,9 @@ pub enum Commands {
         /// Default via transition cost when no corridor specifies one
         #[arg(long, default_value_t = 12.0)]
         via_cost: f64,
+        /// Maximum recursive continuous Push-and-Shove cascade depth (0 disables shoving)
+        #[arg(long, default_value_t = 6)]
+        shove_depth: usize,
         /// Optional wall-clock budget in seconds (commits best conflict-free subset found so far)
         #[arg(long)]
         max_seconds: Option<f64>,
@@ -1066,6 +1069,7 @@ fn execute_command(
             phase,
             iters,
             via_cost,
+            shove_depth,
             max_seconds,
             ripup_unlocked,
             lock,
@@ -1080,6 +1084,7 @@ fn execute_command(
                 phase,
                 iters,
                 via_cost,
+                shove_depth,
                 max_seconds,
                 ripup_unlocked,
                 lock,

@@ -306,6 +306,14 @@ fn test_ui_server_live_sse_watch_and_cli_workflow_execution() {
     );
     assert_eq!(final_state["board"]["metrics"]["fully_routed_nets"], 1);
     assert_eq!(final_state["board"]["metrics"]["zone_count"], 2);
+    assert!(
+        final_state["board"]["estimate"]["ratsnest_crossings"].is_number(),
+        "Expected ratsnest_crossings in UI estimate summary"
+    );
+    assert!(
+        final_state["board"]["estimate"]["pin_swap_hints"].is_array(),
+        "Expected pin_swap_hints in UI estimate summary"
+    );
 
     // 6. Verify /api/render.svg and /api/explain endpoints
     let (svg_code, svg_body) = http_request(addr, "GET", "/api/render.svg", None);

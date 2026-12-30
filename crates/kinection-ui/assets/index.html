@@ -177,10 +177,16 @@
                 </select>
               </label>
             </div>
-            <label>
-              <span>Component Scope</span>
-              <input type="text" id="place-patterns" value="*" placeholder="* or MCU.*">
-            </label>
+            <div class="field-grid-2">
+              <label for="place-patterns">
+                <span>Component Scope</span>
+                <input type="text" id="place-patterns" name="place_patterns" value="*" placeholder="* or MCU.*" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </label>
+              <label for="place-max-seconds">
+                <span>Max Secs</span>
+                <input type="number" id="place-max-seconds" name="place_max_seconds" placeholder="auto" min="1" step="1" inputmode="decimal">
+              </label>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="place-only-unplaced">
               <span>Only place currently unplaced components</span>
@@ -213,18 +219,24 @@
               <span>Target Nets (--nets)</span>
               <input type="text" id="route-nets" value="*" placeholder="*, CHR[*], MCU.QSPI_*">
             </label>
-            <div class="field-grid-3">
-              <label>
+            <div class="field-grid-2">
+              <label for="route-iters">
                 <span>Max Iters</span>
-                <input type="number" id="route-iters" value="40" min="1" step="5">
+                <input type="number" id="route-iters" name="route_iters" value="40" min="1" step="5" inputmode="numeric">
               </label>
-              <label>
+              <label for="route-via-cost">
                 <span>Via Cost</span>
-                <input type="number" id="route-via-cost" value="12.0" min="1" step="1">
+                <input type="number" id="route-via-cost" name="route_via_cost" value="12.0" min="1" step="1" inputmode="decimal">
               </label>
-              <label>
+            </div>
+            <div class="field-grid-2">
+              <label for="route-shove-depth">
+                <span>Shove Depth</span>
+                <input type="number" id="route-shove-depth" name="route_shove_depth" value="6" min="0" step="1" inputmode="numeric">
+              </label>
+              <label for="route-max-seconds">
                 <span>Max Secs</span>
-                <input type="number" id="route-max-seconds" placeholder="auto" min="1" step="1">
+                <input type="number" id="route-max-seconds" name="route_max_seconds" placeholder="auto" min="1" step="1" inputmode="decimal">
               </label>
             </div>
             <div class="field-grid-2">

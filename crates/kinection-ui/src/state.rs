@@ -5,7 +5,7 @@ use kinection_model::{
     KeepoutZone, LayerStackup, NetRole, Placement, PlacementConstraint, Point2D, Rect2D,
     RoutingCorridor, Severity, WorldPad,
 };
-use kinection_place::{estimate_routing_capacity, ChannelCut};
+use kinection_place::{estimate_routing_capacity, ChannelCut, PinSwapHint};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -91,8 +91,10 @@ pub struct UiEstimateSummary {
     pub unplaced_components: usize,
     pub evaluated_cuts: usize,
     pub deficit_cuts: usize,
+    pub ratsnest_crossings: usize,
     pub placement_score: f64,
     pub bottleneck_cuts: Vec<ChannelCut>,
+    pub pin_swap_hints: Vec<PinSwapHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,8 +363,10 @@ pub fn build_ui_board_data(board: &BoardState, extra_diags: &[Diagnostic]) -> Ui
             unplaced_components: cap.unplaced_components,
             evaluated_cuts: cap.evaluated_cuts,
             deficit_cuts: cap.deficit_cuts,
+            ratsnest_crossings: cap.ratsnest_crossings,
             placement_score: cap.placement_score,
             bottleneck_cuts: cap.bottleneck_cuts,
+            pin_swap_hints: cap.pin_swap_hints,
         },
         diagnostics,
     }
