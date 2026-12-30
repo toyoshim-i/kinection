@@ -128,6 +128,35 @@ pub(super) fn build_macro_units(ctx: &SolverCtx) -> Vec<MacroUnit> {
                 sats.push(d.cap_idx);
             }
         }
+        // Pull in crystal/load-cap sub-cluster satellites attached to this hub IC (#25)
+        for sp in &ctx.soft_proximities {
+            if sp.anchor_idx == hub_idx
+                && ctx.comps[sp.target_idx].movable
+                && !assigned.contains(&sp.target_idx)
+                && matches!(
+                    ctx.comps[sp.target_idx].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                )
+            {
+                assigned.insert(sp.target_idx);
+                sat_area += ctx.comps[sp.target_idx].courtyard_area;
+                sats.push(sp.target_idx);
+                for sp2 in &ctx.soft_proximities {
+                    if sp2.anchor_idx == sp.target_idx
+                        && ctx.comps[sp2.target_idx].movable
+                        && !assigned.contains(&sp2.target_idx)
+                        && matches!(
+                            ctx.comps[sp2.target_idx].constraint,
+                            PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                        )
+                    {
+                        assigned.insert(sp2.target_idx);
+                        sat_area += ctx.comps[sp2.target_idx].courtyard_area;
+                        sats.push(sp2.target_idx);
+                    }
+                }
+            }
+        }
         // Also cluster dedicated 2-pin passives connected exclusively to this hub IC.
         for &ci in &ctx.movable_indices {
             if sats.len() >= 28 {
@@ -365,6 +394,78 @@ pub(super) fn local_candidate_cost(
                     let excess = eff_d - safe_limit;
                     cost += 14_000.0 + 6_000.0 * excess;
                 }
+            }
+        }
+    }
+
+    for sp in &ctx.sym_pairs {
+        let partner = if sp.comp_a == idx {
+            Some(sp.comp_b)
+        } else if sp.comp_b == idx {
+            Some(sp.comp_a)
+        } else {
+            None
+        };
+        if let Some(p_idx) = partner {
+            if poses[p_idx].placed {
+                let d = (cand_pose.u - poses[p_idx].u).hypot(cand_pose.v - poses[p_idx].v);
+                let over = (d - sp.ideal_pitch_mm).max(0.0);
+                let drot = (cand_pose.rot_deg - poses[p_idx].rot_deg).rem_euclid(180.0);
+                let rdiff = drot.min(180.0 - drot);
+                let side_pen = if cand_pose.side != poses[p_idx].side {
+                    15.0
+                } else {
+                    0.0
+                };
+                cost += 8.0 * over + 1.4 * over * over.min(15.0) + 0.12 * rdiff + side_pen;
+            }
+        }
+    }
+
+    for sp in &ctx.soft_proximities {
+        if sp.target_idx == idx && poses[sp.anchor_idx].placed {
+            let ag = &geoms[sp.anchor_idx];
+            let mut best_d = f64::INFINITY;
+            for &ap in &sp.anchor_pads {
+                let a_pt = ag.pad_centers.get(ap).copied().unwrap_or_else(|| {
+                    Point2D::new(poses[sp.anchor_idx].u, poses[sp.anchor_idx].v)
+                });
+                for &tp in &sp.target_pads {
+                    let t_pt = cand_geom
+                        .pad_centers
+                        .get(tp)
+                        .copied()
+                        .unwrap_or_else(|| Point2D::new(cand_pose.u, cand_pose.v));
+                    best_d = best_d.min(a_pt.dist(t_pt));
+                }
+            }
+            if best_d.is_finite() {
+                if poses[sp.anchor_idx].side != cand_pose.side {
+                    best_d += 0.35;
+                }
+                let over = (best_d - sp.ideal_max_mm).max(0.0);
+                cost += sp.weight * best_d + 3.5 * over * over.min(18.0);
+            }
+        }
+    }
+
+    for pb in &ctx.pour_bridges {
+        if pb.bridge_idx == idx {
+            let avg = |list: &[usize]| -> Option<Point2D> {
+                let mut su = 0.0;
+                let mut sv = 0.0;
+                let mut cnt = 0usize;
+                for &ci in list {
+                    if poses[ci].placed {
+                        su += poses[ci].u;
+                        sv += poses[ci].v;
+                        cnt += 1;
+                    }
+                }
+                (cnt > 0).then(|| Point2D::new(su / (cnt as f64), sv / (cnt as f64)))
+            };
+            if let (Some(ca), Some(cb)) = (avg(&pb.domain_a), avg(&pb.domain_b)) {
+                cost += 2.5 * Point2D::new(cand_pose.u, cand_pose.v).dist(cb.lerp(ca, 0.30));
             }
         }
     }

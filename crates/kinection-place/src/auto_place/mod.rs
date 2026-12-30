@@ -1,5 +1,6 @@
 mod analytical;
 mod anneal;
+mod circuit;
 mod cluster;
 mod cost;
 #[cfg(test)]

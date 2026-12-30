@@ -367,7 +367,7 @@ fn run_nesterov_pin_torque(
                 sum_ven_v += pt.v * env;
             }
 
-            let w_net = (net.weight * 1.25).clamp(0.25, 2.0);
+            let w_net = (net.weight * net.hpwl_weight * 1.15).clamp(0.25, 6.0);
             for (k, &(mi_opt, pt, du, dv)) in pin_pts.iter().enumerate() {
                 let Some(mi) = mi_opt else {
                     continue;
@@ -395,6 +395,71 @@ fn run_nesterov_pin_torque(
                 if !fixed_rot_flags[mi] {
                     // Exact 2D torque: d(u)/d(theta) = -dv, d(v)/d(theta) = +du
                     grad_th[mi] += -dv * gu + du * gv;
+                }
+            }
+        }
+
+        // 1b. Circuit-function attraction springs: symmetric diffpair passives, crystal clusters, and split pour domains (#25)
+        for sp in &ctx.sym_pairs {
+            let pa = comp_to_macro[sp.comp_a]
+                .map(|m| Point2D::new(look_u[m], look_v[m]))
+                .or_else(|| {
+                    fixed_poses[sp.comp_a]
+                        .placed
+                        .then(|| Point2D::new(fixed_poses[sp.comp_a].u, fixed_poses[sp.comp_a].v))
+                });
+            let pb = comp_to_macro[sp.comp_b]
+                .map(|m| Point2D::new(look_u[m], look_v[m]))
+                .or_else(|| {
+                    fixed_poses[sp.comp_b]
+                        .placed
+                        .then(|| Point2D::new(fixed_poses[sp.comp_b].u, fixed_poses[sp.comp_b].v))
+                });
+            if let (Some(a), Some(b)) = (pa, pb) {
+                let du = a.u - b.u;
+                let dv = a.v - b.v;
+                let d = du.hypot(dv);
+                if d > sp.ideal_pitch_mm {
+                    let pull = 2.4 * (d - sp.ideal_pitch_mm).min(12.0) / d;
+                    if let Some(ma) = comp_to_macro[sp.comp_a] {
+                        grad_u[ma] += du * pull;
+                        grad_v[ma] += dv * pull;
+                    }
+                    if let Some(mb) = comp_to_macro[sp.comp_b] {
+                        grad_u[mb] -= du * pull;
+                        grad_v[mb] -= dv * pull;
+                    }
+                }
+            }
+        }
+        for dom in &ctx.pour_domains {
+            let mut su = 0.0;
+            let mut sv = 0.0;
+            let mut cnt = 0usize;
+            for &ci in dom {
+                if let Some(m) = comp_to_macro[ci] {
+                    su += look_u[m];
+                    sv += look_v[m];
+                    cnt += 1;
+                } else if fixed_poses[ci].placed {
+                    su += fixed_poses[ci].u;
+                    sv += fixed_poses[ci].v;
+                    cnt += 1;
+                }
+            }
+            if cnt >= 2 {
+                let cu = su / (cnt as f64);
+                let cv = sv / (cnt as f64);
+                for &ci in dom {
+                    if let Some(m) = comp_to_macro[ci] {
+                        let du = look_u[m] - cu;
+                        let dv = look_v[m] - cv;
+                        let d = du.hypot(dv);
+                        if d > 0.5 {
+                            grad_u[m] += 0.55 * du / d;
+                            grad_v[m] += 0.55 * dv / d;
+                        }
+                    }
                 }
             }
         }

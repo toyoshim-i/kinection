@@ -374,6 +374,99 @@ pub(super) fn run_simulated_annealing(
             }
         }
 
+        // Operator 2b: Symmetric diffpair passive pair snapping / joint translation (#25)
+        if !ctx.sym_pairs.is_empty() && (0.30..0.35).contains(&op_roll) {
+            let sp = &ctx.sym_pairs[rng.range_usize(ctx.sym_pairs.len())];
+            let (a, b) = (sp.comp_a, sp.comp_b);
+            let mov_a = ctx.comps[a].movable
+                && ctx.comps[a].block_id.is_none()
+                && matches!(
+                    ctx.comps[a].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                );
+            let mov_b = ctx.comps[b].movable
+                && ctx.comps[b].block_id.is_none()
+                && matches!(
+                    ctx.comps[b].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                );
+            if mov_a && mov_b && poses[a].placed && poses[b].placed {
+                let old_a = poses[a];
+                let old_b = poses[b];
+                let old_ga = geoms[a].clone();
+                let old_gb = geoms[b].clone();
+                let old_local = ctx.local_cost(index, Some(&spatial), &[a, b], poses, geoms);
+
+                let (next_a, next_b) = if rng.next_f64() < 0.55 {
+                    // Snap `b` side-by-side next to `a` with matching rotation & perpendicular pitch
+                    let rad = old_a.rot_deg.to_radians();
+                    let (sn, cs) = rad.sin_cos();
+                    let sign = if rng.next_f64() < 0.5 { 1.0 } else { -1.0 };
+                    let (du, dv) = if rng.next_f64() < 0.5 {
+                        (
+                            -sn * sp.ideal_pitch_mm * sign,
+                            cs * sp.ideal_pitch_mm * sign,
+                        )
+                    } else {
+                        (cs * sp.ideal_pitch_mm * sign, sn * sp.ideal_pitch_mm * sign)
+                    };
+                    let nb = ctx.clamp_pose(
+                        b,
+                        CompPose {
+                            u: old_a.u + du,
+                            v: old_a.v + dv,
+                            rot_deg: old_a.rot_deg,
+                            side: old_a.side,
+                            ..old_b
+                        },
+                    );
+                    (old_a, nb)
+                } else {
+                    // Translate both together preserving relative offset
+                    let du = rng.normal_f64(0.0, step_sigma * 0.7);
+                    let dv = rng.normal_f64(0.0, step_sigma * 0.7);
+                    let na = ctx.clamp_pose(
+                        a,
+                        CompPose {
+                            u: old_a.u + du,
+                            v: old_a.v + dv,
+                            ..old_a
+                        },
+                    );
+                    let nb = ctx.clamp_pose(
+                        b,
+                        CompPose {
+                            u: old_b.u + du,
+                            v: old_b.v + dv,
+                            ..old_b
+                        },
+                    );
+                    (na, nb)
+                };
+
+                apply_pose_sync(ctx, &mut spatial, poses, geoms, a, next_a);
+                apply_pose_sync(ctx, &mut spatial, poses, geoms, b, next_b);
+
+                let new_cost = cur_cost
+                    + ctx.local_cost(index, Some(&spatial), &[a, b], poses, geoms)
+                    - old_local;
+                let delta = new_cost - cur_cost;
+                if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
+                    cur_cost = new_cost;
+                    if new_cost < *best_cost {
+                        *best_cost = new_cost;
+                        best_poses.clone_from(poses);
+                        best_geoms.clone_from(geoms);
+                        best_block_states.clone_from(block_states);
+                    }
+                } else {
+                    restore_pose_sync(&mut spatial, poses, geoms, a, old_a, old_ga);
+                    restore_pose_sync(&mut spatial, poses, geoms, b, old_b, old_gb);
+                }
+                continue;
+            }
+        }
+
         // Operator 3: Similar-size component swap
         if free_movable.len() >= 2 && op_roll < 0.42 {
             let a = pick;

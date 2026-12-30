@@ -1,3 +1,4 @@
+use super::circuit::{extract_circuit_constraints, CircuitConstraints};
 use crate::auto_place::{AutoPlaceConfig, SidePolicy};
 use crate::error::PlaceError;
 use crate::validate::resolve_nearby_pad_numbers;
@@ -74,6 +75,38 @@ pub(super) struct CompGeomCache {
 pub(super) struct NetBinding {
     pub(super) pads: Vec<(usize, usize)>, // (comp_idx, local_pad_idx)
     pub(super) weight: f64,
+    /// Circuit-criticality HPWL multiplier (`1.0` default; elevated for diffpairs, clocks/crystals, max-length, and power nets).
+    pub(super) hpwl_weight: f64,
+}
+
+/// Symmetric 2-pin passive pair wired to the positive and negative nets of a differential pair (#25).
+#[derive(Clone, Copy)]
+pub(super) struct DiffPairSymPair {
+    pub(super) comp_a: usize,
+    pub(super) comp_b: usize,
+    pub(super) ideal_pitch_mm: f64,
+}
+
+/// Soft-but-strong pad-to-pad proximity constraint (e.g., crystal to MCU XIN/XOUT, load caps to crystal) (#25).
+pub(super) struct SoftProximitySpec {
+    pub(super) anchor_idx: usize,
+    pub(super) anchor_pads: Vec<usize>,
+    pub(super) target_idx: usize,
+    pub(super) target_pads: Vec<usize>,
+    pub(super) ideal_max_mm: f64,
+    pub(super) weight: f64,
+}
+
+/// Ordered 2-pin passive signal chain (e.g. `driver -> R1 -> R2 -> load`) penalized for fold-backs (#25).
+pub(super) struct SignalChainSpec {
+    pub(super) nodes: Vec<usize>,
+}
+
+/// Component bridging two distinct pour domains (e.g., NetTie between `GND` and `AGND`) (#25).
+pub(super) struct PourBridgeSpec {
+    pub(super) bridge_idx: usize,
+    pub(super) domain_a: Vec<usize>,
+    pub(super) domain_b: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +167,11 @@ pub(super) struct CompIndex {
     pub(super) groups: Vec<Vec<usize>>,
     pub(super) decouples: Vec<Vec<usize>>,
     pub(super) chords: Vec<Vec<usize>>,
+    pub(super) sym_pairs: Vec<Vec<usize>>,
+    pub(super) soft_proximities: Vec<Vec<usize>>,
+    pub(super) chains: Vec<Vec<usize>>,
+    pub(super) pour_domains: Vec<Vec<usize>>,
+    pub(super) pour_bridges: Vec<Vec<usize>>,
 }
 
 /// Coarse RUDY (Rectangular Uniform wire DensitY) congestion grid refreshed periodically.
@@ -256,6 +294,11 @@ pub(super) struct SolverCtx {
     pub(super) comp_neighbors: Vec<Vec<(usize, f64)>>,
     pub(super) module_groups: Vec<Vec<usize>>,
     pub(super) decouples: Vec<DecoupleSpec>,
+    pub(super) sym_pairs: Vec<DiffPairSymPair>,
+    pub(super) soft_proximities: Vec<SoftProximitySpec>,
+    pub(super) signal_chains: Vec<SignalChainSpec>,
+    pub(super) pour_domains: Vec<Vec<usize>>,
+    pub(super) pour_bridges: Vec<PourBridgeSpec>,
     pub(super) has_outline: bool,
     pub(super) outer_poly: Vec<Point2D>,
     pub(super) outer_bbox: Rect2D,
@@ -849,10 +892,158 @@ impl SolverCtx {
             cnt += 1;
         }
         if cnt >= 2 {
-            (u1 - u0) + (v1 - v0)
+            net.hpwl_weight * ((u1 - u0) + (v1 - v0))
         } else {
             0.0
         }
+    }
+
+    pub(super) fn sym_pair_cost(&self, si: usize, poses: &[CompPose]) -> f64 {
+        let sp = &self.sym_pairs[si];
+        if !poses[sp.comp_a].placed || !poses[sp.comp_b].placed {
+            return 0.0;
+        }
+        let pa = poses[sp.comp_a];
+        let pb = poses[sp.comp_b];
+        let d = (pa.u - pb.u).hypot(pa.v - pb.v);
+        let over = (d - sp.ideal_pitch_mm).max(0.0);
+        let side_pen = if pa.side != pb.side { 15.0 } else { 0.0 };
+        let drot = (pa.rot_deg - pb.rot_deg).rem_euclid(180.0);
+        let rdiff = drot.min(180.0 - drot);
+        8.0 * over + 1.4 * over * over.min(15.0) + 0.12 * rdiff + side_pen
+    }
+
+    pub(super) fn soft_proximity_cost(
+        &self,
+        pi: usize,
+        poses: &[CompPose],
+        geoms: &[CompGeomCache],
+    ) -> f64 {
+        let spec = &self.soft_proximities[pi];
+        if !poses[spec.anchor_idx].placed || !poses[spec.target_idx].placed {
+            return 0.0;
+        }
+        let ag = &geoms[spec.anchor_idx];
+        let tg = &geoms[spec.target_idx];
+        let a_pts: Vec<Point2D> = if spec.anchor_pads.is_empty() {
+            vec![Point2D::new(
+                poses[spec.anchor_idx].u,
+                poses[spec.anchor_idx].v,
+            )]
+        } else {
+            spec.anchor_pads
+                .iter()
+                .filter_map(|&p| ag.pad_centers.get(p).copied())
+                .collect()
+        };
+        let t_pts: Vec<Point2D> = if spec.target_pads.is_empty() {
+            vec![Point2D::new(
+                poses[spec.target_idx].u,
+                poses[spec.target_idx].v,
+            )]
+        } else {
+            spec.target_pads
+                .iter()
+                .filter_map(|&p| tg.pad_centers.get(p).copied())
+                .collect()
+        };
+        if a_pts.is_empty() || t_pts.is_empty() {
+            return 0.0;
+        }
+        let mut best_d = f64::INFINITY;
+        for &ap in &a_pts {
+            for &tp in &t_pts {
+                best_d = best_d.min(ap.dist(tp));
+            }
+        }
+        if poses[spec.anchor_idx].side != poses[spec.target_idx].side {
+            best_d += 0.35;
+        }
+        let over = (best_d - spec.ideal_max_mm).max(0.0);
+        spec.weight * best_d + 3.5 * over * over.min(18.0)
+    }
+
+    pub(super) fn signal_chain_cost(&self, ci: usize, poses: &[CompPose]) -> f64 {
+        let nodes = &self.signal_chains[ci].nodes;
+        if nodes.len() < 3 {
+            return 0.0;
+        }
+        let mut cost = 0.0;
+        for w in nodes.windows(3) {
+            let (a, b, c) = (w[0], w[1], w[2]);
+            if !poses[a].placed || !poses[b].placed || !poses[c].placed {
+                continue;
+            }
+            let v1u = poses[b].u - poses[a].u;
+            let v1v = poses[b].v - poses[a].v;
+            let v2u = poses[c].u - poses[b].u;
+            let v2v = poses[c].v - poses[b].v;
+            let l1 = v1u.hypot(v1v);
+            let l2 = v2u.hypot(v2v);
+            if l1 > 0.25 && l2 > 0.25 {
+                let cos_ang = (v1u * v2u + v1v * v2v) / (l1 * l2);
+                if cos_ang < 0.0 {
+                    cost += 3.0 * (-cos_ang) * l1.min(l2).min(8.0);
+                }
+            }
+        }
+        cost
+    }
+
+    pub(super) fn pour_domain_cost(&self, di: usize, poses: &[CompPose]) -> f64 {
+        let domain = &self.pour_domains[di];
+        let mut su = 0.0;
+        let mut sv = 0.0;
+        let mut cnt = 0usize;
+        for &idx in domain {
+            if poses[idx].placed {
+                su += poses[idx].u;
+                sv += poses[idx].v;
+                cnt += 1;
+            }
+        }
+        if cnt < 2 {
+            return 0.0;
+        }
+        let cu = su / (cnt as f64);
+        let cv = sv / (cnt as f64);
+        domain
+            .iter()
+            .filter(|&&idx| poses[idx].placed)
+            .map(|&idx| 0.55 * (poses[idx].u - cu).hypot(poses[idx].v - cv))
+            .sum()
+    }
+
+    pub(super) fn pour_bridge_cost(&self, bi: usize, poses: &[CompPose]) -> f64 {
+        let spec = &self.pour_bridges[bi];
+        if !poses[spec.bridge_idx].placed {
+            return 0.0;
+        }
+        let centroid = |list: &[usize]| -> Option<Point2D> {
+            let mut su = 0.0;
+            let mut sv = 0.0;
+            let mut cnt = 0usize;
+            for &idx in list {
+                if poses[idx].placed {
+                    su += poses[idx].u;
+                    sv += poses[idx].v;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                Some(Point2D::new(su / (cnt as f64), sv / (cnt as f64)))
+            } else {
+                None
+            }
+        };
+        let (Some(ca), Some(cb)) = (centroid(&spec.domain_a), centroid(&spec.domain_b)) else {
+            return 0.0;
+        };
+        // Pull NetTie / pour-bridge toward the boundary between the smaller secondary pour domain
+        // (`domain_b`) and the main pour domain (`domain_a`).
+        let boundary_pt = cb.lerp(ca, 0.30);
+        let bp = Point2D::new(poses[spec.bridge_idx].u, poses[spec.bridge_idx].v);
+        2.5 * bp.dist(boundary_pt)
     }
 
     pub(super) fn total_hpwl(&self, poses: &[CompPose], geoms: &[CompGeomCache]) -> f64 {
@@ -960,6 +1151,21 @@ impl SolverCtx {
         for di in 0..self.decouples.len() {
             cost += self.decouple_cost(di, poses, geoms);
         }
+        for si in 0..self.sym_pairs.len() {
+            cost += self.sym_pair_cost(si, poses);
+        }
+        for pi in 0..self.soft_proximities.len() {
+            cost += self.soft_proximity_cost(pi, poses, geoms);
+        }
+        for ci in 0..self.signal_chains.len() {
+            cost += self.signal_chain_cost(ci, poses);
+        }
+        for di in 0..self.pour_domains.len() {
+            cost += self.pour_domain_cost(di, poses);
+        }
+        for bi in 0..self.pour_bridges.len() {
+            cost += self.pour_bridge_cost(bi, poses);
+        }
         if !self.chords.is_empty() {
             cost += CROSSING_PENALTY_WEIGHT * (self.total_chord_crossings(poses, geoms) as f64);
         }
@@ -1019,11 +1225,57 @@ impl SolverCtx {
                 chords[ch.comp_b].push(chi);
             }
         }
+        let mut sym_pairs = vec![Vec::new(); n];
+        for (si, sp) in self.sym_pairs.iter().enumerate() {
+            sym_pairs[sp.comp_a].push(si);
+            if sp.comp_b != sp.comp_a {
+                sym_pairs[sp.comp_b].push(si);
+            }
+        }
+        let mut soft_proximities = vec![Vec::new(); n];
+        for (pi, sp) in self.soft_proximities.iter().enumerate() {
+            soft_proximities[sp.anchor_idx].push(pi);
+            if sp.target_idx != sp.anchor_idx {
+                soft_proximities[sp.target_idx].push(pi);
+            }
+        }
+        let mut chains = vec![Vec::new(); n];
+        for (ci, ch) in self.signal_chains.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            for &node in &ch.nodes {
+                if seen.insert(node) {
+                    chains[node].push(ci);
+                }
+            }
+        }
+        let mut pour_domains = vec![Vec::new(); n];
+        for (di, dom) in self.pour_domains.iter().enumerate() {
+            for &ci in dom {
+                pour_domains[ci].push(di);
+            }
+        }
+        let mut pour_bridges = vec![Vec::new(); n];
+        for (bi, pb) in self.pour_bridges.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            if seen.insert(pb.bridge_idx) {
+                pour_bridges[pb.bridge_idx].push(bi);
+            }
+            for &ci in pb.domain_a.iter().chain(pb.domain_b.iter()) {
+                if seen.insert(ci) {
+                    pour_bridges[ci].push(bi);
+                }
+            }
+        }
         CompIndex {
             nets,
             groups,
             decouples,
             chords,
+            sym_pairs,
+            soft_proximities,
+            chains,
+            pour_domains,
+            pour_bridges,
         }
     }
 
@@ -1041,11 +1293,21 @@ impl SolverCtx {
         let mut groups = BTreeSet::new();
         let mut decs = BTreeSet::new();
         let mut touched_chords = BTreeSet::new();
+        let mut touched_sym = BTreeSet::new();
+        let mut touched_prox = BTreeSet::new();
+        let mut touched_chains = BTreeSet::new();
+        let mut touched_domains = BTreeSet::new();
+        let mut touched_bridges = BTreeSet::new();
         for &i in set {
             nets.extend(index.nets[i].iter().copied());
             groups.extend(index.groups[i].iter().copied());
             decs.extend(index.decouples[i].iter().copied());
             touched_chords.extend(index.chords[i].iter().copied());
+            touched_sym.extend(index.sym_pairs[i].iter().copied());
+            touched_prox.extend(index.soft_proximities[i].iter().copied());
+            touched_chains.extend(index.chains[i].iter().copied());
+            touched_domains.extend(index.pour_domains[i].iter().copied());
+            touched_bridges.extend(index.pour_bridges[i].iter().copied());
         }
 
         let mut cost = 0.0;
@@ -1057,6 +1319,21 @@ impl SolverCtx {
         }
         for di in decs {
             cost += self.decouple_cost(di, poses, geoms);
+        }
+        for si in touched_sym {
+            cost += self.sym_pair_cost(si, poses);
+        }
+        for pi in touched_prox {
+            cost += self.soft_proximity_cost(pi, poses, geoms);
+        }
+        for ci in touched_chains {
+            cost += self.signal_chain_cost(ci, poses);
+        }
+        for di in touched_domains {
+            cost += self.pour_domain_cost(di, poses);
+        }
+        for bi in touched_bridges {
+            cost += self.pour_bridge_cost(bi, poses);
         }
 
         if !touched_chords.is_empty() {
@@ -1527,10 +1804,59 @@ pub(super) fn build_solver_ctx(
         }
     }
 
+    // Pre-identify circuit-critical nets & crystal/resonator components for criticality weighting (#25)
+    let mut diffpair_nets: BTreeSet<String> = BTreeSet::new();
+    for dp in &board.rules.diffpairs {
+        diffpair_nets.insert(dp.pos_net.clone());
+        diffpair_nets.insert(dp.neg_net.clone());
+    }
+    let mut max_len_nets: BTreeMap<String, f64> = BTreeMap::new();
+    for ml in &board.rules.max_lengths {
+        for n in board.select_nets(&ml.nets) {
+            max_len_nets
+                .entry(n)
+                .and_modify(|v| *v = v.min(ml.max_length_mm))
+                .or_insert(ml.max_length_mm);
+        }
+    }
+    let mut skew_nets: BTreeSet<String> = BTreeSet::new();
+    for sg in &board.rules.skew_groups {
+        for n in board.select_nets(&sg.nets) {
+            skew_nets.insert(n);
+        }
+    }
+    let is_crystal_comp = |ci: usize| -> bool {
+        let comp = &board.components[ci];
+        let pc = comps[ci].pad_count;
+        if !(2..=4).contains(&pc) {
+            return false;
+        }
+        let pfx: String = comp
+            .refdes
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let fp_u = comp.footprint_id.to_ascii_uppercase();
+        let mod_u = comp.module_name.to_ascii_uppercase();
+        matches!(pfx.as_str(), "Y" | "X" | "XTAL")
+            || fp_u.contains("CRYSTAL")
+            || fp_u.contains("XTAL")
+            || fp_u.contains("RESONATOR")
+            || mod_u.contains("CRYSTAL")
+            || mod_u.contains("XTAL")
+    };
+    let crystal_indices: BTreeSet<usize> =
+        (0..comps.len()).filter(|&ci| is_crystal_comp(ci)).collect();
+    let default_w = board.rules.default_netclass.track_width_mm;
+
     // Build net bindings & signal chords (capped to keep incremental crossing evaluation sub-microsecond)
     let mut nets = Vec::new();
+    let mut net_names_by_idx: Vec<String> = Vec::new();
     let mut chords = Vec::new();
     let mut neighbor_weights: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); comps.len()];
+    let mut comp_non_pour_nets: Vec<Vec<(usize, String)>> = vec![Vec::new(); comps.len()];
 
     for net in &board.nets {
         if net.role == NetRole::Pour {
@@ -1563,18 +1889,50 @@ pub(super) fn build_solver_ctx(
         }
         if pad_set.len() >= 2 {
             let pads: Vec<(usize, usize)> = pad_set.into_iter().collect();
+            let touches_crystal =
+                pads.len() <= 4 && pads.iter().any(|&(ci, _)| crystal_indices.contains(&ci));
+            let eff_w = board.rules.effective_width(net);
+            let hpwl_weight = if touches_crystal {
+                5.0
+            } else if diffpair_nets.contains(&net.name) {
+                4.0
+            } else if let Some(&ml) = max_len_nets.get(&net.name) {
+                if ml <= 15.0 {
+                    4.5
+                } else {
+                    3.5
+                }
+            } else if skew_nets.contains(&net.name) {
+                2.5
+            } else if net.role == NetRole::Power && pads.len() >= 8 {
+                0.85
+            } else if net.role == NetRole::Power || eff_w > default_w * 1.4 || net.current.is_some()
+            {
+                2.2
+            } else if pads.len() == 2 {
+                1.15
+            } else {
+                1.0
+            };
+
             let weight = 1.0 / ((pads.len() - 1) as f64).max(1.0);
             for i in 0..pads.len() {
                 for j in (i + 1)..pads.len() {
                     let a = pads[i].0;
                     let b = pads[j].0;
                     if a != b {
-                        *neighbor_weights[a].entry(b).or_insert(0.0) += weight;
-                        *neighbor_weights[b].entry(a).or_insert(0.0) += weight;
+                        *neighbor_weights[a].entry(b).or_insert(0.0) += weight * hpwl_weight;
+                        *neighbor_weights[b].entry(a).or_insert(0.0) += weight * hpwl_weight;
                     }
                 }
             }
             let net_idx = nets.len();
+            let mut seen_c = BTreeSet::new();
+            for &(ci, _) in &pads {
+                if seen_c.insert(ci) {
+                    comp_non_pour_nets[ci].push((net_idx, net.name.clone()));
+                }
+            }
             if net.role == NetRole::Signal && pads.len() <= 6 && chords.len() < 1200 {
                 let all_placed_for_mst = pads.iter().all(|&(ci, _)| poses[ci].placed);
                 if all_placed_for_mst && pads.len() > 2 {
@@ -1621,9 +1979,32 @@ pub(super) fn build_solver_ctx(
                     }
                 }
             }
-            nets.push(NetBinding { pads, weight });
+            nets.push(NetBinding {
+                pads,
+                weight,
+                hpwl_weight,
+            });
+            net_names_by_idx.push(net.name.clone());
         }
     }
+
+    let CircuitConstraints {
+        sym_pairs,
+        soft_proximities,
+        signal_chains,
+        pour_domains,
+        pour_bridges,
+    } = extract_circuit_constraints(
+        board,
+        &comps,
+        &nets,
+        &comp_non_pour_nets,
+        &crystal_indices,
+        &path_to_idx,
+        &ref_to_idx,
+        &mut neighbor_weights,
+    );
+    let _ = net_names_by_idx;
 
     let comp_neighbors: Vec<Vec<(usize, f64)>> = neighbor_weights
         .into_iter()
@@ -1765,6 +2146,11 @@ pub(super) fn build_solver_ctx(
             comp_neighbors,
             module_groups,
             decouples,
+            sym_pairs,
+            soft_proximities,
+            signal_chains,
+            pour_domains,
+            pour_bridges,
             has_outline,
             outer_poly,
             outer_bbox,

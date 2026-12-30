@@ -836,3 +836,413 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
         est.pin_swap_hints
     );
 }
+
+#[test]
+fn test_issue_25_circuit_function_aware_placement() {
+    // Mixed-signal board exercising all #25 circuit-function heuristics simultaneously:
+    // - Locked MCU U1 + locked USB connector J_USB with diffpair series resistors R_DP/R_DM
+    // - 12 MHz crystal Y1 + load caps C_L1/C_L2 attached to U1 oscillator pins
+    // - 2-pin series RC audio chain U1 -> R_LPF1 -> R_LPF2 -> J_AUD
+    // - Split analog ground domain AGND (A_R1, A_R2, A_R3) + bridging NetTie NT1 (GND <-> AGND)
+    let mut board = BoardState::new(
+        "issue25_circuit_aware",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 60.0, 45.0);
+
+    let pad_smd = |num: &str, lx: f64, ly: f64, w: f64, h: f64| PadDef {
+        number: num.into(),
+        kind: PadKind::Smd,
+        shape: PadShape::Rect,
+        local_x: lx,
+        local_y: ly,
+        local_angle_deg: 0.0,
+        size_w: w,
+        size_h: h,
+        drill_mm: None,
+        layers: vec!["F.Cu".into()],
+    };
+    board.footprints.insert(
+        "FP:MCU".into(),
+        FootprintDef {
+            footprint_id: "FP:MCU".into(),
+            pads: vec![
+                pad_smd("1", 3.5, -1.5, 0.5, 0.35), // USB_DP_R
+                pad_smd("2", 3.5, -0.5, 0.5, 0.35), // USB_DM_R
+                pad_smd("3", -3.5, 1.5, 0.5, 0.35), // XIN
+                pad_smd("4", -3.5, 0.5, 0.5, 0.35), // XOUT
+                pad_smd("5", 0.0, -3.5, 0.5, 0.35), // AUD_0
+                pad_smd("6", 0.0, 3.5, 0.5, 0.35),  // GND
+            ],
+            courtyards: vec![vec![(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)]],
+            ..Default::default()
+        },
+    );
+    board.footprints.insert(
+        "FP:P2".into(),
+        FootprintDef {
+            footprint_id: "FP:P2".into(),
+            pads: vec![
+                pad_smd("1", -0.55, 0.0, 0.6, 0.6),
+                pad_smd("2", 0.55, 0.0, 0.6, 0.6),
+            ],
+            courtyards: vec![vec![
+                (-1.05, -0.55),
+                (1.05, -0.55),
+                (1.05, 0.55),
+                (-1.05, 0.55),
+            ]],
+            ..Default::default()
+        },
+    );
+    board.footprints.insert(
+        "FP:XTAL".into(),
+        FootprintDef {
+            footprint_id: "FP:XTAL".into(),
+            pads: vec![
+                pad_smd("1", -1.1, 0.0, 0.8, 0.8),
+                pad_smd("2", 1.1, 0.0, 0.8, 0.8),
+            ],
+            courtyards: vec![vec![(-1.8, -1.2), (1.8, -1.2), (1.8, 1.2), (-1.8, 1.2)]],
+            ..Default::default()
+        },
+    );
+
+    let mk_comp = |path: &str,
+                   refdes: &str,
+                   fp: &str,
+                   nets: &[(&str, &str)],
+                   pl: Option<(f64, f64)>,
+                   locked: bool| ComponentInstance {
+        uuid: path.into(),
+        path: path.into(),
+        module_name: fp.into(),
+        refdes: refdes.into(),
+        value: "val".into(),
+        footprint_id: fp.into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: nets
+            .iter()
+            .map(|(pnum, n)| ComponentPadBinding {
+                pad_number: (*pnum).into(),
+                port_name: (*pnum).into(),
+                etype: "passive".into(),
+                net: Some((*n).into()),
+            })
+            .collect(),
+        placement: pl.map(|(u, v)| Placement::new(u, v, 0.0, ComponentSide::Front)),
+        constraint: if locked {
+            PlacementConstraint::Locked
+        } else {
+            PlacementConstraint::Free
+        },
+        block_id: None,
+        silk: None,
+    };
+
+    // Anchors: MCU at center-left (20, 24), USB conn at right edge (48, 24), Audio jack at bottom (20, 6)
+    board.components.push(mk_comp(
+        "U_MCU",
+        "U1",
+        "FP:MCU",
+        &[
+            ("1", "USB_DP_R"),
+            ("2", "USB_DM_R"),
+            ("3", "XIN"),
+            ("4", "XOUT"),
+            ("5", "AUD_0"),
+            ("6", "GND"),
+        ],
+        Some((20.0, 24.0)),
+        true,
+    ));
+    board.components.push(mk_comp(
+        "J_USB",
+        "J1",
+        "FP:P2",
+        &[("1", "USB_DP"), ("2", "USB_DM")],
+        Some((48.0, 24.0)),
+        true,
+    ));
+    board.components.push(mk_comp(
+        "J_AUD",
+        "J2",
+        "FP:P2",
+        &[("1", "AUD_OUT"), ("2", "AGND")],
+        Some((20.0, 6.0)),
+        true,
+    ));
+    // Digital GND anchor so GND centroid sits near upper-right / center
+    board.components.push(mk_comp(
+        "D_GND1",
+        "R90",
+        "FP:P2",
+        &[("1", "GND"), ("2", "GND")],
+        Some((44.0, 38.0)),
+        true,
+    ));
+    board.components.push(mk_comp(
+        "D_GND2",
+        "R91",
+        "FP:P2",
+        &[("1", "GND"), ("2", "GND")],
+        Some((36.0, 38.0)),
+        true,
+    ));
+
+    // Movable diffpair series resistors R_DP & R_DM
+    board.components.push(mk_comp(
+        "R_DP",
+        "R8",
+        "FP:P2",
+        &[("1", "USB_DP_R"), ("2", "USB_DP")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "R_DM",
+        "R9",
+        "FP:P2",
+        &[("1", "USB_DM_R"), ("2", "USB_DM")],
+        None,
+        false,
+    ));
+
+    // Movable crystal + 2 load caps
+    board.components.push(mk_comp(
+        "Y_CLK",
+        "Y1",
+        "FP:XTAL",
+        &[("1", "XIN"), ("2", "XOUT")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "C_L1",
+        "C1",
+        "FP:P2",
+        &[("1", "XIN"), ("2", "GND")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "C_L2",
+        "C2",
+        "FP:P2",
+        &[("1", "XOUT"), ("2", "GND")],
+        None,
+        false,
+    ));
+
+    // Movable 2-pin series RC audio chain (U_MCU -> R_LPF1 -> R_LPF2 -> J_AUD)
+    board.components.push(mk_comp(
+        "R_LPF1",
+        "R10",
+        "FP:P2",
+        &[("1", "AUD_0"), ("2", "AUD_MID")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "R_LPF2",
+        "R11",
+        "FP:P2",
+        &[("1", "AUD_MID"), ("2", "AUD_OUT")],
+        None,
+        false,
+    ));
+    // Split AGND components + NetTie NT1 bridging GND <-> AGND
+    board.components.push(mk_comp(
+        "C_AUD1",
+        "C10",
+        "FP:P2",
+        &[("1", "AUD_MID"), ("2", "AGND")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "C_AUD2",
+        "C11",
+        "FP:P2",
+        &[("1", "AUD_OUT"), ("2", "AGND")],
+        None,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "NT_AGND",
+        "NT1",
+        "FP:P2",
+        &[("1", "GND"), ("2", "AGND")],
+        None,
+        false,
+    ));
+
+    board
+        .rules
+        .diffpairs
+        .push(kinection_model::DiffPairConstraint {
+            name: "USB_MCU".into(),
+            pos_net: "USB_DP_R".into(),
+            neg_net: "USB_DM_R".into(),
+            width_mm: 0.25,
+            gap_mm: 0.15,
+            max_skew_mm: 0.5,
+            min_width_mm: None,
+            max_width_mm: None,
+            min_gap_mm: None,
+            max_gap_mm: None,
+            pad_escape_mm: None,
+            max_uncoupled_mm: None,
+        });
+    board
+        .rules
+        .diffpairs
+        .push(kinection_model::DiffPairConstraint {
+            name: "USB_CONN".into(),
+            pos_net: "USB_DP".into(),
+            neg_net: "USB_DM".into(),
+            width_mm: 0.25,
+            gap_mm: 0.15,
+            max_skew_mm: 0.5,
+            min_width_mm: None,
+            max_width_mm: None,
+            min_gap_mm: None,
+            max_gap_mm: None,
+            pad_escape_mm: None,
+            max_uncoupled_mm: None,
+        });
+
+    for (name, role) in [
+        ("USB_DP_R", NetRole::Signal),
+        ("USB_DM_R", NetRole::Signal),
+        ("USB_DP", NetRole::Signal),
+        ("USB_DM", NetRole::Signal),
+        ("XIN", NetRole::Signal),
+        ("XOUT", NetRole::Signal),
+        ("AUD_0", NetRole::Signal),
+        ("AUD_MID", NetRole::Signal),
+        ("AUD_OUT", NetRole::Signal),
+        ("GND", NetRole::Pour),
+        ("AGND", NetRole::Pour),
+    ] {
+        board.nets.push(NetDef {
+            name: name.into(),
+            width_mm: None,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role,
+            pads: Vec::new(),
+        });
+    }
+
+    // 1. Verify exact `total_cost` vs `local_cost` delta parity with all #25 terms active!
+    let (ctx, mut test_poses) = build_solver_ctx(&board, &AutoPlaceConfig::default()).unwrap();
+    assert!(!ctx.sym_pairs.is_empty(), "must detect R_DP/R_DM sym pair");
+    assert!(
+        !ctx.soft_proximities.is_empty(),
+        "must detect crystal + load cap cluster"
+    );
+    assert!(!ctx.signal_chains.is_empty(), "must detect RC audio chain");
+    assert!(
+        !ctx.pour_domains.is_empty(),
+        "must detect AGND split pour domain"
+    );
+    assert!(!ctx.pour_bridges.is_empty(), "must detect NT1 pour bridge");
+
+    let index = ctx.build_comp_index();
+    let mut rng = DeterministicRng::new(77);
+    for (ci, p) in test_poses.iter_mut().enumerate() {
+        if !p.placed {
+            p.placed = true;
+            p.u = 10.0 + ((ci % 5) as f64) * 7.0;
+            p.v = 10.0 + ((ci / 5) as f64) * 7.0;
+        }
+    }
+    let mut test_geoms: Vec<_> = (0..ctx.comps.len())
+        .map(|i| ctx.compute_geom(i, test_poses[i]))
+        .collect();
+    let mut spatial = ctx.build_spatial_grid(&test_poses, &test_geoms);
+    for _ in 0..80 {
+        let a = ctx.movable_indices[rng.range_usize(ctx.movable_indices.len())];
+        let b = ctx.movable_indices[rng.range_usize(ctx.movable_indices.len())];
+        let set: Vec<usize> = if a == b { vec![a] } else { vec![a, b] };
+        let bt = ctx.total_cost(&test_poses, &test_geoms);
+        let bl = ctx.local_cost(&index, Some(&spatial), &set, &test_poses, &test_geoms);
+        for &i in &set {
+            test_poses[i].u = rng.range_f64(5.0, 55.0);
+            test_poses[i].v = rng.range_f64(5.0, 40.0);
+            test_poses[i].rot_deg = 90.0 * rng.range_usize(4) as f64;
+            test_geoms[i] = ctx.compute_geom(i, test_poses[i]);
+            spatial.insert_or_update(i, test_geoms[i].query_bbox);
+        }
+        let at = ctx.total_cost(&test_poses, &test_geoms);
+        let al = ctx.local_cost(&index, Some(&spatial), &set, &test_poses, &test_geoms);
+        let dt = at - bt;
+        let dl = al - bl;
+        assert!(
+            (dt - dl).abs() <= 1e-6 * (1.0 + dt.abs()),
+            "delta mismatch with #25 terms: total {dt} vs local {dl}"
+        );
+    }
+
+    // 2. Run real auto_place and verify physical circuit-function layout quality!
+    let rep = auto_place(
+        &mut board,
+        &AutoPlaceConfig {
+            seed: 42,
+            iterations: 3000,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .expect("auto_place issue 25");
+    assert!(
+        rep.validation.overlaps.is_empty() && rep.validation.out_of_outline.is_empty(),
+        "issue 25 auto_place must be collision-free: {:?}",
+        rep.validation.diagnostics
+    );
+
+    let pos = |p: &str| {
+        board
+            .find_component(p)
+            .unwrap()
+            .placement
+            .unwrap()
+            .position()
+    };
+    let r_dp = pos("R_DP");
+    let r_dm = pos("R_DM");
+    assert!(
+        r_dp.dist(r_dm) <= 3.5,
+        "Diffpair series resistors R_DP ({r_dp:?}) and R_DM ({r_dm:?}) should stay side-by-side <= 3.5 mm (got {:.2} mm)",
+        r_dp.dist(r_dm)
+    );
+
+    let y_clk = pos("Y_CLK");
+    let u_mcu = pos("U_MCU");
+    assert!(
+        y_clk.dist(u_mcu) <= 10.5,
+        "Crystal Y_CLK ({y_clk:?}) should stay near MCU ({u_mcu:?}), got {:.2} mm",
+        y_clk.dist(u_mcu)
+    );
+    let c_l1 = pos("C_L1");
+    let c_l2 = pos("C_L2");
+    assert!(
+        c_l1.dist(y_clk) <= 6.0 && c_l2.dist(y_clk) <= 6.0,
+        "Crystal load caps should stay near crystal Y_CLK: d1={:.2}, d2={:.2}",
+        c_l1.dist(y_clk),
+        c_l2.dist(y_clk)
+    );
+
+    // RC chain monotonic flow from U_MCU (v=24) -> R_LPF1 -> R_LPF2 -> J_AUD (v=6): R_LPF1 should sit >= R_LPF2 in v (no fold-back!)
+    let r1 = pos("R_LPF1");
+    let r2 = pos("R_LPF2");
+    assert!(
+        r1.v >= r2.v - 1.5,
+        "RC chain should progress monotonically from U_MCU (v=24) toward J_AUD (v=6): R_LPF1={r1:?}, R_LPF2={r2:?}"
+    );
+}
