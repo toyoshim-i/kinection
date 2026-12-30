@@ -741,6 +741,8 @@ pub struct RelocatableBlock {
     pub rot_deg: f64,
     pub members: Vec<String>,
     pub copper_tag: String,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,9 +1,11 @@
 pub mod board;
+pub mod cdt;
 pub mod codes;
 pub mod diag;
 pub mod geom;
 pub mod rng;
 pub mod snapshot;
+pub mod spatial;
 
 pub use board::*;
 pub use diag::{Diagnostic, Severity};

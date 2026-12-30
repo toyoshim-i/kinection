@@ -271,6 +271,7 @@ via_drill = "0.35mm"
             rot_deg: 0.0,
             members: vec!["MCU.R1".into(), "MCU.R_DEL".into()],
             copper_tag: "block:mcu_blk".into(),
+            locked: false,
         },
     );
     board.nearby_groups[0].max_distance_mm = Some(2.25);

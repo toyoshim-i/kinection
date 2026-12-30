@@ -146,6 +146,7 @@ pub fn define_block(
         rot_deg: 0.0,
         members,
         copper_tag: format!("block:{block_id}"),
+        locked: false,
     };
     board.blocks.insert(block_id.to_string(), block.clone());
     Ok(block)
