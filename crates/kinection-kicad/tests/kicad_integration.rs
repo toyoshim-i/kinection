@@ -1457,3 +1457,324 @@ clearance = "0.15mm"
         "diff_pair_gap max must be omitted from .kicad_dru when pad_escape > 0"
     );
 }
+
+#[test]
+fn test_dnp_export_strips_paste_layers_graphics_and_excludes_pos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcb_path = tmp.path().join("dnp_board.kicad_pcb");
+    let fab_dir = tmp.path().join("fab");
+
+    let mut board = BoardState::new(
+        "dnp_paste_check",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+
+    let raw_r_pop = r#"(footprint "Test:R_0402_POP"
+  (version 20240108)
+  (layer "F.Cu")
+  (attr smd)
+  (property "Reference" "REF**" (at 0 -1.0 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (property "Value" "R_0402" (at 0 1.0 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (fp_rect (start -0.9 -0.5) (end 0.9 0.5) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+  (pad "1" smd rect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at 0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+)"#;
+
+    let raw_r = r#"(footprint "Test:R_0402"
+  (version 20240108)
+  (layer "F.Cu")
+  (attr smd)
+  (property "Reference" "REF**" (at 0 -1.0 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (property "Value" "R_0402" (at 0 1.0 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (fp_rect (start -0.9 -0.5) (end 0.9 0.5) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+  (pad "1" smd rect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "2" smd rect (at 0.5 0) (size 0.6 0.6) (layers "F.Cu" "*.Paste" "F.Mask"))
+)"#;
+
+    let raw_qfn = r#"(footprint "Test:QFN_PASTE"
+  (version 20240108)
+  (layer "F.Cu")
+  (attr smd)
+  (property "Reference" "REF**" (at 0 -2.5 0) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (property "Value" "QFN" (at 0 2.5 0) (layer "F.Fab") (effects (font (size 0.8 0.8) (thickness 0.15))))
+  (fp_rect (start -2.0 -2.0) (end 2.0 2.0) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+  (fp_poly (pts (xy -0.4 -0.4) (xy 0.4 -0.4) (xy 0.4 0.4) (xy -0.4 0.4)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Paste"))
+  (pad "1" smd rect (at -1.2 0) (size 0.6 0.4) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Paste"))
+)"#;
+
+    board.footprints.insert(
+        "Test:R_0402_POP".into(),
+        FootprintDef {
+            footprint_id: "Test:R_0402_POP".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into(), "F.Paste".into(), "F.Mask".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into(), "F.Paste".into(), "F.Mask".into()],
+                },
+            ],
+            courtyards: vec![vec![(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: Some(raw_r_pop.into()),
+        },
+    );
+    board.footprints.insert(
+        "Test:R_0402".into(),
+        FootprintDef {
+            footprint_id: "Test:R_0402".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into(), "F.Paste".into(), "F.Mask".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into(), "*.Paste".into(), "F.Mask".into()],
+                },
+            ],
+            courtyards: vec![vec![(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: Some(raw_r.into()),
+        },
+    );
+    board.footprints.insert(
+        "Test:QFN_PASTE".into(),
+        FootprintDef {
+            footprint_id: "Test:QFN_PASTE".into(),
+            pads: vec![PadDef {
+                number: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect,
+                local_x: -1.2,
+                local_y: 0.0,
+                local_angle_deg: 0.0,
+                size_w: 0.6,
+                size_h: 0.4,
+                drill_mm: None,
+                layers: vec!["F.Cu".into(), "F.Paste".into(), "F.Mask".into()],
+            }],
+            courtyards: vec![vec![(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: Some(raw_qfn.into()),
+        },
+    );
+    board.footprints.insert(
+        "Test:SYNTH_R".into(),
+        FootprintDef {
+            footprint_id: "Test:SYNTH_R".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.6,
+                    size_h: 0.6,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.0,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.4,
+                    size_h: 0.4,
+                    drill_mm: None,
+                    layers: vec!["F.Paste".into()],
+                },
+            ],
+            courtyards: vec![vec![(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+
+    let mk_comp = |refdes: &str, fp: &str, u: f64, v: f64, side: ComponentSide, dnp: bool| {
+        ComponentInstance {
+            uuid: format!("uuid-{refdes}"),
+            path: refdes.into(),
+            module_name: "R".into(),
+            refdes: refdes.into(),
+            value: if dnp { "DNP".into() } else { "10k".into() },
+            footprint_id: fp.into(),
+            mpn: None,
+            dnp,
+            properties: BTreeMap::new(),
+            pads: Vec::new(),
+            placement: Some(Placement::new(u, v, 0.0, side)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        }
+    };
+
+    board.components.push(mk_comp(
+        "R1",
+        "Test:R_0402_POP",
+        6.0,
+        10.0,
+        ComponentSide::Front,
+        false,
+    ));
+    board.components.push(mk_comp(
+        "R5",
+        "Test:R_0402",
+        12.0,
+        10.0,
+        ComponentSide::Front,
+        true,
+    ));
+    board.components.push(mk_comp(
+        "R6",
+        "Test:R_0402",
+        18.0,
+        10.0,
+        ComponentSide::Back,
+        true,
+    ));
+    board.components.push(mk_comp(
+        "U_DNP",
+        "Test:QFN_PASTE",
+        24.0,
+        10.0,
+        ComponentSide::Front,
+        true,
+    ));
+    board.components.push(mk_comp(
+        "R7",
+        "Test:SYNTH_R",
+        12.0,
+        15.0,
+        ComponentSide::Front,
+        true,
+    ));
+
+    let pcb_text = export_kicad_pcb(&board).expect("export DNP board");
+    std::fs::write(&pcb_path, &pcb_text).unwrap();
+
+    // Verify S-expression: no empty `(layers)` and only R1 has paste layers in footprint nodes
+    let ast = parse_sexpr(&pcb_text).expect("valid exported S-expr");
+    let root = ast.as_list().unwrap();
+    for node in root.iter().filter(|n| n.head() == Some("footprint")) {
+        let is_dnp = node
+            .find_child("attr")
+            .and_then(Sexpr::as_list)
+            .is_some_and(|l| l.iter().any(|t| t.as_atom() == Some("dnp")));
+        let rendered = node.to_string();
+        if is_dnp {
+            assert!(
+                !rendered.contains(".Paste"),
+                "DNP footprint must not contain any *.Paste layers or graphics:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("(layers)"),
+                "DNP footprint must not contain empty (layers) node:\n{rendered}"
+            );
+        } else {
+            assert!(
+                rendered.contains("F.Paste"),
+                "Populated footprint R1 must keep F.Paste:\n{rendered}"
+            );
+        }
+    }
+
+    // Real kicad-cli verification: DRC clean, F_Paste has only R1's 2 flashes, B_Paste has 0 flashes, POS excludes DNP!
+    let drc = run_kicad_drc(&board, &pcb_path, false).expect("kicad-cli drc on DNP board");
+    assert!(drc.passed, "expected clean DRC on DNP board: {drc:#?}");
+
+    let fab_files = export_gerbers_and_fab(&pcb_path, &fab_dir).expect("export gerbers & pos");
+    let f_paste = fab_files
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains("F_Paste"))
+        .expect("F_Paste gerber");
+    let b_paste = fab_files
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains("B_Paste"))
+        .expect("B_Paste gerber");
+    let pos_csv = fab_files
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-pos.csv")
+        })
+        .expect("POS csv");
+
+    let f_paste_txt = std::fs::read_to_string(f_paste).unwrap();
+    let f_flashes = f_paste_txt.lines().filter(|l| l.ends_with("D03*")).count();
+    assert_eq!(
+        f_flashes, 2,
+        "Expected exactly 2 F.Paste flashes (from populated R1 only), got {f_flashes}:\n{f_paste_txt}"
+    );
+    assert!(
+        !f_paste_txt.contains("G36*"),
+        "DNP fp_poly on F.Paste must not emit Gerber polygon region (G36*):\n{f_paste_txt}"
+    );
+
+    let b_paste_txt = std::fs::read_to_string(b_paste).unwrap();
+    let b_flashes = b_paste_txt.lines().filter(|l| l.ends_with("D03*")).count();
+    assert_eq!(
+        b_flashes, 0,
+        "Expected 0 B.Paste flashes for DNP B.Cu resistor R6, got {b_flashes}:\n{b_paste_txt}"
+    );
+
+    let pos_txt = std::fs::read_to_string(pos_csv).unwrap();
+    assert!(
+        pos_txt.contains("\"R1\"") || pos_txt.contains("R1,"),
+        "R1 missing in POS:\n{pos_txt}"
+    );
+    for dnp_ref in ["R5", "R6", "R7", "U_DNP"] {
+        assert!(
+            !pos_txt.contains(dnp_ref),
+            "DNP component {dnp_ref} must be excluded from POS CSV:\n{pos_txt}"
+        );
+    }
+}

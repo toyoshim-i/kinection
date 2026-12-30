@@ -784,6 +784,12 @@ fn parse_pad_node(node: &Sexpr) -> Option<PadDef> {
     }
 
     let (mut size_w, mut size_h) = node.child_xy("size").unwrap_or((0.0, 0.0));
+    if raw_shape == "trapezoid" {
+        if let Some((dw, dh)) = node.child_xy("rect_delta") {
+            size_w += dw.abs();
+            size_h += dh.abs();
+        }
+    }
 
     // Drill: `(drill 0.8)` or `(drill oval 0.8 1.2)` or `(drill 0.8 (offset ...))`
     let drill_mm = node.find_child("drill").and_then(|drill_node| {

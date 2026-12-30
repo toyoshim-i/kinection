@@ -551,7 +551,15 @@ pub fn export_gerbers_and_fab(pcb_path: &Path, out_dir: &Path) -> Result<Vec<Pat
     run_checked_cli(
         kicad_cli_command()
             .args([
-                "pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o",
+                "pcb",
+                "export",
+                "pos",
+                "--format",
+                "csv",
+                "--units",
+                "mm",
+                "--exclude-dnp",
+                "-o",
             ])
             .arg(&pos_path)
             .arg(pcb_path),

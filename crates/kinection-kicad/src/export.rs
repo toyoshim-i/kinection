@@ -924,12 +924,18 @@ fn transform_raw_kicad_mod(
                     .and_then(Sexpr::as_atom)
                     .unwrap_or("")
                     .to_string();
-                transform_pad_node(&mut node, comp, &pad_num, pad_idx, pl, is_back, net_codes);
+                let keep_pad =
+                    transform_pad_node(&mut node, comp, &pad_num, pad_idx, pl, is_back, net_codes);
                 pad_idx += 1;
-                body_children.push(node);
+                if keep_pad {
+                    body_children.push(node);
+                }
             }
             "fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly" | "fp_curve" => {
                 transform_graphic_node(&mut node, pl, is_back);
+                if comp.dnp && node.child_str("layer").is_some_and(is_paste_layer) {
+                    continue;
+                }
                 set_or_replace_child_uuid(
                     &mut node,
                     &deterministic_uuid(&["fp-gfx", &comp.uuid, &child_idx.to_string()]),
@@ -1253,7 +1259,9 @@ fn synthesize_footprint_node(
             ));
         }
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
-            items.push(synthesize_pad_node(comp, pad, pad_idx, pl, net_codes));
+            if let Some(pad_node) = synthesize_pad_node(comp, pad, pad_idx, pl, net_codes) {
+                items.push(pad_node);
+            }
         }
     }
 
@@ -1265,13 +1273,17 @@ fn synthesize_footprint_node(
     Sexpr::List(items)
 }
 
+fn is_paste_layer(layer: &str) -> bool {
+    matches!(layer, "F.Paste" | "B.Paste" | "*.Paste") || layer.ends_with(".Paste")
+}
+
 fn synthesize_pad_node(
     comp: &ComponentInstance,
     pad: &PadDef,
     pad_idx: usize,
     pl: Placement,
     net_codes: &BTreeMap<String, usize>,
-) -> Sexpr {
+) -> Option<Sexpr> {
     let is_back = pl.side == ComponentSide::Back;
     let kind_sym = match pad.kind {
         PadKind::Smd => "smd",
@@ -1323,7 +1335,15 @@ fn synthesize_pad_node(
     }
 
     // Build mapped layers, ensuring proper solder mask openings for synthetic pads
+    let had_explicit_layers = !pad.layers.is_empty();
     let mut mapped_layers: Vec<String> = pad.layers.iter().map(|l| pl.map_layer(l)).collect();
+    if comp.dnp {
+        mapped_layers.retain(|l| !is_paste_layer(l));
+        if had_explicit_layers && mapped_layers.is_empty() {
+            // Paste-only aperture pad on a DNP component: omit completely.
+            return None;
+        }
+    }
     if mapped_layers.is_empty() {
         match pad.kind {
             PadKind::Smd => {
@@ -1344,13 +1364,13 @@ fn synthesize_pad_node(
         } else {
             if mapped_layers.iter().any(|l| l == "F.Cu") {
                 mapped_layers.push("F.Mask".to_string());
-                if pad.kind == PadKind::Smd {
+                if pad.kind == PadKind::Smd && !comp.dnp {
                     mapped_layers.push("F.Paste".to_string());
                 }
             }
             if mapped_layers.iter().any(|l| l == "B.Cu") {
                 mapped_layers.push("B.Mask".to_string());
-                if pad.kind == PadKind::Smd {
+                if pad.kind == PadKind::Smd && !comp.dnp {
                     mapped_layers.push("B.Paste".to_string());
                 }
             }
@@ -1390,7 +1410,7 @@ fn synthesize_pad_node(
         Sexpr::str(pad_instance_uuid(&comp.uuid, &pad.number, pad_idx)),
     ]));
 
-    Sexpr::list(pad_items)
+    Some(Sexpr::list(pad_items))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1510,22 +1530,44 @@ fn transform_pad_node(
     pl: Placement,
     is_back: bool,
     net_codes: &BTreeMap<String, usize>,
-) {
-    // Update `(layers ...)` and check whether this pad actually carries copper
+) -> bool {
+    // Update `(layers ...)` (stripping `*.Paste` on DNP components) and check whether this pad carries copper
     let mut has_copper = false;
     let mut had_layers_node = false;
+    let mut layers_became_empty = false;
     if let Some(layers_node) = node.find_child_mut("layers") {
         had_layers_node = true;
         if let Some(l_items) = layers_node.as_list_mut() {
             for tok in l_items.iter_mut().skip(1) {
                 if let Sexpr::Atom { value, .. } = tok {
                     *value = pl.map_layer(value);
+                }
+            }
+            if comp.dnp {
+                let orig_len = l_items.len();
+                let mut i = 1;
+                while i < l_items.len() {
+                    if l_items[i].as_atom().is_some_and(is_paste_layer) {
+                        l_items.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if orig_len > 1 && l_items.len() == 1 {
+                    layers_became_empty = true;
+                }
+            }
+            for tok in l_items.iter().skip(1) {
+                if let Some(value) = tok.as_atom() {
                     if value == "*.Cu" || value.ends_with(".Cu") {
                         has_copper = true;
                     }
                 }
             }
         }
+    }
+    if layers_became_empty {
+        return false;
     }
     if !had_layers_node {
         let pad_kind = node
@@ -1586,6 +1628,7 @@ fn transform_pad_node(
     }
 
     set_or_replace_child_uuid(node, &pad_instance_uuid(&comp.uuid, pad_num, pad_idx));
+    true
 }
 
 fn transform_graphic_node(node: &mut Sexpr, pl: Placement, is_back: bool) {
