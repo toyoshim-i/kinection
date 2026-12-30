@@ -1,6 +1,5 @@
-use super::escape::TerminalCluster;
-use super::grid::GridSpec;
-use super::{BottleneckInfo, RouteJob, RoutedSolution, DX, DY};
+use super::portal_graph::{BoardPortalGraph, PortalCongestion, TopoBranch};
+use super::{BottleneckInfo, RouteJob, RoutedSolution};
 use crate::geom_util::copper_sets_conflict;
 use kinection_model::geom::point_to_segment_distance;
 use kinection_model::{BoardState, Point2D, Rect2D, WorldPad};
@@ -85,43 +84,48 @@ pub(super) fn identify_nearby_blockers(
     blockers.into_iter().take(6).collect()
 }
 
-pub(super) fn build_timeout_bottleneck(
+/// Extract structured `BottleneckInfo` directly from overloaded CDT portals and solo topological runs.
+pub(super) fn build_portal_timeout_bottleneck(
     board: &BoardState,
-    grid: &GridSpec,
+    pgraph: &BoardPortalGraph,
+    congestion: &PortalCongestion,
     jobs: &[RouteJob],
     solutions: &[Option<RoutedSolution>],
     committed_indices: &[usize],
-    solo_paths: &[(usize, RoutedSolution)],
-    history_track: &[f32],
+    solo_branches: &[(usize, Vec<TopoBranch>)],
 ) -> BottleneckInfo {
-    let plane = grid.gw * grid.gh;
+    let mut best_portal: Option<(f32, usize, Point2D)> = None;
 
-    let mut best_cell: Option<(f32, usize, usize, usize)> = None;
-    for (_, solo) in solo_paths {
-        for sp in &solo.subpaths {
-            for &(l, ix, iy) in &sp.nodes {
-                let h = history_track[l * plane + iy * grid.gw + ix];
-                if best_cell.is_none_or(|b| h > b.0) {
-                    best_cell = Some((h, l, ix, iy));
-                }
-            }
-        }
-    }
-    if best_cell.is_none_or(|b| b.0 <= 0.0) {
-        for l in 0..grid.layers.len() {
-            for iy in 0..grid.gh {
-                for ix in 0..grid.gw {
-                    let h = history_track[l * plane + iy * grid.gw + ix];
-                    if best_cell.is_none_or(|b| h > b.0) {
-                        best_cell = Some((h, l, ix, iy));
+    for (_, branches) in solo_branches {
+        for br in branches {
+            for run in &br.runs {
+                let lg = &pgraph.layers[run.layer];
+                for &p_idx in &run.portal_chain {
+                    let h = congestion.portal_history[run.layer][p_idx]
+                        + (congestion.portal_demand_mm[run.layer][p_idx]
+                            - (lg.portal_free_span_mm[p_idx] as f32))
+                            .max(0.0)
+                            * 4.0;
+                    if best_portal.is_none_or(|b| h > b.0) {
+                        best_portal = Some((h, run.layer, lg.mesh.portals[p_idx].midpoint));
                     }
                 }
             }
         }
     }
 
-    let (_, peak_l, peak_ix, peak_iy) = best_cell.unwrap_or((0.0, 0, grid.gw / 2, grid.gh / 2));
-    let center = grid.grid_to_point(peak_ix, peak_iy);
+    if best_portal.is_none_or(|b| b.0 <= 0.0) {
+        for (li, lg) in pgraph.layers.iter().enumerate() {
+            for (pi, portal) in lg.mesh.portals.iter().enumerate() {
+                let h = congestion.portal_history[li][pi];
+                if best_portal.is_none_or(|b| h > b.0) {
+                    best_portal = Some((h, li, portal.midpoint));
+                }
+            }
+        }
+    }
+
+    let (_, peak_l, center) = best_portal.unwrap_or((0.0, 0, pgraph.bounds.center()));
     let region = Rect2D::new(
         center.u - 3.0,
         center.v - 3.0,
@@ -129,7 +133,7 @@ pub(super) fn build_timeout_bottleneck(
         center.v + 3.0,
     )
     .round4();
-    let layer_name = grid.layers[peak_l].clone();
+    let layer_name = pgraph.layers[peak_l].layer_name.clone();
 
     let mut competing = BTreeSet::new();
     let mut committed_in_region = 0usize;
@@ -145,24 +149,31 @@ pub(super) fn build_timeout_bottleneck(
             }
         }
     }
-    for &(ji, ref solo) in solo_paths {
-        let touches = solo.subpaths.iter().any(|sp| {
-            sp.nodes
-                .iter()
-                .any(|&(l, ix, iy)| l == peak_l && region.contains(grid.grid_to_point(ix, iy)))
+    for &(ji, ref branches) in solo_branches {
+        let touches = branches.iter().any(|br| {
+            br.runs.iter().any(|run| {
+                run.layer == peak_l
+                    && (region.contains(run.start_launch)
+                        || region.contains(run.end_launch)
+                        || run.portal_chain.iter().any(|&pi| {
+                            region.contains(pgraph.layers[peak_l].mesh.portals[pi].midpoint)
+                        }))
+            })
         });
         if touches {
             competing.insert(jobs[ji].net.clone());
         }
     }
     if competing.is_empty() {
-        for &(ji, _) in solo_paths {
+        for &(ji, _) in solo_branches {
             competing.insert(jobs[ji].net.clone());
         }
     }
 
     let between = nearest_components_to_rect(board, region, 2);
-    let requested_tracks = competing.len().max(committed_in_region + solo_paths.len());
+    let requested_tracks = competing
+        .len()
+        .max(committed_in_region + solo_branches.len());
 
     let pitch =
         board.rules.default_netclass.track_width_mm + board.rules.default_netclass.clearance_mm;
@@ -199,104 +210,12 @@ pub(super) fn build_timeout_bottleneck(
     }
 }
 
-/// Partitions terminal clusters into groups that are mutually reachable through allowed grid
-/// cells (and vias). Clusters without any seed form singleton groups.
-pub(super) fn cluster_reachability_groups(
-    grid: &GridSpec,
-    base_cost: &[f32],
-    via_allowed: &[bool],
-    clusters: &[TerminalCluster],
-) -> Vec<Vec<usize>> {
-    let l_count = grid.layers.len();
-    let gw = grid.gw;
-    let gh = grid.gh;
-    let plane = gw * gh;
-    let mut assigned = vec![false; clusters.len()];
-    let mut groups = Vec::new();
-    let mut visited = vec![false; l_count * plane];
-    let mut queue = std::collections::VecDeque::with_capacity(2048);
-
-    for start in 0..clusters.len() {
-        if assigned[start] {
-            continue;
-        }
-        assigned[start] = true;
-        if clusters[start].seeds.is_empty() {
-            groups.push(vec![start]);
-            continue;
-        }
-        visited.fill(false);
-        queue.clear();
-        for s in &clusters[start].seeds {
-            let idx = s.layer * plane + s.iy * gw + s.ix;
-            if base_cost[idx] >= 0.0 && !visited[idx] {
-                visited[idx] = true;
-                queue.push_back((s.layer, s.ix, s.iy));
-            }
-        }
-        while let Some((l, ix, iy)) = queue.pop_front() {
-            for nd in 0..8usize {
-                let nx_i = ix as i32 + DX[nd];
-                let ny_i = iy as i32 + DY[nd];
-                if nx_i < 0 || nx_i >= gw as i32 || ny_i < 0 || ny_i >= gh as i32 {
-                    continue;
-                }
-                let nx = nx_i as usize;
-                let ny = ny_i as usize;
-                let n_idx = l * plane + ny * gw + nx;
-                if visited[n_idx] || base_cost[n_idx] < 0.0 {
-                    continue;
-                }
-                if (nd & 1) == 1
-                    && (base_cost[l * plane + iy * gw + nx] < 0.0
-                        || base_cost[l * plane + ny * gw + ix] < 0.0)
-                {
-                    continue;
-                }
-                visited[n_idx] = true;
-                queue.push_back((l, nx, ny));
-            }
-            let p_idx = iy * gw + ix;
-            if via_allowed[p_idx] {
-                for nl in 0..l_count {
-                    if nl != l {
-                        let n_idx = nl * plane + p_idx;
-                        if !visited[n_idx] && base_cost[n_idx] >= 0.0 {
-                            visited[n_idx] = true;
-                            queue.push_back((nl, ix, iy));
-                        }
-                    }
-                }
-            }
-        }
-        let mut group = vec![start];
-        for (ci, cl) in clusters.iter().enumerate() {
-            if assigned[ci] {
-                continue;
-            }
-            if cl
-                .seeds
-                .iter()
-                .any(|s| visited[s.layer * plane + s.iy * gw + s.ix])
-            {
-                assigned[ci] = true;
-                group.push(ci);
-            }
-        }
-        groups.push(group);
-    }
-    groups
-}
-
-/// Copper and keepout items closest around `pad` (searching 1 / 2.5 / 5 mm rings) that
-/// belong to other nets, i.e. the concrete obstacles sealing the pad off.
 pub(super) fn identify_pad_blockers(
     board: &BoardState,
     all_pads: &[WorldPad],
     pad: &WorldPad,
     net_name: &str,
 ) -> Vec<String> {
-    // Grow the search ring until the closest enclosing obstacles are found.
     for reach_mm in [1.0, 2.5, 5.0] {
         let found = pad_blockers_within(board, all_pads, pad, net_name, reach_mm);
         if !found.is_empty() {
@@ -306,7 +225,7 @@ pub(super) fn identify_pad_blockers(
     Vec::new()
 }
 
-pub(super) fn pad_blockers_within(
+fn pad_blockers_within(
     board: &BoardState,
     all_pads: &[WorldPad],
     pad: &WorldPad,
@@ -368,8 +287,6 @@ pub(super) fn pad_blockers_within(
         .collect()
 }
 
-/// Describes why no terminal clusters of `net_name` can be connected, naming each pad with
-/// its immediate blockers (falling back to the coarse nearby-item scan).
 pub(super) fn describe_unreachable_net(
     board: &BoardState,
     all_pads: &[WorldPad],

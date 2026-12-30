@@ -429,7 +429,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run steerable multi-layer variable-width octilinear PathFinder routing with bottleneck diagnostics
+    /// Run steerable multi-layer gridless CDT topological and Push-and-Shove routing with bottleneck diagnostics
     RouteAuto {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
@@ -442,18 +442,15 @@ pub enum Commands {
         /// Routing phase number
         #[arg(long, default_value_t = 1)]
         phase: u32,
-        /// Routing grid resolution in mm
-        #[arg(long, default_value_t = 0.10)]
-        grid: f64,
         /// Maximum PathFinder negotiation iterations
         #[arg(long, default_value_t = 40)]
         iters: usize,
-        /// Initial A* bounding-box margin in mm (automatically expands to full board on miss)
-        #[arg(long, default_value_t = 10.0)]
-        window: f64,
         /// Default via transition cost when no corridor specifies one
         #[arg(long, default_value_t = 12.0)]
         via_cost: f64,
+        /// Optional wall-clock budget in seconds (commits best conflict-free subset found so far)
+        #[arg(long)]
+        max_seconds: Option<f64>,
         /// Allow ripping up and repairing conflicting unlocked auto-routed nets from earlier phases
         #[arg(long)]
         ripup_unlocked: bool,
@@ -1067,10 +1064,9 @@ fn execute_command(
             nets,
             group,
             phase,
-            grid,
             iters,
-            window,
             via_cost,
+            max_seconds,
             ripup_unlocked,
             lock,
             out,
@@ -1082,10 +1078,9 @@ fn execute_command(
                 &nets,
                 &group,
                 phase,
-                grid,
                 iters,
-                window,
                 via_cost,
+                max_seconds,
                 ripup_unlocked,
                 lock,
                 out.as_deref(),

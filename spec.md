@@ -56,12 +56,13 @@ Kinema (.v + kinema.toml)
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `kinection-model` | KiCad-independent native physical board model (`BoardState`), board-frame `(u, v)` coordinate math, geometry primitives, provenance & lock state, diagnostic codes, deterministic JSON I/O, and named snapshots. |
+| `kinection-model` | KiCad-independent native physical board model (`BoardState`), board-frame `(u, v)` coordinate math, exact fixed-point (`0.1 µm` `i64`/`i128`) Constrained Delaunay Triangulation (CDT) & Funnel shortest-path geometry, flat BVH & spatial grid indices, provenance & lock state, diagnostic codes, deterministic JSON I/O, and named snapshots. |
 | `kinection-kicad` | Adapter layer: Kinema `FlatNetlistIR` (`ir.json`), `kinema.toml`, and fallback `.net` importer; `fp-lib-table` & `.kicad_mod` geometry parser; UUID-matched incremental board sync; deterministic KiCad 9/10 `.kicad_pcb` exporter; headless `kicad-cli` DRC & Gerber runner. |
-| `kinection-place` | Constrained manual/anchor/edge-slide/align/block placement (moving attached block copper atomically), courtyard/outline/keepout/decoupling-distance validator, hierarchical simulated-annealing auto-placer, and geometric channel-cut routing capacity estimator. |
-| `kinection-route` | SMD pad/pour fanout generator, octilinear manual & differential-pair router, serpentine length-matching tuner, multi-layer variable-width octilinear A* + PathFinder negotiated-congestion router with regional layer corridors and cross-phase rip-up repair, and structured bottleneck diagnostics. |
+| `kinection-place` | Constrained manual/anchor/edge-slide/align/block placement (moving attached block copper atomically), courtyard/outline/keepout/decoupling-distance validator, three-stage macro + Nesterov analytical + simulated-annealing auto-placer with front/double-sided policies (`--sides`), and CDT-portal geometric channel-capacity & pin-swap estimator. |
+| `kinection-route` | SMD pad/pour fanout generator, octilinear manual & differential-pair router, serpentine length-matching tuner, steerable multi-layer gridless CDT topological Rubber-Band Sketch + continuous geometric Octilinear Push-and-Shove router with regional layer corridors, single/multi-layer twin-via coupled differential pairs, cross-phase rip-up repair, and structured bottleneck diagnostics. |
 | `kinection-finish` | Copper pour zone management, flooded island connectivity analyzer & automatic stitching-via generator, dangling copper cleanup, collision-free silkscreen placer, and pure-Rust SVG/PNG board renderer. |
-| `kinection-cli` | `kinection` executable integrating `clap` subcommands, `agent-man` (`guide`, `explain`, embedded `docs/`, static `SUMMARY.md`/`SKILL.md`/`llms.txt`), and multimodal stdio MCP server (`kinection mcp`). |
+| `kinection-ui` | Embedded pure-Rust local HTTP + SSE server and interactive Canvas Web UI observing `board.kinection.json` and orchestrating reproducible `kinection` CLI workflows. |
+| `kinection-cli` | `kinection` executable integrating `clap` subcommands, `agent-man` (`guide`, `explain`, embedded `docs/`, static `SUMMARY.md`/`SKILL.md`/`llms.txt`), local Web UI launcher (`kinection ui`), and multimodal stdio MCP server (`kinection mcp`). |
 
 ---
 
@@ -122,7 +123,7 @@ The canonical project file (default `board.kinection.json`) serializes `BoardSta
   - `block_id: Option<String>`
   - `silk: Option<SilkOverride>` (`{ du, dv, rot_deg, hidden }`)
 - **`RelocatableBlock`**:
-  - `id`, `anchor: Point2D`, `rot_deg: f64`, `members: Vec<String>` (instance paths), `copper_tag: String` (`block:<id>`). Moving or rotating a block transforms all member placements and all `TrackSegment`/`Via` items tagged with `copper_tag` rigidly, and reports nets crossing the block boundary.
+  - `id`, `anchor: Point2D`, `rot_deg: f64`, `members: Vec<String>` (instance paths), `copper_tag: String` (`block:<id>`), `locked: bool` (`#[serde(default)]`). Moving or rotating a block transforms all member placements and all `TrackSegment`/`Via` items tagged with `copper_tag` rigidly, and reports nets crossing the block boundary. Unlocked blocks participate in `place-auto` as rigid copper-preserving super-macros; locking a block via `place-lock` anchors it in place.
 - **`NetDef` & `NearbyConstraint`**:
   - `NetDef`: `{ name, netclass, width_mm, clearance_mm, diffpair, role: Signal | Power | Pour, pads: Vec<PadRef> }`.
   - `NearbyConstraint`: `{ hub_wire, hub_path, members, pads, max_distance_mm }`.
@@ -153,37 +154,32 @@ The canonical project file (default `board.kinection.json`) serializes `BoardSta
    - Individual placement/movement validates against `Locked` (`anchor-locked`) and `SlideSegment` / `RegionBox` constraints (`edge-slide-violation`), reporting any resulting `courtyard-overlap`, `out-of-outline`, or `keepout-violation`.
    - Block relocation shifts/rotates all member components and block-tagged copper together, returning `boundary_nets` (nets having at least one pad inside the block and one pad or track endpoint outside).
 2. **Auto-Placement (`place-auto`)**:
-   - Accepts optional scope (`--only-unplaced`, `--prefix MCU.`, etc.) and deterministic `--seed`.
-   - Combines constructive initial placement (placing larger ICs by hierarchical module affinity and ratsnest connectivity toward anchored connectors, then clustering `nearby_groups` decoupling capacitors directly adjacent to their target supply pads) with Simulated Annealing refinement (perturbations: Gaussian translation, $90^\circ$ rotation, slide along segment, same-footprint swap).
-   - Objective function minimizes weighted sum of:
-     - Hard penalties: outside-outline overhang, keepout intrusion, courtyard-to-courtyard overlap.
-     - Wirelength & topology: net Half-Perimeter Wire Length (HPWL) / MST length + bus crossing penalty.
-     - Physical constraints: decoupling pad-to-pad excess beyond `max_distance_mm` + inter-IC channel margin reservation.
-3. **Channel Capacity Estimator (`estimate`)**:
-   - Evaluates candidate placements in milliseconds without running full maze routing.
-   - Identifies bottleneck cuts between nearby component courtyards, keepouts, and board outline edges.
-   - Projects unrouted 2-pin MST edges across cuts to count `requested_tracks` and computes `estimated_capacity` per signal layer from open geometric clearance minus locked copper divided by effective track pitch (`width + clearance`).
-   - Flags cuts where `requested_tracks > total_layer_capacity` with `channel-capacity-deficit`.
+   - Accepts optional scope (`--only-unplaced`, `--patterns MCU.*`, etc.), side policy (`--sides <front|passives-back|both>`), wall-clock budget (`--max-seconds`), and deterministic `--seed`.
+   - Executes a three-stage solver:
+     1. **Subcircuit Macro & Block Clustering**: Groups movable hub ICs with their `nearby_groups` decoupling capacitors into pad-row-clear `MacroUnit` clusters (supporting opposite-side `B.Cu` bypass placement under `--sides passives-back`) alongside unlocked `RelocatableBlock` rigid super-macros.
+     2. **Nesterov Analytical Global Placement with Pin-Orientation Torque**: Minimizes Weighted-Average smoothed pin-to-pin wirelength, bus chord-crossing torque, and RUDY/electrostatic bin density to align facing buses before discrete refinement.
+     3. **Multi-Granularity Simulated Annealing & Legalizer**: Refines macro and individual component poses with `SpatialGrid2D`-accelerated overlap, through-hole drill clearance, decoupling distance, ratsnest crossing, and CDT channel-deficit scoring, followed by pairwise overlap repulsion and zero-temperature legalization polish.
+3. **Channel Capacity & Crossing Estimator (`estimate`)**:
+   - Evaluates candidate placements in milliseconds using an exact `0.1 µm` fixed-point Constrained Delaunay Triangulation (CDT) over obstacle polygons, keepouts, and board contours.
+   - Extracts CDT constraint-free portals between neighboring obstacles, projects unrouted 2-pin MST edges across portals to count `requested_tracks` and `ratsnest_crossings`, computes per-layer `estimated_capacity` minus locked copper, and emits advisory `pin_swap_hints` when swapping two pins on a component bank untangles bus crossings.
+   - Flags portals where `requested_tracks > total_layer_capacity` with `channel-capacity-deficit`.
 
-### 5.3 Fanout, Manual/Tuned Routing, and Steerable PathFinder (`kinection-route`)
+### 5.3 Fanout, Manual/Tuned Routing, and Gridless CDT + PNS Autorouting (`kinection-route`)
 
 1. **Automatic Fanout (`fanout`)**:
-   - Generates escape stubs and vias for SMD pads on designated pour/plane nets (e.g. `GND`, `AGND`, `V3_D`).
+   - Generates escape stubs and vias for SMD pads on designated pour/plane nets (e.g. `GND`, `AGND`, `V3_D`) or staggered fine-pitch IC signal/power rows (`--stagger`).
    - Clusters adjacent same-net pads on a footprint, prefers under-package space for multi-pin QFN/SOIC/TSSOP footprints, enforces pad-to-via anti-wicking separation (`>= via_radius + 0.1 mm`), via-to-via pitch, and other-net copper clearance.
 2. **Manual, Diff-Pair, and Serpentine Tuning (`route-manual`, `route-tune`)**:
    - `route-manual`: Places octilinear track polylines and layer-transition vias in `(u, v)`, optionally locking them or binding them to a block tag. Supports coupled parallel differential-pair generation from a centerline path, width, and gap.
    - `route-tune`: Inserts or adjusts octilinear trombone/serpentine meanders along an eligible segment of a net to reach a target routed length or reduce `skew_groups` spread below tolerance.
-3. **Steerable Multi-Layer Variable-Width PathFinder (`route-auto`)**:
-   - Operates on a uniform grid (default `0.05 mm` pitch) across $L \in \{2, 4\}$ copper layers with 8-direction octilinear steps ($0^\circ, 45^\circ, 90^\circ, \dots$) and via transitions.
-   - **Exact Multi-Width Clearance**: Fixed obstacles (pads, keepouts, board outline clearance, locked/earlier-phase copper) are dilated by `item_half_width + max(item_clearance, job_clearance) + job_half_width + diag_margin`, cached by radius bucket so wide power traces and fine `0.15 mm` signal traces route accurately.
-   - **Turn & Corridor Steering**: State is `(layer, x, y, arrival_dir)`. $45^\circ$ bends pay `b45`, $90^\circ$ bends pay `b90`, and acute $\ge 135^\circ$ turns are forbidden. Per-cell cost incorporates layer base cost, `RoutingCorridor` regional overrides (`< 0` blocked), and `via_regions` masks.
-   - **Negotiated Congestion & Rip-Up Repair**:
-     - Within a phase/group, nets share cells with PathFinder cost `(base_cost + history_cost) * (1 + present_sharing * pressure_factor)` across iterations until zero conflicts remain.
-     - With `--ripup-unlocked`, if a net (e.g. a wide power rail) cannot route around earlier unlocked auto-routed phases, conflicting unlocked nets are pulled into a local repair negotiation (`repair.py` generalization) while strictly preserving `Locked`, `Manual`, `Fanout`, and `Block` copper.
+3. **Steerable Multi-Layer Gridless CDT Topological + Continuous Push-and-Shove Router (`route-auto`)**:
+   - **Multi-Layer CDT Portal & 3D Via Graph**: Builds exact per-layer CDT meshes aligned to board edges, pads, keepouts, locked copper, and `RoutingCorridor` boundaries, computing exact continuous portal clearances and legal 3D via transition sites (including row-level staggered fine-pitch fanout slots and two-tier pad-mouth escape lanes).
+   - **OSMT Steiner Trees & Rubber-Band Sketch Negotiation**: Constructs Octilinear Steiner Minimum Trees (tapping existing locked trunks directly when beneficial), pre-sketches global portal demand, negotiates homotopic portal paths via Topological PathFinder, partitions shared portal crossings in non-crossing River-Routing order, and tightens paths via Funnel shortest-path rubber-bands.
+   - **Continuous Chamfered Octilinear Embedding & Push-and-Shove**: Synthesizes continuous `round4` octilinear copper segments with automatic $45^\circ$ corner chamfering (eliminating $90^\circ$ bends), fine-pitch pad neckdown with open-channel power-trunk widening, single-layer and multi-layer symmetric twin-via coupled differential pairs, and continuous geometric lateral Push-and-Shove (`shove_depth`) plus `--ripup-unlocked` cross-phase repair.
    - **Actionable Failure Diagnostics**:
-     - Runs an obstacle-only reachability check (ignoring negotiable peers) on any unrouted net:
-       - If unreachable against fixed obstacles alone $\rightarrow$ status `infeasible` (`route-infeasible`), reporting exact disconnected pad groups and nearest blocking components/keepouts/locked nets.
-       - If reachable alone but unresolved after negotiation iterations $\rightarrow$ status `partial` / `timeout` (`route-timeout`), extracting the peak congestion hotspot `{ layer, region: [u0, v0, u1, v1], between: [ref_a, ref_b], competing_nets, requested_tracks, estimated_capacity }`.
+     - Runs an obstacle-only topological + geometric reachability check (ignoring negotiable peers) on any unrouted net:
+       - If unreachable against fixed obstacles alone $\rightarrow$ status `infeasible` (`route-infeasible`), reporting exact disconnected pad groups and nearest blocking components/keepouts/locked nets (including sealed fine-pitch pads).
+       - If reachable alone but unresolved within `--iters` / `--max-seconds` $\rightarrow$ status `partial` / `timeout` (`route-timeout`), extracting the peak CDT portal congestion hotspot `{ layer, region: [u0, v0, u1, v1], between: [ref_a, ref_b], competing_nets, requested_tracks, estimated_capacity }`.
 
 ### 5.4 Pours, Stitching, Cleanup, Silkscreen, and Rendering (`kinection-finish`)
 
@@ -215,14 +211,14 @@ All subcommands below (excluding `guide`, `explain`, `mcp`) are exposed identica
 | `place-move` | Shift/rotate/flip an instance or group of instances by delta or to target coordinates respecting constraints. |
 | `place-align` | Align or evenly distribute a list of instances along `u` or `v` with specified pitch/rotation. |
 | `place-block` | Define, move, rotate, or dissolve a relocatable block (`id`, member paths/prefixes) together with its internal tagged copper, reporting boundary-crossing nets. |
-| `place-lock` | Lock or unlock placement (and/or copper) for selected instances, blocks, or net groups. |
-| `place-auto` | Run deterministic seeded auto-placement over unplaced or selected unlocked components. |
-| `estimate` | Compute fast pre-route channel capacity, decoupling distances, courtyard overlaps, and ratsnest wirelength score. |
-| `fanout` | Generate SMD pad escape stubs and vias for pour/plane nets (`GND`, `AGND`, etc.). |
+| `place-lock` | Lock or unlock placement for selected instances or relocatable blocks (`block:<id>`). |
+| `place-auto` | Run deterministic three-stage macro, Nesterov analytical, and simulated-annealing auto-placement with `--sides <front\|passives-back\|both>`. |
+| `estimate` | Compute CDT-portal channel capacity, ratsnest crossings, advisory pin-swap hints, decoupling distances, and courtyard overlaps. |
+| `fanout` | Generate SMD pad escape stubs and vias for pour/plane nets (`GND`, `AGND`, etc.) or staggered fine-pitch IC rows. |
 | `corridor` | Define or remove named routing corridors (net selectors, layer costs/blocks, regional boxes, via boxes). |
 | `route-manual` | Add manual octilinear track polylines, vias, or coupled differential pairs in `(u, v)` with optional lock/block tag. |
 | `route-tune` | Length-match or meander-tune selected nets / skew groups to a target length or max skew. |
-| `route-auto` | Run steerable multi-layer PathFinder routing for all nets or selected net groups/buses, returning structured bottleneck diagnostics on partial/failed runs. |
+| `route-auto` | Run steerable multi-layer gridless CDT topological + continuous geometric Push-and-Shove routing (including single/multi-layer twin-via diffpairs), returning structured bottleneck diagnostics on partial/failed runs. |
 | `route-clear` | Remove unlocked copper matching a net selector, provenance tag, or bounding box. |
 | `pour` | Add/update copper pour zones, analyze isolated pour islands, and place stitching vias. |
 | `cleanup` | Prune dangling unlocked track stubs and redundant vias. |

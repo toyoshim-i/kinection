@@ -4,10 +4,10 @@ This file is the single source of truth for architectural judgment, contract gov
 
 ## Workspace Map
 
-- **Core Model**: `crates/kinection-model` — Board Frame `(u, v)` mm state (`board.kinection.json`), geometry primitives, design rules, net/component selectors, connectivity analysis, snapshots, and diagnostic codes.
+- **Core Model**: `crates/kinection-model` — Board Frame `(u, v)` mm state (`board.kinection.json`), geometry primitives, exact fixed-point CDT & Funnel shortest-path (`src/cdt.rs`), BVH & spatial grid (`src/spatial.rs`), design rules, net/component selectors, connectivity analysis, snapshots, and diagnostic codes.
 - **KiCad Adapter**: `crates/kinection-kicad` — S-expression parser/writer, `.kicad_mod` / `fp-lib-table` footprint resolution, `kinema` IR / KiCad netlist / `kinema.toml` sync, deterministic `.kicad_pcb` / `.kicad_pro` / `.kicad_dru` export, and headless `kicad-cli` DRC & Gerber/fab generation.
-- **Placement Engine**: `crates/kinection-place` — placement validation, interactive placement ops, relocatable physical blocks, incremental seeded simulated-annealing auto-placement, and geometric channel-capacity estimation.
-- **Routing Engine**: `crates/kinection-route` — automatic pour-pad fanout, manual / differential-pair routing and clearance checks, serpentine length tuning, and multi-layer steerable PathFinder autorouting (`src/autoroute/{mod,grid,escape,astar,diffpair,diagnostics}.rs`).
+- **Placement Engine**: `crates/kinection-place` — placement validation, interactive placement ops, relocatable physical blocks, three-stage macro + Nesterov analytical + simulated-annealing auto-placement (`src/auto_place/{mod,cluster,analytical,cost,anneal,tests}.rs`), and CDT-portal channel-capacity & pin-swap estimation.
+- **Routing Engine**: `crates/kinection-route` — automatic pour-pad fanout, manual / differential-pair routing and clearance checks, serpentine length tuning, and multi-layer steerable gridless CDT topological + continuous Push-and-Shove autorouting (`src/autoroute/{mod,portal_graph,steiner,sketch,embed,shove,diffpair,diagnostics}.rs`).
 - **Finishing & Rendering**: `crates/kinection-finish` — copper pours with island analysis and stitching vias, dangling-copper cleanup, collision-free silkscreen placement, and pure-Rust SVG/PNG rendering.
 - **Local Web Frontend**: `crates/kinection-ui` — embedded pure-Rust HTTP + SSE server and interactive Canvas UI (`assets/{index.html,app.css,app.js}`) that observes `board.kinection.json` and runs the `kinection` CLI as a subprocess.
 - **CLI & MCP Server**: `crates/kinection-cli` — thin CLI and `agent-man` stdio MCP adapter (`src/commands/{mod,board,place,route,finish}.rs`) plus embedded documentation consistency tests.

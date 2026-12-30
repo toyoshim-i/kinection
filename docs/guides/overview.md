@@ -11,8 +11,8 @@ summary: How Kinection pairs with Kinema to drive headless, agent-native PCB pla
 `kinection` is an offline, headless physical PCB layout engine built for AI coding agents and hardware engineers. Paired with `kinema` (circuit description in structural Verilog), `kinection` covers the full physical design loop without opening KiCad's GUI editors:
 
 1. **Direct Kinema Synchronization**: Import `kinema ir --json` and `kinema.toml` directly into `board.kinection.json`, resolving `.kicad_mod` footprints via `fp-lib-table` while preserving placement and locked copper by UUID.
-2. **Interactive Placement Exploration**: Combine mechanical anchors, edge-sliding connectors, relocatable subsystem blocks, and seeded auto-placement with millisecond channel-capacity estimation.
-3. **Steerable Incremental Routing**: Generate pour-pad fanout, author critical manual/differential-pair/length-tuned copper, and steer multi-layer variable-width octilinear PathFinder routing with regional layer corridors and via regions.
+2. **Interactive Placement Exploration**: Combine mechanical anchors, edge-sliding connectors, copper-preserving relocatable subsystem blocks, and three-stage macro + Nesterov analytical + simulated-annealing auto-placement (`--sides front|passives-back|both`) with CDT-portal channel-capacity and crossing estimation.
+3. **Steerable Gridless Incremental Routing**: Generate pour-pad and fine-pitch staggered fanout, author critical manual/differential-pair/length-tuned copper, and steer multi-layer gridless CDT topological + continuous geometric Push-and-Shove routing (including single/multi-layer twin-via differential pairs) with regional layer corridors and via regions.
 4. **Board Finishing & Export**: Flood and stitch copper pours, prune dangling stubs, place reference designator silkscreen, inspect SVG/PNG board views, export deterministic `.kicad_pcb` files, and verify with headless `kicad-cli pcb drc`.
 
 ## Core Principles

@@ -257,7 +257,6 @@ fn test_ui_server_live_sse_watch_and_cli_workflow_execution() {
             {
                 "action": "route_auto",
                 "nets": "SIG_A",
-                "grid": 0.1,
                 "iters": 20,
                 "ripup_unlocked": true
             },

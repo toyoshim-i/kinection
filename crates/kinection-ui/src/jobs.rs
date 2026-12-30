@@ -136,14 +136,12 @@ pub enum SingleAction {
         group: String,
         #[serde(default = "default_phase")]
         phase: u32,
-        #[serde(default = "default_grid")]
-        grid: f64,
         #[serde(default = "default_route_iters")]
         iters: usize,
-        #[serde(default = "default_window")]
-        window: f64,
         #[serde(default = "default_via_cost")]
         via_cost: f64,
+        #[serde(default)]
+        max_seconds: Option<f64>,
         #[serde(default)]
         ripup_unlocked: bool,
         #[serde(default)]
@@ -243,14 +241,8 @@ fn default_group() -> String {
 fn default_phase() -> u32 {
     1
 }
-fn default_grid() -> f64 {
-    0.10
-}
 fn default_route_iters() -> usize {
     40
-}
-fn default_window() -> f64 {
-    10.0
 }
 fn default_via_cost() -> f64 {
     12.0
@@ -431,10 +423,9 @@ impl SingleAction {
                 nets,
                 group,
                 phase,
-                grid,
                 iters,
-                window,
                 via_cost,
+                max_seconds,
                 ripup_unlocked,
                 lock,
             } => {
@@ -449,15 +440,16 @@ impl SingleAction {
                     args.extend(["--phase".into(), phase.to_string()]);
                 }
                 args.extend([
-                    "--grid".into(),
-                    format!("{grid}"),
                     "--iters".into(),
                     iters.to_string(),
-                    "--window".into(),
-                    format!("{window}"),
                     "--via-cost".into(),
                     format!("{via_cost}"),
                 ]);
+                if let Some(sec) = max_seconds {
+                    if *sec > 0.0 {
+                        args.extend(["--max-seconds".into(), format!("{sec}")]);
+                    }
+                }
                 if *ripup_unlocked {
                     args.push("--ripup-unlocked".into());
                 }

@@ -1589,15 +1589,15 @@
   }
 
   function buildRouteAutoAction() {
+    const maxSecRaw = document.getElementById("route-max-seconds").value.trim();
     return {
       action: "route_auto",
       nets: document.getElementById("route-nets").value.trim() || "*",
       group: "auto",
       phase: 1,
-      grid: Number(document.getElementById("route-grid").value) || 0.1,
       iters: Number(document.getElementById("route-iters").value) || 40,
-      window: 10.0,
       via_cost: Number(document.getElementById("route-via-cost").value) || 12.0,
+      max_seconds: maxSecRaw ? Number(maxSecRaw) : null,
       ripup_unlocked: document.getElementById("route-ripup").checked,
       lock: document.getElementById("route-lock").checked,
     };

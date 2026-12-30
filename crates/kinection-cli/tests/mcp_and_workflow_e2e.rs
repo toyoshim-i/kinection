@@ -269,28 +269,28 @@ fn test_mcp_end_to_end_kinema_issue_23_workflow_and_kicad_drc() {
         ],
         "nets": [
             {
-                "name": "CHR[0]", "width": null, "current": null, "netclass": null, "diffpair": null,
+                "name": "CHR[0]", "width": "0.28mm", "current": null, "netclass": null, "diffpair": null,
                 "pads": [
                     {"component_path": "MCU.U1", "component_ref": "U1", "pad_number": "1", "port_name": "CHR0", "etype": "bidirectional"},
                     {"component_path": "CHR.U_CHR", "component_ref": "U2", "pad_number": "1", "port_name": "A0", "etype": "input"}
                 ]
             },
             {
-                "name": "CHR[1]", "width": null, "current": null, "netclass": null, "diffpair": null,
+                "name": "CHR[1]", "width": "0.28mm", "current": null, "netclass": null, "diffpair": null,
                 "pads": [
                     {"component_path": "MCU.U1", "component_ref": "U1", "pad_number": "2", "port_name": "CHR1", "etype": "bidirectional"},
                     {"component_path": "CHR.U_CHR", "component_ref": "U2", "pad_number": "2", "port_name": "A1", "etype": "input"}
                 ]
             },
             {
-                "name": "CHR[2]", "width": null, "current": null, "netclass": null, "diffpair": null,
+                "name": "CHR[2]", "width": "0.28mm", "current": null, "netclass": null, "diffpair": null,
                 "pads": [
                     {"component_path": "MCU.U1", "component_ref": "U1", "pad_number": "3", "port_name": "CHR2", "etype": "bidirectional"},
                     {"component_path": "CHR.U_CHR", "component_ref": "U2", "pad_number": "3", "port_name": "A2", "etype": "input"}
                 ]
             },
             {
-                "name": "CHR[3]", "width": null, "current": null, "netclass": null, "diffpair": null,
+                "name": "CHR[3]", "width": "0.28mm", "current": null, "netclass": null, "diffpair": null,
                 "pads": [
                     {"component_path": "MCU.U1", "component_ref": "U1", "pad_number": "4", "port_name": "CHR3", "etype": "bidirectional"},
                     {"component_path": "CHR.U_CHR", "component_ref": "U2", "pad_number": "4", "port_name": "A3", "etype": "input"}
@@ -377,7 +377,7 @@ fn test_mcp_end_to_end_kinema_issue_23_workflow_and_kicad_drc() {
     assert!(!r["isError"].as_bool().unwrap_or(false), "{r:?}");
 
     // Lower keepout slot from v=0..12.3 at u=20.5..25.5 so when USB.J_USB sits at u=23.0 on the top edge
-    // (shield pad bottom at v=13.5), only a ~1.2 mm F.Cu channel remains!
+    // (shield pad bottom at v=13.5), only a ~1.2 mm F.Cu channel remains (fitting at most 2 below + 1 above < 4 of 0.28 mm CHR[0..3])!
     let r = mcp.call_tool(
         "keepout",
         serde_json::json!({

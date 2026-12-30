@@ -242,7 +242,6 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
     let cfg = AutoRouteConfig {
         net_patterns: vec!["CHR[*]".into()],
         max_iters: 18,
-        grid_res_mm: 0.10,
         ..Default::default()
     };
     let rep1 = auto_route(&mut board, &cfg).expect("partial route succeeds without error");
@@ -2003,4 +2002,236 @@ fn test_keepout_allow_nets_exempts_protected_net_and_blocks_others() {
         rep.infeasible.contains(&"OTHER".to_string()),
         "rep: {rep:#?}"
     );
+}
+
+#[test]
+fn test_multilayer_twin_via_diffpair_and_zero_90deg_bends() {
+    use kinection_model::geom::point_to_segment_distance;
+    use kinection_model::DiffPairConstraint;
+
+    let mut board = BoardState::new(
+        "twin_via_dp_and_chamfer",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 42.0, 30.0);
+    board.footprints.insert(
+        "FP:PAIR2".into(),
+        make_row_footprint("FP:PAIR2", 2, 0.80, true),
+    );
+    board.footprints.insert(
+        "FP:SIG2".into(),
+        make_row_footprint("FP:SIG2", 2, 1.00, true),
+    );
+
+    let add_comp = |board: &mut BoardState, path: &str, fp: &str, u: f64, v: f64, nets: &[&str]| {
+        let pads = nets
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ComponentPadBinding {
+                pad_number: (i + 1).to_string(),
+                port_name: format!("P{}", i + 1),
+                etype: "bidirectional".into(),
+                net: Some((*n).into()),
+            })
+            .collect();
+        board.components.push(ComponentInstance {
+            uuid: path.into(),
+            path: path.into(),
+            module_name: "IO".into(),
+            refdes: path.into(),
+            value: "IO".into(),
+            footprint_id: fp.into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads,
+            placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Locked,
+            block_id: None,
+            silk: None,
+        });
+    };
+
+    add_comp(&mut board, "U_TX", "FP:PAIR2", 8.0, 11.0, &["DP_P", "DP_N"]);
+    add_comp(
+        &mut board,
+        "U_RX",
+        "FP:PAIR2",
+        34.0,
+        18.0,
+        &["DP_P", "DP_N"],
+    );
+    add_comp(
+        &mut board,
+        "U_SA",
+        "FP:SIG2",
+        8.0,
+        22.0,
+        &["CLK_0", "CLK_1"],
+    );
+    add_comp(
+        &mut board,
+        "U_SB",
+        "FP:SIG2",
+        34.0,
+        7.0,
+        &["CLK_0", "CLK_1"],
+    );
+
+    for (idx, (net, ca, cb)) in [
+        ("DP_P", "U_TX", "U_RX"),
+        ("DP_N", "U_TX", "U_RX"),
+        ("CLK_0", "U_SA", "U_SB"),
+        ("CLK_1", "U_SA", "U_SB"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pin = ((idx % 2) + 1).to_string();
+        board.nets.push(NetDef {
+            name: net.into(),
+            width_mm: Some(0.20),
+            clearance_mm: Some(0.15),
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: [ca, cb]
+                .into_iter()
+                .map(|c| PadRef {
+                    component_path: c.into(),
+                    component_ref: c.into(),
+                    pad_number: pin.clone(),
+                    port_name: pin.clone(),
+                    etype: "bidirectional".into(),
+                })
+                .collect(),
+        });
+    }
+
+    // Full-height F.Cu keepout barrier at u=19..23 forcing the coupled differential pair (and
+    // CLK_0/CLK_1) to transition across B.Cu via symmetric twin vias!
+    board.keepouts.push(KeepoutZone {
+        name: "fcu_wall".into(),
+        layers: vec!["F.Cu".into()],
+        polygon: Rect2D::new(19.0, 0.0, 23.0, 30.0).to_polygon(),
+        forbid_footprints: false,
+        forbid_tracks: true,
+        forbid_vias: false,
+        forbid_copperpour: false,
+        router_only: true,
+        allow_nets: Vec::new(),
+    });
+
+    board.rules.diffpairs.push(DiffPairConstraint {
+        name: "LINK_DP".into(),
+        pos_net: "DP_P".into(),
+        neg_net: "DP_N".into(),
+        width_mm: 0.20,
+        gap_mm: 0.20,
+        max_skew_mm: 1.5,
+        min_width_mm: Some(0.18),
+        max_width_mm: Some(0.25),
+        min_gap_mm: Some(0.15),
+        max_gap_mm: Some(0.55),
+        pad_escape_mm: Some(2.0),
+        max_uncoupled_mm: Some(0.0),
+    });
+
+    let rep = auto_route(&mut board, &AutoRouteConfig::default()).expect("auto_route twin via dp");
+    assert_eq!(rep.status, RouteStatus::Complete, "rep: {rep:#?}");
+
+    // 1. Verify symmetric twin-via multi-layer differential pair transition!
+    let dp_p_vias: Vec<Point2D> = board
+        .vias
+        .iter()
+        .filter(|v| v.net == "DP_P")
+        .map(|v| v.at)
+        .collect();
+    let dp_n_vias: Vec<Point2D> = board
+        .vias
+        .iter()
+        .filter(|v| v.net == "DP_N")
+        .map(|v| v.at)
+        .collect();
+    assert!(
+        dp_p_vias.len() >= 2 && dp_p_vias.len() == dp_n_vias.len(),
+        "expected symmetric twin vias on DP_P/DP_N, got P={dp_p_vias:?}, N={dp_n_vias:?}"
+    );
+    for pv in &dp_p_vias {
+        let min_twin_dist = dp_n_vias
+            .iter()
+            .map(|nv| pv.dist(*nv))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_twin_dist <= 1.25,
+            "DP_P via at {pv:?} lacked nearby twin DP_N via (closest {min_twin_dist:.3} mm)"
+        );
+    }
+
+    // Verify B.Cu coupled segments stay coupled across the F.Cu barrier!
+    let bcu_p: Vec<_> = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "DP_P" && t.layer == "B.Cu")
+        .collect();
+    let bcu_n: Vec<_> = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "DP_N" && t.layer == "B.Cu")
+        .collect();
+    assert!(!bcu_p.is_empty() && !bcu_n.is_empty());
+    for seg in &bcu_p {
+        let mid = seg.start.lerp(seg.end, 0.5);
+        if dp_p_vias.iter().any(|v| v.dist(mid) <= 1.2) {
+            continue;
+        }
+        let gap = bcu_n
+            .iter()
+            .map(|s| {
+                point_to_segment_distance(mid, s.start, s.end) - 0.5 * (seg.width_mm + s.width_mm)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (0.149..=0.551).contains(&gap),
+            "B.Cu DP_P sample at {mid:?} had out-of-range gap {gap:.3} mm"
+        );
+    }
+
+    // 2. Verify zero 90-degree corners on auto-routed signal tracks (`CLK_0`, `CLK_1`)!
+    for net in ["CLK_0", "CLK_1"] {
+        let segs: Vec<_> = board.tracks.iter().filter(|t| t.net == net).collect();
+        for i in 0..segs.len() {
+            for j in (i + 1)..segs.len() {
+                if segs[i].layer != segs[j].layer {
+                    continue;
+                }
+                let shared = if segs[i].end.dist(segs[j].start) < 1e-3 {
+                    Some((segs[i].start, segs[i].end, segs[j].end))
+                } else if segs[j].end.dist(segs[i].start) < 1e-3 {
+                    Some((segs[j].start, segs[j].end, segs[i].end))
+                } else if segs[i].start.dist(segs[j].start) < 1e-3 {
+                    Some((segs[i].end, segs[i].start, segs[j].end))
+                } else if segs[i].end.dist(segs[j].end) < 1e-3 {
+                    Some((segs[i].start, segs[i].end, segs[j].start))
+                } else {
+                    None
+                };
+                if let Some((a, b, c)) = shared {
+                    let l1 = a.dist(b);
+                    let l2 = b.dist(c);
+                    if l1 > 0.25 && l2 > 0.25 {
+                        let d1 = ((b.u - a.u) / l1, (b.v - a.v) / l1);
+                        let d2 = ((c.u - b.u) / l2, (c.v - b.v) / l2);
+                        let dot = d1.0 * d2.0 + d1.1 * d2.1;
+                        assert!(
+                            dot.abs() > 0.15,
+                            "found unchamfered 90-degree bend on {net} at {b:?} ({a:?} -> {b:?} -> {c:?}, dot={dot:.3})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

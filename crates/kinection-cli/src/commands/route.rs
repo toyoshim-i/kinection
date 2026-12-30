@@ -331,15 +331,15 @@ pub fn cmd_route_tune(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_route_auto(
     board_path: &Path,
     nets: &[String],
     group: &str,
     phase: u32,
-    grid: f64,
     iters: usize,
-    window: f64,
     via_cost: f64,
+    max_seconds: Option<f64>,
     ripup_unlocked: bool,
     lock: bool,
     out_path: Option<&Path>,
@@ -351,10 +351,9 @@ pub fn cmd_route_auto(
         net_patterns: parse_csv_or_all(nets),
         group_name: group.to_string(),
         phase,
-        grid_res_mm: grid,
         max_iters: iters,
-        window_margin_mm: window,
         default_via_cost: via_cost,
+        max_seconds,
         ripup_unlocked,
         lock_routed: lock,
         progress: !mcp_mode,

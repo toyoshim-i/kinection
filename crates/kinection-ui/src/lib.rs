@@ -238,10 +238,9 @@ warning[decouple-distance-exceeded]: Decoupling capacitor C4 is 6.20 mm from U1 
             nets: Some("CHR[*]".into()),
             group: "auto".into(),
             phase: 1,
-            grid: 0.1,
             iters: 40,
-            window: 10.0,
             via_cost: 12.0,
+            max_seconds: None,
             ripup_unlocked: true,
             lock: false,
         };
@@ -251,7 +250,7 @@ warning[decouple-distance-exceeded]: Decoupling capacitor C4 is 6.20 mm from U1 
         let display = format_cli_command(&args);
         assert_eq!(
             display,
-            "kinection route-auto --board board.kinection.json --nets \"CHR[*]\" --grid 0.1 --iters 40 --window 10 --via-cost 12 --ripup-unlocked"
+            "kinection route-auto --board board.kinection.json --nets \"CHR[*]\" --iters 40 --via-cost 12 --ripup-unlocked"
         );
     }
 }
