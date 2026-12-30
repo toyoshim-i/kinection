@@ -16,8 +16,8 @@ Add ground or power pours across `F.Cu`, `B.Cu`, or inner planes:
 kinection pour --net GND --layers F.Cu,B.Cu --inset 0.35 --stitch-pitch 4.0
 ```
 
-`pour` evaluates flooded copper connectivity around pads, tracks, vias, cutouts, and keepouts:
-- Automatically places stitching vias on a clearance-safe grid where front/back pours of the same net overlap.
+`pour` evaluates flooded copper connectivity around pads, footprint copper graphics (`net_tie_pad_groups`), solder-mask openings, tracks, vias, cutouts, and keepouts:
+- Automatically places stitching vias on a clearance-safe grid where front/back pours of the same net overlap (staying clear of non-pad solder-mask openings and foreign footprint copper).
 - Detects isolated pour islands or unreached pour pads and emits [pour-island-isolated](../rules/pour-island-isolated.md) with coordinates so you can add a return bridge or adjust blocking tracks.
 
 ## Cleanup & Reference Silkscreen (`cleanup`, `silk`)
@@ -28,7 +28,7 @@ kinection pour --net GND --layers F.Cu,B.Cu --inset 0.35 --stitch-pitch 4.0
 
 ## Deterministic KiCad Export & DRC (`export-kicad`, `drc`)
 
-- `kinection audit --json` runs read-only signal-integrity checks across routed and poured copper: decoupling/nearby GND return-path loop ratios (`> 1.5x` straight-line), differential-pair opposite-layer crossings, parallel aggressor runs, reference-plane coverage %, isolated pour islands trapping active pads or vias, and 90-degree corners (flagging clock/crystal/diffpair nets as high priority).
+- `kinection audit --json` runs read-only signal-integrity and physical checks across routed and poured copper: decoupling/nearby GND return-path loop ratios (`> 1.5x` straight-line), differential-pair opposite-layer crossings, parallel aggressor runs, reference-plane coverage %, isolated pour islands trapping active pads or vias, footprint copper-graphic clearance (`net_tie_pad_groups`), solder-mask opening intrusion, and 90-degree corners (flagging clock/crystal/diffpair nets as high priority).
 - `kinection export-kicad -o board.kicad_pcb` emits a complete KiCad 9/10 PCB file preserving Kinema UUIDs (`/<uuid>`) for `kinema check --strict`. When the board contains copper zones and `kicad-cli` is available, `export-kicad` automatically refills them via `kicad-cli pcb drc --refill-zones --save-board` and removes leftover `~*.lck` files (pass `--no-refill-zones` to skip refill; a reminder is printed whenever zones remain unfilled).
 - `kinection drc` exports the board and runs `kicad-cli pcb drc --format json --refill-zones`, translating any KiCad violations back into Board Frame `(u, v)` coordinates and Kinema instance paths ([kicad-drc-violation](../rules/kicad-drc-violation.md)).
 
