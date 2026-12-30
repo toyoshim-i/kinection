@@ -1573,6 +1573,7 @@
       seed: Number(document.getElementById("place-seed").value) || 42,
       iters: Number(document.getElementById("place-iters").value) || 2500,
       channel_margin: Number(document.getElementById("place-margin").value) || 0.8,
+      sides: document.getElementById("place-sides").value || "front",
       only_unplaced: document.getElementById("place-only-unplaced").checked,
       patterns: document.getElementById("place-patterns").value.trim() || "*",
     };

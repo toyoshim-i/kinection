@@ -250,7 +250,7 @@ pub fn align_components(
     Ok(validation.diagnostics_for_instances(&resolved_paths))
 }
 
-/// Lock or unlock all components matching `patterns`, returning the sorted/matched component paths.
+/// Lock or unlock all components (and/or blocks) matching `patterns`, returning affected paths.
 pub fn set_lock(
     board: &mut BoardState,
     patterns: &[String],
@@ -261,7 +261,22 @@ pub fn set_lock(
             "set_lock requires at least one component pattern",
         ));
     }
-    let matched = board.select_components(patterns);
+    let mut matched_blocks = Vec::new();
+    for pat in patterns {
+        let trimmed = pat.trim();
+        let blk_key = trimmed.strip_prefix("block:").unwrap_or(trimmed);
+        if let Some(blk) = board.blocks.get_mut(blk_key) {
+            blk.locked = locked;
+            matched_blocks.extend(blk.members.iter().cloned());
+        }
+    }
+    let mut matched = board.select_components(patterns);
+    for m in matched_blocks {
+        if !matched.contains(&m) {
+            matched.push(m);
+        }
+    }
+    matched.sort();
     if matched.is_empty() {
         return Err(PlaceError::instance_not_found(&patterns.join(", ")));
     }
@@ -273,6 +288,15 @@ pub fn set_lock(
             } else if matches!(comp.constraint, PlacementConstraint::Locked) {
                 comp.constraint = PlacementConstraint::Free;
             }
+        }
+    }
+
+    // Sync block lock state when all members of a block are locked/unlocked together.
+    let matched_set: std::collections::BTreeSet<&str> =
+        matched.iter().map(String::as_str).collect();
+    for blk in board.blocks.values_mut() {
+        if !blk.members.is_empty() && blk.members.iter().all(|m| matched_set.contains(m.as_str())) {
+            blk.locked = locked;
         }
     }
 

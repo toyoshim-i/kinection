@@ -111,6 +111,8 @@ pub enum SingleAction {
         iters: usize,
         #[serde(default = "default_channel_margin")]
         channel_margin: f64,
+        #[serde(default = "default_sides")]
+        sides: String,
         #[serde(default)]
         only_unplaced: bool,
         #[serde(default)]
@@ -225,6 +227,9 @@ fn default_place_iters() -> usize {
 }
 fn default_channel_margin() -> f64 {
     0.8
+}
+fn default_sides() -> String {
+    "front".into()
 }
 fn default_stub_width() -> f64 {
     0.30
@@ -368,6 +373,7 @@ impl SingleAction {
                 seed,
                 iters,
                 channel_margin,
+                sides,
                 only_unplaced,
                 patterns,
             } => {
@@ -382,6 +388,11 @@ impl SingleAction {
                     "--channel-margin".into(),
                     format!("{channel_margin}"),
                 ]);
+                if let Some(s) = non_empty(Some(sides.as_str())) {
+                    if s != "front" {
+                        args.extend(["--sides".into(), s.into()]);
+                    }
+                }
                 if *only_unplaced {
                     args.push("--only-unplaced".into());
                 }

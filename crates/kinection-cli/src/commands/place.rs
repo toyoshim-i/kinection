@@ -10,6 +10,7 @@ use kinection_model::{
 use kinection_place::{
     align_components, auto_place, define_block, dissolve_block, estimate_routing_capacity,
     move_block, move_component, nudge_component, set_lock, set_placements_batch, AutoPlaceConfig,
+    SidePolicy,
 };
 use std::path::Path;
 
@@ -336,6 +337,7 @@ pub fn cmd_place_lock(board_path: &Path, patterns: &[String], unlock: bool) -> C
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_place_auto(
     board_path: &Path,
     seed: u64,
@@ -343,18 +345,21 @@ pub fn cmd_place_auto(
     patterns: &[String],
     iterations: usize,
     channel_margin: f64,
+    sides: &str,
     max_seconds: Option<f64>,
     out_path: Option<&Path>,
     want_render: bool,
     mcp_mode: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
+    let side_policy = try_cmd!(SidePolicy::parse_arg(sides).map_err(CommandResult::err));
     let cfg = AutoPlaceConfig {
         seed,
         only_unplaced,
         component_patterns: parse_csv_or_all(patterns),
         iterations,
         channel_margin_mm: channel_margin,
+        sides: side_policy,
         max_seconds,
         progress: !mcp_mode,
     };
@@ -364,10 +369,12 @@ pub fn cmd_place_auto(
             try_cmd!(save_board(&mut board, dst));
             let img = maybe_render_preview(&board, want_render, Vec::new(), None);
             let mut msg = format!(
-                "Auto-placed {} movable component(s) (seed {}, HPWL {:.1} mm, overlaps: {}, decouple violations: {}) -> {}",
+                "Auto-placed {} movable component(s) (seed {}, HPWL {:.1} mm, crossings: {}, deficit cuts: {}, overlaps: {}, decouple violations: {}) -> {}",
                 report.movable_components,
                 report.seed,
                 report.hpwl_mm,
+                report.ratsnest_crossings,
+                report.deficit_cuts,
                 report.validation.overlaps.len(),
                 report.validation.decouple_violations.len(),
                 dst.display()
@@ -402,11 +409,13 @@ pub fn cmd_estimate(board_path: &Path, want_render: bool, mcp_mode: bool) -> Com
     let img = maybe_render_preview(&board, want_render, highlights, None);
 
     let mut msg = format!(
-        "Capacity estimate: score {:.1}, MST ratsnest {:.1} mm, {} cuts evaluated, {} deficit cut(s)",
+        "Capacity estimate: score {:.1}, MST ratsnest {:.1} mm, {} crossing(s), {} cuts evaluated, {} deficit cut(s), {} pin-swap hint(s)",
         report.placement_score,
         report.total_ratsnest_mst_mm,
+        report.ratsnest_crossings,
         report.evaluated_cuts,
-        report.deficit_cuts
+        report.deficit_cuts,
+        report.pin_swap_hints.len()
     );
     append_diagnostics(&mut msg, &report.diagnostics, mcp_mode);
     CommandResult::ok(

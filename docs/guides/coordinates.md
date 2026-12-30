@@ -49,6 +49,7 @@ Keepout zones restrict placement, tracks, vias, or pours inside a polygon or rec
 
 Subsystems with tightly coupled placement and critical copper (for example an MCU with QSPI flash, crystal, SMPS inductor, and decoupling capacitors) can be grouped with `place-block`:
 - Moving or rotating the block rigidly transforms every member component **and** every track/via carrying `block:<id>` provenance.
+- Unlocked blocks participate in `place-auto` as rigid copper-preserving super-macros; lock a finalized block in place with `place-lock block:<id>` (and unlock with `place-lock block:<id> --unlock`).
 - `place-block` reports all `boundary_nets` crossing between block members and external components so you can selectively reroute just those nets.
 
 See also:

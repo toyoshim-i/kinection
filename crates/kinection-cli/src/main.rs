@@ -250,11 +250,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Lock or unlock placement for components matching patterns
+    /// Lock or unlock placement for components or relocatable blocks matching patterns
     PlaceLock {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
-        /// Component patterns ('J_SLOT', 'MCU.*', '*')
+        /// Component or block patterns ('J_SLOT', 'MCU.*', 'block:mcu_core', '*')
         #[arg(required = true)]
         patterns: Vec<String>,
         /// Unlock instead of locking
@@ -263,7 +263,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run deterministic seeded auto-placement over movable components respecting hierarchy and decoupling
+    /// Run deterministic three-stage macro, analytical, and simulated-annealing auto-placement
     PlaceAuto {
         #[arg(short, long, default_value = DEFAULT_BOARD_FILE)]
         board: PathBuf,
@@ -282,6 +282,9 @@ pub enum Commands {
         /// Extra routing channel margin around multi-pin ICs in mm
         #[arg(long, default_value_t = 0.8)]
         channel_margin: f64,
+        /// Component side placement policy ('front', 'passives-back', or 'both')
+        #[arg(long, default_value = "front")]
+        sides: String,
         /// Optional wall-clock budget in seconds (keeps the best placement found so far)
         #[arg(long)]
         max_seconds: Option<f64>,
@@ -929,6 +932,7 @@ fn execute_command(
             patterns,
             iters,
             channel_margin,
+            sides,
             max_seconds,
             out,
             render,
@@ -941,6 +945,7 @@ fn execute_command(
                 &patterns,
                 iters,
                 channel_margin,
+                &sides,
                 max_seconds,
                 out.as_deref(),
                 render,
