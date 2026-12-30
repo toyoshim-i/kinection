@@ -144,21 +144,15 @@ pub fn auto_place(
     let mut rng = DeterministicRng::new(cfg.seed);
 
     // Stage 1: Analytical pin-torque global solve + macro/satellite discretization
-    analytical_global_stage(&ctx, &index, &macros, &mut poses, &mut geoms, &mut rng);
+    analytical_global_stage(
+        &ctx, &index, &macros, &mut poses, &mut geoms, deadline, &mut rng,
+    );
 
     // Reconstruct each unlocked block's `(new_anchor, delta_rot)` from Stage 1 member poses
-    let mut block_states: Vec<(Point2D, f64)> = ctx
-        .unlocked_blocks
-        .iter()
-        .map(|blk| {
-            let (ci, orig_u, orig_v, orig_rot, _) = blk.members[0];
-            let drot = poses[ci].rot_deg - orig_rot;
-            let rot_orig = Point2D::new(orig_u, orig_v).rotate_around(blk.orig_anchor, drot);
-            let new_anc = Point2D::new(
-                blk.orig_anchor.u + (poses[ci].u - rot_orig.u),
-                blk.orig_anchor.v + (poses[ci].v - rot_orig.v),
-            );
-            (new_anc, drot)
+    let mut block_states: Vec<(Point2D, f64)> = (0..ctx.unlocked_blocks.len())
+        .map(|bi| {
+            ctx.block_pose_from_members(bi, &poses)
+                .unwrap_or((ctx.unlocked_blocks[bi].orig_anchor, 0.0))
         })
         .collect();
 
@@ -207,7 +201,15 @@ pub fn auto_place(
     // Stage 3: Restore best SA state and perform overlap-clearing legalization polish
     poses = best_poses;
     geoms = best_geoms;
-    greedy_zero_temp_polish(&ctx, &index, &mut poses, &mut geoms, deadline, cfg.progress);
+    greedy_zero_temp_polish(
+        &ctx,
+        &index,
+        &mut poses,
+        &mut geoms,
+        &mut best_block_states,
+        deadline,
+        cfg.progress,
+    );
     if cfg.progress {
         eprintln!(
             "place-auto: finished in {:.2}s",
@@ -250,7 +252,7 @@ pub fn auto_place(
         }
     }
 
-    let final_cost = round4(ctx.total_cost(&poses, &geoms)).min(round4(initial_cost));
+    let final_cost = round4(ctx.total_cost(&poses, &geoms));
     let hpwl_mm = compute_board_hpwl(board);
     let est = estimate_routing_capacity(board);
     let validation = validate_placement(board);

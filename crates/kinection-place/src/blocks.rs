@@ -1,11 +1,12 @@
 use crate::error::PlaceError;
 use crate::validate::{component_net_pads_map, effective_world_courtyard, validate_placement};
+use kinection_model::geom::{point_to_segment_distance, segment_to_segment_distance};
 use kinection_model::{
-    normalize_angle_deg, BoardState, Diagnostic, NetRole, Placement, Point2D, Provenance, Rect2D,
-    RelocatableBlock,
+    normalize_angle_deg, BoardState, Diagnostic, NetRole, Placement, PlacementConstraint, Point2D,
+    Provenance, Rect2D, RelocatableBlock, WorldPad,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INTERNAL_COPPER_CAPTURE_MARGIN_MM: f64 = 1.0;
 
@@ -48,7 +49,7 @@ pub fn define_block(
     members.dedup();
     let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
 
-    // Detach any old memberships if redefining this block or moving members from another block.
+    // Detach any old memberships & copper if redefining this block or moving members from another block.
     if board.blocks.remove(block_id).is_some() {
         for comp in &mut board.components {
             if comp.block_id.as_deref() == Some(block_id)
@@ -57,11 +58,20 @@ pub fn define_block(
                 comp.block_id = None;
             }
         }
+        revert_block_copper(board, block_id);
     }
-    for other_block in board.blocks.values_mut() {
+    let mut emptied_blocks = Vec::new();
+    for (other_id, other_block) in &mut board.blocks {
         other_block
             .members
             .retain(|m| !member_set.contains(m.as_str()));
+        if other_block.members.is_empty() {
+            emptied_blocks.push(other_id.clone());
+        }
+    }
+    for empty_id in emptied_blocks {
+        board.blocks.remove(&empty_id);
+        revert_block_copper(board, &empty_id);
     }
 
     // Compute default anchor as centroid of placed members (or (0, 0) if none placed).
@@ -119,26 +129,16 @@ pub fn define_block(
 
     if capture_internal_copper {
         if let Some(bbox) = envelope.map(|r| r.expand(INTERNAL_COPPER_CAPTURE_MARGIN_MM)) {
-            let prov = Provenance::Block {
-                id: block_id.to_string(),
-            };
-            for seg in &mut board.tracks {
-                if member_nets.contains(&seg.net)
-                    && bbox.contains(seg.start)
-                    && bbox.contains(seg.end)
-                {
-                    seg.provenance = prov.clone();
-                    seg.locked = true;
-                }
-            }
-            for via in &mut board.vias {
-                if member_nets.contains(&via.net) && bbox.contains(via.at) {
-                    via.provenance = prov.clone();
-                    via.locked = true;
-                }
-            }
+            capture_connected_internal_copper(board, block_id, &member_set, &member_nets, bbox);
         }
     }
+
+    let all_locked = !members.is_empty()
+        && members.iter().all(|m| {
+            board
+                .find_component(m)
+                .is_some_and(|c| matches!(c.constraint, PlacementConstraint::Locked))
+        });
 
     let block = RelocatableBlock {
         id: block_id.to_string(),
@@ -146,10 +146,271 @@ pub fn define_block(
         rot_deg: 0.0,
         members,
         copper_tag: format!("block:{block_id}"),
-        locked: false,
+        locked: all_locked,
     };
     board.blocks.insert(block_id.to_string(), block.clone());
     Ok(block)
+}
+
+fn revert_block_copper(board: &mut BoardState, block_id: &str) {
+    for seg in &mut board.tracks {
+        if matches!(&seg.provenance, Provenance::Block { id } if id == block_id) {
+            seg.provenance = Provenance::Manual;
+        }
+    }
+    for via in &mut board.vias {
+        if matches!(&via.provenance, Provenance::Block { id } if id == block_id) {
+            via.provenance = Provenance::Manual;
+        }
+    }
+}
+
+/// Capture only in-bbox connected copper islands that touch at least one member pad AND do not
+/// exit the block envelope or touch non-member pads (preventing hijacking passing power/GND trunks).
+fn capture_connected_internal_copper(
+    board: &mut BoardState,
+    block_id: &str,
+    member_set: &BTreeSet<&str>,
+    member_nets: &BTreeSet<String>,
+    bbox: Rect2D,
+) {
+    const TOUCH_TOL_MM: f64 = 0.025;
+    let all_pads = board.world_pads();
+    let mut member_pads_by_net: BTreeMap<String, Vec<&WorldPad>> = BTreeMap::new();
+    let mut external_pads_by_net: BTreeMap<String, Vec<&WorldPad>> = BTreeMap::new();
+    for pad in &all_pads {
+        let Some(net) = &pad.net else {
+            continue;
+        };
+        if !member_nets.contains(net) {
+            continue;
+        }
+        if member_set.contains(pad.component_path.as_str()) {
+            member_pads_by_net.entry(net.clone()).or_default().push(pad);
+        } else {
+            external_pads_by_net
+                .entry(net.clone())
+                .or_default()
+                .push(pad);
+        }
+    }
+
+    let mut in_tracks_by_net: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut out_tracks_by_net: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (ti, seg) in board.tracks.iter().enumerate() {
+        if !member_nets.contains(&seg.net) {
+            continue;
+        }
+        if bbox.contains(seg.start) && bbox.contains(seg.end) {
+            in_tracks_by_net
+                .entry(seg.net.clone())
+                .or_default()
+                .push(ti);
+        } else {
+            out_tracks_by_net
+                .entry(seg.net.clone())
+                .or_default()
+                .push(ti);
+        }
+    }
+
+    let mut in_vias_by_net: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut out_vias_by_net: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (vi, via) in board.vias.iter().enumerate() {
+        if !member_nets.contains(&via.net) {
+            continue;
+        }
+        if bbox.contains(via.at) {
+            in_vias_by_net.entry(via.net.clone()).or_default().push(vi);
+        } else {
+            out_vias_by_net.entry(via.net.clone()).or_default().push(vi);
+        }
+    }
+
+    let mut capture_tracks: Vec<usize> = Vec::new();
+    let mut capture_vias: Vec<usize> = Vec::new();
+
+    for net in member_nets {
+        let in_t = in_tracks_by_net.get(net).map(Vec::as_slice).unwrap_or(&[]);
+        let in_v = in_vias_by_net.get(net).map(Vec::as_slice).unwrap_or(&[]);
+        let n_nodes = in_t.len() + in_v.len();
+        if n_nodes == 0 {
+            continue;
+        }
+        let out_t = out_tracks_by_net.get(net).map(Vec::as_slice).unwrap_or(&[]);
+        let out_v = out_vias_by_net.get(net).map(Vec::as_slice).unwrap_or(&[]);
+        let mem_pads = member_pads_by_net
+            .get(net)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ext_pads = external_pads_by_net
+            .get(net)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut parent: Vec<usize> = (0..n_nodes).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let unite = |parent: &mut [usize], a: usize, b: usize| {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        };
+
+        // Connect in-bbox track-track pairs
+        for (i, &ti_a) in in_t.iter().enumerate() {
+            let sa = &board.tracks[ti_a];
+            for (j, &ti_b) in in_t.iter().enumerate().skip(i + 1) {
+                let sb = &board.tracks[ti_b];
+                if sa.layer == sb.layer
+                    && segment_to_segment_distance(sa.start, sa.end, sb.start, sb.end)
+                        <= 0.5 * (sa.width_mm + sb.width_mm) + TOUCH_TOL_MM
+                {
+                    unite(&mut parent, i, j);
+                }
+            }
+        }
+        // Connect in-bbox track-via pairs
+        for (i, &ti) in in_t.iter().enumerate() {
+            let seg = &board.tracks[ti];
+            for (j, &vi) in in_v.iter().enumerate() {
+                let via = &board.vias[vi];
+                if board.via_spans_layer(via, &seg.layer)
+                    && point_to_segment_distance(via.at, seg.start, seg.end)
+                        <= 0.5 * (seg.width_mm + via.diameter_mm) + TOUCH_TOL_MM
+                {
+                    unite(&mut parent, i, in_t.len() + j);
+                }
+            }
+        }
+        // Connect in-bbox via-via pairs
+        for (i, &vi_a) in in_v.iter().enumerate() {
+            let va = &board.vias[vi_a];
+            for (j, &vi_b) in in_v.iter().enumerate().skip(i + 1) {
+                let vb = &board.vias[vi_b];
+                let shares_layer = board
+                    .stackup
+                    .copper_layers
+                    .iter()
+                    .any(|l| board.via_spans_layer(va, l) && board.via_spans_layer(vb, l));
+                if shares_layer
+                    && va.at.dist(vb.at) <= 0.5 * (va.diameter_mm + vb.diameter_mm) + TOUCH_TOL_MM
+                {
+                    unite(&mut parent, in_t.len() + i, in_t.len() + j);
+                }
+            }
+        }
+
+        let mut comp_touches_member: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut comp_exits_or_external: BTreeMap<usize, bool> = BTreeMap::new();
+
+        for (i, &ti) in in_t.iter().enumerate() {
+            let root = find(&mut parent, i);
+            let seg = &board.tracks[ti];
+            let seg_tol = seg.width_mm * 0.5 + TOUCH_TOL_MM;
+            if mem_pads.iter().any(|p| {
+                p.copper_layers.contains(&seg.layer)
+                    && p.dist_to_segment(seg.start, seg.end) <= seg_tol
+            }) {
+                comp_touches_member.insert(root, true);
+            }
+            let hits_ext_pad = ext_pads.iter().any(|p| {
+                p.copper_layers.contains(&seg.layer)
+                    && p.dist_to_segment(seg.start, seg.end) <= seg_tol
+            });
+            let hits_out_track = out_t.iter().any(|&oti| {
+                let oseg = &board.tracks[oti];
+                oseg.layer == seg.layer
+                    && segment_to_segment_distance(seg.start, seg.end, oseg.start, oseg.end)
+                        <= 0.5 * (seg.width_mm + oseg.width_mm) + TOUCH_TOL_MM
+            });
+            let hits_out_via = out_v.iter().any(|&ovi| {
+                let ovia = &board.vias[ovi];
+                board.via_spans_layer(ovia, &seg.layer)
+                    && point_to_segment_distance(ovia.at, seg.start, seg.end)
+                        <= 0.5 * (seg.width_mm + ovia.diameter_mm) + TOUCH_TOL_MM
+            });
+            if hits_ext_pad || hits_out_track || hits_out_via {
+                comp_exits_or_external.insert(root, true);
+            }
+        }
+
+        for (j, &vi) in in_v.iter().enumerate() {
+            let root = find(&mut parent, in_t.len() + j);
+            let via = &board.vias[vi];
+            let via_tol = via.diameter_mm * 0.5 + TOUCH_TOL_MM;
+            if mem_pads.iter().any(|p| {
+                p.copper_layers
+                    .iter()
+                    .any(|l| board.via_spans_layer(via, l))
+                    && p.dist_to_point(via.at) <= via_tol
+            }) {
+                comp_touches_member.insert(root, true);
+            }
+            let hits_ext_pad = ext_pads.iter().any(|p| {
+                p.copper_layers
+                    .iter()
+                    .any(|l| board.via_spans_layer(via, l))
+                    && p.dist_to_point(via.at) <= via_tol
+            });
+            let hits_out_track = out_t.iter().any(|&oti| {
+                let oseg = &board.tracks[oti];
+                board.via_spans_layer(via, &oseg.layer)
+                    && point_to_segment_distance(via.at, oseg.start, oseg.end)
+                        <= 0.5 * (oseg.width_mm + via.diameter_mm) + TOUCH_TOL_MM
+            });
+            let hits_out_via = out_v.iter().any(|&ovi| {
+                let ovia = &board.vias[ovi];
+                let shares_layer = board
+                    .stackup
+                    .copper_layers
+                    .iter()
+                    .any(|l| board.via_spans_layer(via, l) && board.via_spans_layer(ovia, l));
+                shares_layer
+                    && via.at.dist(ovia.at)
+                        <= 0.5 * (via.diameter_mm + ovia.diameter_mm) + TOUCH_TOL_MM
+            });
+            if hits_ext_pad || hits_out_track || hits_out_via {
+                comp_exits_or_external.insert(root, true);
+            }
+        }
+
+        for (i, &ti) in in_t.iter().enumerate() {
+            let root = find(&mut parent, i);
+            if comp_touches_member.get(&root).copied().unwrap_or(false)
+                && !comp_exits_or_external.get(&root).copied().unwrap_or(false)
+            {
+                capture_tracks.push(ti);
+            }
+        }
+        for (j, &vi) in in_v.iter().enumerate() {
+            let root = find(&mut parent, in_t.len() + j);
+            if comp_touches_member.get(&root).copied().unwrap_or(false)
+                && !comp_exits_or_external.get(&root).copied().unwrap_or(false)
+            {
+                capture_vias.push(vi);
+            }
+        }
+    }
+
+    let prov = Provenance::Block {
+        id: block_id.to_string(),
+    };
+    for ti in capture_tracks {
+        board.tracks[ti].provenance = prov.clone();
+        board.tracks[ti].locked = true;
+    }
+    for vi in capture_vias {
+        board.vias[vi].provenance = prov.clone();
+        board.vias[vi].locked = true;
+    }
 }
 
 fn transform_rigid_point(
@@ -235,6 +496,23 @@ pub fn move_block(
     let block = board.blocks.get(block_id).cloned().ok_or_else(|| {
         PlaceError::invalid_argument(format!("Relocatable block '{block_id}' was not found"))
     })?;
+
+    if block.locked {
+        return Err(PlaceError::anchor_locked(
+            &format!("block:{block_id}"),
+            Some(block.anchor),
+        ));
+    }
+    for member_path in &block.members {
+        if let Some(comp) = board.find_component(member_path) {
+            if matches!(comp.constraint, PlacementConstraint::Locked) {
+                return Err(PlaceError::anchor_locked(
+                    &comp.path,
+                    comp.placement.map(Placement::position),
+                ));
+            }
+        }
+    }
 
     let old_anchor = block.anchor;
     let target_anchor = new_anchor.round4();

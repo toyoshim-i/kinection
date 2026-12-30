@@ -6,15 +6,18 @@ use super::cost::{CompGeomCache, CompIndex, CompPose, SolverCtx};
 use kinection_model::{
     normalize_angle_deg, ComponentSide, DeterministicRng, PlacementConstraint, Point2D,
 };
+use std::time::Instant;
 
 /// Continuous Nesterov analytical global placement with pin-orientation torque (`r x F`),
-/// smooth macro density repulsion, and cardinal orientation uncrossing.
+/// smooth macro + bin density repulsion, and cardinal orientation uncrossing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn analytical_global_stage(
     ctx: &SolverCtx,
     index: &CompIndex,
     macros: &[MacroUnit],
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
+    deadline: Option<Instant>,
     rng: &mut DeterministicRng,
 ) {
     let m_count = macros.len();
@@ -38,6 +41,9 @@ pub(super) fn analytical_global_stage(
     let mut best_trial: Option<(f64, Vec<CompPose>, Vec<CompGeomCache>)> = None;
 
     for trial in 0..2 {
+        if trial > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let mut trial_poses = poses.to_vec();
         let mut trial_geoms = geoms.to_vec();
 
@@ -47,21 +53,48 @@ pub(super) fn analytical_global_stage(
         let mut mu_theta = vec![0.0; m_count]; // radians
 
         for (mi, mu) in macros.iter().enumerate() {
-            let p_ci = mu.primary_comp(ctx);
             let jitter_u = rng.normal_f64(0.0, span_u * (0.08 + 0.07 * (trial as f64)));
             let jitter_v = rng.normal_f64(0.0, span_v * (0.08 + 0.07 * (trial as f64)));
-            let init_rot = if trial == 0 && poses[p_ci].placed {
-                poses[p_ci].rot_deg.to_radians()
-            } else {
-                rng.range_f64(0.0, std::f64::consts::TAU)
-            };
-            let base_pt = if trial == 0 && poses[p_ci].placed {
-                Point2D::new(
-                    poses[p_ci].u + jitter_u * 0.4,
-                    poses[p_ci].v + jitter_v * 0.4,
-                )
-            } else {
-                Point2D::new(center.u + jitter_u, center.v + jitter_v)
+            let (base_pt, init_rot) = match *mu {
+                MacroUnit::RigidBlock { block_idx, .. } => {
+                    let blk = &ctx.unlocked_blocks[block_idx];
+                    let pt = if trial == 0 {
+                        Point2D::new(
+                            blk.orig_anchor.u + jitter_u * 0.35,
+                            blk.orig_anchor.v + jitter_v * 0.35,
+                        )
+                    } else {
+                        Point2D::new(center.u + jitter_u, center.v + jitter_v)
+                    };
+                    let rot = if trial == 0 {
+                        blk.orig_rot_deg.to_radians()
+                    } else {
+                        rng.range_f64(0.0, std::f64::consts::TAU)
+                    };
+                    (pt, rot)
+                }
+                _ => {
+                    let p_ci = mu.primary_comp(ctx);
+                    let rot = if let PlacementConstraint::SlideSegment {
+                        rot_deg: Some(sr), ..
+                    } = ctx.comps[p_ci].constraint
+                    {
+                        sr.to_radians()
+                    } else if trial == 0 && poses[p_ci].placed {
+                        poses[p_ci].rot_deg.to_radians()
+                    } else {
+                        rng.range_f64(0.0, std::f64::consts::TAU)
+                    };
+                    let pt = if trial == 0 && poses[p_ci].placed {
+                        Point2D::new(
+                            poses[p_ci].u + jitter_u * 0.4,
+                            poses[p_ci].v + jitter_v * 0.4,
+                        )
+                    } else {
+                        Point2D::new(center.u + jitter_u, center.v + jitter_v)
+                    };
+                    (pt, rot)
+                }
             };
             let clamped = clamp_macro_center(ctx, mu, base_pt);
             mu_u[mi] = clamped.u;
@@ -78,6 +111,7 @@ pub(super) fn analytical_global_stage(
             &mut mu_u,
             &mut mu_v,
             &mut mu_theta,
+            deadline,
         );
 
         // Materialize macro poses from continuous solution & pack sequentially without hard overlaps
@@ -90,6 +124,7 @@ pub(super) fn analytical_global_stage(
             &mu_theta,
             &mut trial_poses,
             &mut trial_geoms,
+            deadline,
             rng,
         );
 
@@ -140,17 +175,48 @@ fn run_nesterov_pin_torque(
     mu_u: &mut [f64],
     mu_v: &mut [f64],
     mu_theta: &mut [f64],
+    deadline: Option<Instant>,
 ) {
     let m_count = macros.len();
     let mut prev_u = mu_u.to_vec();
     let mut prev_v = mu_v.to_vec();
     let mut prev_th = mu_theta.to_vec();
 
+    // True Nesterov lookahead points `y_k = x_k + beta * (x_k - x_{k-1})`.
+    let mut look_u = vec![0.0; m_count];
+    let mut look_v = vec![0.0; m_count];
+    let mut look_th = vec![0.0; m_count];
+
     let mut grad_u = vec![0.0; m_count];
     let mut grad_v = vec![0.0; m_count];
     let mut grad_th = vec![0.0; m_count];
 
-    // Collect fixed obstacle repulsive discs `(center, radius)` on Front
+    let fixed_rot_flags: Vec<bool> = macros
+        .iter()
+        .map(|mu| match *mu {
+            MacroUnit::IcSubsystem { hub_idx: ci, .. } | MacroUnit::Single { comp_idx: ci, .. } => {
+                matches!(
+                    ctx.comps[ci].constraint,
+                    PlacementConstraint::SlideSegment {
+                        rot_deg: Some(_),
+                        ..
+                    }
+                )
+            }
+            MacroUnit::RigidBlock { .. } => false,
+        })
+        .collect();
+
+    // Coarse bin-density grid to relieve macro crowding smoothly across the board
+    let bin_cell = 6.0_f64;
+    let bin_cols = ((ctx.outer_bbox.width() / bin_cell).ceil() as usize).clamp(2, 32);
+    let bin_rows = ((ctx.outer_bbox.height() / bin_cell).ceil() as usize).clamp(2, 32);
+    let bin_w = (ctx.outer_bbox.width() / (bin_cols as f64)).max(1.0);
+    let bin_h = (ctx.outer_bbox.height() / (bin_rows as f64)).max(1.0);
+    let bin_cap = 0.72 * bin_w * bin_h;
+    let mut bin_area = vec![0.0; bin_cols * bin_rows];
+
+    // Collect fixed obstacle repulsive discs `(center, radius)`
     let mut fixed_discs: Vec<(Point2D, f64)> = Vec::new();
     for (ci, cs) in ctx.comps.iter().enumerate() {
         if comp_to_macro[ci].is_none() && fixed_poses[ci].placed {
@@ -172,17 +238,35 @@ fn run_nesterov_pin_torque(
     let mut pin_pts: Vec<(Option<usize>, Point2D, f64, f64)> = Vec::with_capacity(32);
 
     for step in 0..steps {
+        if step % 8 == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let progress = (step as f64) / ((steps - 1).max(1) as f64);
         let momentum = 0.68 * (1.0 - 0.35 * progress);
         let lr_pos = (0.45 * (1.0 - 0.65 * progress)).max(0.08);
         let lr_rot = (0.045 * (1.0 - 0.50 * progress)).max(0.008);
         let density_lambda = 0.12 * (45.0_f64).powf(progress);
 
+        for i in 0..m_count {
+            let cand = Point2D::new(
+                mu_u[i] + momentum * (mu_u[i] - prev_u[i]),
+                mu_v[i] + momentum * (mu_v[i] - prev_v[i]),
+            );
+            let proj = clamp_macro_center(ctx, &macros[i], cand);
+            look_u[i] = proj.u;
+            look_v[i] = proj.v;
+            look_th[i] = if fixed_rot_flags[i] {
+                mu_theta[i]
+            } else {
+                mu_theta[i] + momentum * (mu_theta[i] - prev_th[i])
+            };
+        }
+
         grad_u.fill(0.0);
         grad_v.fill(0.0);
         grad_th.fill(0.0);
 
-        // 1. Weighted-Average (WA) smooth wirelength gradient + exact rotational pin torque!
+        // 1. Weighted-Average (WA) smooth wirelength gradient + exact rotational pin torque at lookahead `y_k`!
         for net in &ctx.nets {
             if net.pads.len() > 24 {
                 continue;
@@ -195,13 +279,8 @@ fn run_nesterov_pin_torque(
 
             for &(ci, pi) in &net.pads {
                 if let Some(mi) = comp_to_macro[ci] {
-                    // Use primary component pad offset when `ci` is the primary IC; satellites sit near center
-                    let p_ci = macros[mi].primary_comp(ctx);
-                    let (du, dv) = if ci == p_ci {
-                        let &(lx, ly) = ctx.comps[ci].local_pads.get(pi).unwrap_or(&(0.0, 0.0));
-                        let (s, c) = mu_theta[mi].sin_cos();
-                        (lx * c + ly * s, lx * s - ly * c)
-                    } else if let MacroUnit::RigidBlock { block_idx, .. } = macros[mi] {
+                    // Check `RigidBlock` BEFORE `ci == p_ci` so ALL block members transform around `orig_anchor`!
+                    let (du, dv) = if let MacroUnit::RigidBlock { block_idx, .. } = macros[mi] {
                         let blk = &ctx.unlocked_blocks[block_idx];
                         let orig_pt = fixed_geoms[ci]
                             .pad_centers
@@ -210,13 +289,24 @@ fn run_nesterov_pin_torque(
                             .unwrap_or_else(|| Point2D::new(fixed_poses[ci].u, fixed_poses[ci].v));
                         let rel_x = orig_pt.u - blk.orig_anchor.u;
                         let rel_y = orig_pt.v - blk.orig_anchor.v;
-                        let dth = mu_theta[mi] - blk.orig_rot_deg.to_radians();
+                        let dth = look_th[mi] - blk.orig_rot_deg.to_radians();
                         let (s, c) = dth.sin_cos();
                         (rel_x * c - rel_y * s, rel_x * s + rel_y * c)
+                    } else if ci == macros[mi].primary_comp(ctx) {
+                        let &(lx, ly) = ctx.comps[ci].local_pads.get(pi).unwrap_or(&(0.0, 0.0));
+                        let ly_eff = if fixed_poses[ci].side == ComponentSide::Back {
+                            -ly
+                        } else {
+                            ly
+                        };
+                        let (s, c) = look_th[mi].sin_cos();
+                        // Matches `Placement::local_to_board` (KiCad -Y inverted to +V):
+                        // dx = lx*cos + ly_eff*sin, dy = lx*sin - ly_eff*cos
+                        (lx * c + ly_eff * s, lx * s - ly_eff * c)
                     } else {
                         (0.0, 0.0)
                     };
-                    let pt = Point2D::new(mu_u[mi] + du, mu_v[mi] + dv);
+                    let pt = Point2D::new(look_u[mi] + du, look_v[mi] + dv);
                     min_u = min_u.min(pt.u);
                     max_u = max_u.max(pt.u);
                     min_v = min_v.min(pt.v);
@@ -302,18 +392,34 @@ fn run_nesterov_pin_torque(
                 let gv = w_net * d_wa_dv;
                 grad_u[mi] += gu;
                 grad_v[mi] += gv;
-                // Exact 2D torque: d(u)/d(theta) = -dv, d(v)/d(theta) = +du
-                grad_th[mi] += -dv * gu + du * gv;
+                if !fixed_rot_flags[mi] {
+                    // Exact 2D torque: d(u)/d(theta) = -dv, d(v)/d(theta) = +du
+                    grad_th[mi] += -dv * gu + du * gv;
+                }
             }
         }
 
-        // 2. Smooth macro-to-macro and macro-to-fixed repulsive density gradient
+        // 2. Smooth macro-to-macro, macro-to-fixed, and bin-density repulsive gradient
+        bin_area.fill(0.0);
+        for &(fp, fr) in &fixed_discs {
+            let ix = (((fp.u - ctx.outer_bbox.u0) / bin_w).floor() as isize)
+                .clamp(0, bin_cols as isize - 1) as usize;
+            let iy = (((fp.v - ctx.outer_bbox.v0) / bin_h).floor() as isize)
+                .clamp(0, bin_rows as isize - 1) as usize;
+            bin_area[iy * bin_cols + ix] += std::f64::consts::PI * fr * fr;
+        }
         for i in 0..m_count {
             let ri = macros[i].approx_radius();
+            let ix = (((look_u[i] - ctx.outer_bbox.u0) / bin_w).floor() as isize)
+                .clamp(0, bin_cols as isize - 1) as usize;
+            let iy = (((look_v[i] - ctx.outer_bbox.v0) / bin_h).floor() as isize)
+                .clamp(0, bin_rows as isize - 1) as usize;
+            bin_area[iy * bin_cols + ix] += std::f64::consts::PI * ri * ri;
+
             for j in (i + 1)..m_count {
                 let r_sum = ri + macros[j].approx_radius() + 0.35;
-                let du = mu_u[i] - mu_u[j];
-                let dv = mu_v[i] - mu_v[j];
+                let du = look_u[i] - look_u[j];
+                let dv = look_v[i] - look_v[j];
                 let d = du.hypot(dv);
                 if d < r_sum {
                     let overlap = r_sum - d;
@@ -332,8 +438,8 @@ fn run_nesterov_pin_torque(
             }
             for &(fp, fr) in &fixed_discs {
                 let r_sum = ri + fr + 0.35;
-                let du = mu_u[i] - fp.u;
-                let dv = mu_v[i] - fp.v;
+                let du = look_u[i] - fp.u;
+                let dv = look_v[i] - fp.v;
                 let d = du.hypot(dv);
                 if d < r_sum {
                     let overlap = r_sum - d;
@@ -349,28 +455,60 @@ fn run_nesterov_pin_torque(
             }
         }
 
-        // 3. Nesterov momentum step + manifold projection
+        // Bin-density gradient pushes macros from over-filled bins toward lower-density neighbors
+        let bin_weight = (0.04 * density_lambda / bin_cap).min(0.6);
         for i in 0..m_count {
-            let vel_u = mu_u[i] - prev_u[i];
-            let vel_v = mu_v[i] - prev_v[i];
-            let vel_th = mu_theta[i] - prev_th[i];
+            let ix = (((look_u[i] - ctx.outer_bbox.u0) / bin_w).floor() as isize)
+                .clamp(0, bin_cols as isize - 1) as usize;
+            let iy = (((look_v[i] - ctx.outer_bbox.v0) / bin_h).floor() as isize)
+                .clamp(0, bin_rows as isize - 1) as usize;
+            let cur_over = (bin_area[iy * bin_cols + ix] - bin_cap).max(0.0);
+            if cur_over <= 0.0 {
+                continue;
+            }
+            let left = if ix > 0 {
+                bin_area[iy * bin_cols + (ix - 1)]
+            } else {
+                bin_area[iy * bin_cols + ix]
+            };
+            let right = if ix + 1 < bin_cols {
+                bin_area[iy * bin_cols + (ix + 1)]
+            } else {
+                bin_area[iy * bin_cols + ix]
+            };
+            let down = if iy > 0 {
+                bin_area[(iy - 1) * bin_cols + ix]
+            } else {
+                bin_area[iy * bin_cols + ix]
+            };
+            let up = if iy + 1 < bin_rows {
+                bin_area[(iy + 1) * bin_cols + ix]
+            } else {
+                bin_area[iy * bin_cols + ix]
+            };
+            grad_u[i] += bin_weight * (right - left);
+            grad_v[i] += bin_weight * (up - down);
+        }
 
+        // 3. True Nesterov accelerated gradient update: x_{k+1} = proj(y_k - lr * grad(y_k))
+        for i in 0..m_count {
             prev_u[i] = mu_u[i];
             prev_v[i] = mu_v[i];
             prev_th[i] = mu_theta[i];
 
             let step_u = (lr_pos * grad_u[i]).clamp(-3.5, 3.5);
             let step_v = (lr_pos * grad_v[i]).clamp(-3.5, 3.5);
-            let step_th = (lr_rot * grad_th[i]).clamp(-0.35, 0.35);
+            let step_th = if fixed_rot_flags[i] {
+                0.0
+            } else {
+                (lr_rot * grad_th[i]).clamp(-0.35, 0.35)
+            };
 
-            let cand = Point2D::new(
-                mu_u[i] + momentum * vel_u - step_u,
-                mu_v[i] + momentum * vel_v - step_v,
-            );
+            let cand = Point2D::new(look_u[i] - step_u, look_v[i] - step_v);
             let proj = clamp_macro_center(ctx, &macros[i], cand);
             mu_u[i] = proj.u;
             mu_v[i] = proj.v;
-            mu_theta[i] = mu_theta[i] + momentum * vel_th - step_th;
+            mu_theta[i] = look_th[i] - step_th;
         }
     }
 }
@@ -385,6 +523,7 @@ fn materialize_analytical_solution(
     mu_theta: &[f64],
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
+    deadline: Option<Instant>,
     rng: &mut DeterministicRng,
 ) {
     // Mark all movable components unplaced before sequential collision-free unpacking around analytical hints
@@ -441,16 +580,16 @@ fn materialize_analytical_solution(
                 }
                 for pt in cands {
                     for &drot in &cardinal_rots {
-                        apply_block_pose(ctx, blk, pt, drot, poses, geoms);
+                        let clamped = apply_block_pose(ctx, blk, pt, drot, poses, geoms);
                         let c = ctx.local_cost(index, None, &members, poses, geoms)
-                            + 0.25 * pt.dist(hint_pt);
+                            + 0.25 * clamped.dist(hint_pt);
                         if best_state.as_ref().is_none_or(|b| c < b.0) {
-                            best_state = Some((c, pt, drot));
+                            best_state = Some((c, clamped, drot));
                         }
                     }
                 }
                 if let Some((_, bpt, bdrot)) = best_state {
-                    apply_block_pose(ctx, blk, bpt, bdrot, poses, geoms);
+                    let _ = apply_block_pose(ctx, blk, bpt, bdrot, poses, geoms);
                 }
             }
             MacroUnit::IcSubsystem { hub_idx, .. }
@@ -463,59 +602,81 @@ fn materialize_analytical_solution(
         }
     }
 
-    // Coordinate-descent orientation pass over placed multi-pin ICs (now that all peers are placed!)
-    // so paired bus ICs settle into zero-crossing facing orientations before decoupling caps pack!
+    // Coordinate-descent orientation pass over placed multi-pin ICs & RigidBlocks (now that all
+    // peers are placed!) so paired bus ICs & blocks settle into zero-crossing facing orientations!
     for _pass in 0..2 {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         for &mi in &order {
-            let (MacroUnit::IcSubsystem { hub_idx: idx, .. }
-            | MacroUnit::Single { comp_idx: idx, .. }) = &macros[mi]
-            else {
-                continue;
-            };
-            let idx = *idx;
-            if ctx.comps[idx].pad_count < 4
-                || matches!(
-                    ctx.comps[idx].constraint,
-                    PlacementConstraint::SlideSegment {
-                        rot_deg: Some(_),
-                        ..
+            match &macros[mi] {
+                MacroUnit::RigidBlock { block_idx, .. } => {
+                    let blk = &ctx.unlocked_blocks[*block_idx];
+                    let Some((cur_anc, cur_drot)) = ctx.block_pose_from_members(*block_idx, poses)
+                    else {
+                        continue;
+                    };
+                    let members: Vec<usize> = blk.members.iter().map(|m| m.0).collect();
+                    let mut best_drot = cur_drot;
+                    let mut best_c = ctx.local_cost(index, None, &members, poses, geoms);
+                    for &drot in &cardinal_rots {
+                        let _ = apply_block_pose(ctx, blk, cur_anc, drot, poses, geoms);
+                        let c = ctx.local_cost(index, None, &members, poses, geoms);
+                        if c + 1e-6 < best_c {
+                            best_c = c;
+                            best_drot = drot;
+                        }
                     }
-                )
-            {
-                continue;
-            }
-            let cur_p = poses[idx];
-            let mut best_rot = cur_p.rot_deg;
-            let mut best_c = ctx.local_cost(index, None, &[idx], poses, geoms);
-            for &rot in &cardinal_rots {
-                let cand = ctx.clamp_pose(
-                    idx,
-                    CompPose {
-                        rot_deg: rot,
-                        ..cur_p
-                    },
-                );
-                poses[idx] = cand;
-                geoms[idx] = ctx.compute_geom(idx, cand);
-                let c = ctx.local_cost(index, None, &[idx], poses, geoms);
-                if c + 1e-6 < best_c {
-                    best_c = c;
-                    best_rot = rot;
+                    let _ = apply_block_pose(ctx, blk, cur_anc, best_drot, poses, geoms);
+                }
+                MacroUnit::IcSubsystem { hub_idx: idx, .. }
+                | MacroUnit::Single { comp_idx: idx, .. } => {
+                    let idx = *idx;
+                    if ctx.comps[idx].pad_count < 4
+                        || matches!(
+                            ctx.comps[idx].constraint,
+                            PlacementConstraint::SlideSegment {
+                                rot_deg: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        continue;
+                    }
+                    let cur_p = poses[idx];
+                    let mut best_rot = cur_p.rot_deg;
+                    let mut best_c = ctx.local_cost(index, None, &[idx], poses, geoms);
+                    for &rot in &cardinal_rots {
+                        let cand = ctx.clamp_pose(
+                            idx,
+                            CompPose {
+                                rot_deg: rot,
+                                ..cur_p
+                            },
+                        );
+                        poses[idx] = cand;
+                        geoms[idx] = ctx.compute_geom(idx, cand);
+                        let c = ctx.local_cost(index, None, &[idx], poses, geoms);
+                        if c + 1e-6 < best_c {
+                            best_c = c;
+                            best_rot = rot;
+                        }
+                    }
+                    let chosen = ctx.clamp_pose(
+                        idx,
+                        CompPose {
+                            rot_deg: best_rot,
+                            ..cur_p
+                        },
+                    );
+                    poses[idx] = chosen;
+                    geoms[idx] = ctx.compute_geom(idx, chosen);
                 }
             }
-            let chosen = ctx.clamp_pose(
-                idx,
-                CompPose {
-                    rot_deg: best_rot,
-                    ..cur_p
-                },
-            );
-            poses[idx] = chosen;
-            geoms[idx] = ctx.compute_geom(idx, chosen);
         }
     }
 
-    // Finally unpack satellite decoupling capacitors around their oriented hub ICs!
+    // Finally unpack satellite decoupling capacitors & dedicated passives around their oriented hub ICs!
     for &mi in &order {
         if let MacroUnit::IcSubsystem {
             hub_idx,
@@ -523,7 +684,7 @@ fn materialize_analytical_solution(
             ..
         } = &macros[mi]
         {
-            place_satellites_around_hub(ctx, *hub_idx, satellites, poses, geoms, rng);
+            place_satellites_around_hub(ctx, *hub_idx, satellites, poses, geoms, deadline, rng);
         }
     }
 }

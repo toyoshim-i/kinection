@@ -110,6 +110,14 @@ pub(super) fn run_simulated_annealing(
             MacroUnit::Single { .. } => None,
         })
         .collect();
+    let rigid_block_macros: Vec<usize> = macros
+        .iter()
+        .enumerate()
+        .filter_map(|(mi, m)| match m {
+            MacroUnit::RigidBlock { .. } => Some(mi),
+            _ => None,
+        })
+        .collect();
 
     let t_start = 85.0_f64;
     let t_end = 0.08_f64;
@@ -137,17 +145,26 @@ pub(super) fn run_simulated_annealing(
         let step_sigma = (board_span * 0.30 * (1.0 - progress).powi(2)).max(0.18);
         let op_roll = rng.next_f64();
 
-        // Operator 0: Compound Macro / RigidBlock move (active across early/mid SA or whenever RigidBlocks exist)
-        let allow_macro_op = !compound_macros.is_empty()
-            && (progress < 0.65 || !ctx.unlocked_blocks.is_empty())
-            && (single_movable.is_empty() || op_roll < 0.16);
+        // Operator 0: Compound Macro / RigidBlock move
+        // (`IcSubsystem` active in early/mid SA; `RigidBlock` active across the full schedule!)
+        let active_macro_pool: &[usize] = if progress < 0.65 {
+            &compound_macros
+        } else {
+            &rigid_block_macros
+        };
+        let allow_macro_op =
+            !active_macro_pool.is_empty() && (single_movable.is_empty() || op_roll < 0.16);
         if allow_macro_op {
-            let mi = compound_macros[rng.range_usize(compound_macros.len())];
+            let mi = active_macro_pool[rng.range_usize(active_macro_pool.len())];
             let members = macros[mi].member_indices(ctx);
             let saved: Vec<(usize, CompPose, CompGeomCache)> = members
                 .iter()
                 .map(|&ci| (ci, poses[ci], geoms[ci].clone()))
                 .collect();
+            let old_rudy: f64 = members
+                .iter()
+                .map(|&ci| rudy.sample_bbox_penalty(geoms[ci].true_bbox))
+                .sum();
             let old_local = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
 
             let mut block_backup: Option<(usize, (Point2D, f64))> = None;
@@ -156,7 +173,7 @@ pub(super) fn run_simulated_annealing(
                     let bi = *block_idx;
                     let (old_anc, old_drot) = block_states[bi];
                     block_backup = Some((bi, (old_anc, old_drot)));
-                    let (new_anc, new_drot) = if rng.next_f64() < 0.35 {
+                    let (cand_anc, new_drot) = if rng.next_f64() < 0.35 {
                         let drot = normalize_angle_deg(
                             old_drot + 90.0 * ((1 + rng.range_usize(3)) as f64),
                         );
@@ -166,15 +183,15 @@ pub(super) fn run_simulated_annealing(
                         let dv = rng.normal_f64(0.0, step_sigma);
                         (Point2D::new(old_anc.u + du, old_anc.v + dv), old_drot)
                     };
-                    block_states[bi] = (new_anc, new_drot);
-                    apply_block_pose(
+                    let clamped_anc = apply_block_pose(
                         ctx,
                         &ctx.unlocked_blocks[bi],
-                        new_anc,
+                        cand_anc,
                         new_drot,
                         poses,
                         geoms,
                     );
+                    block_states[bi] = (clamped_anc, new_drot);
                 }
                 MacroUnit::IcSubsystem {
                     hub_idx,
@@ -214,10 +231,14 @@ pub(super) fn run_simulated_annealing(
                 }
             }
 
+            let new_rudy: f64 = members
+                .iter()
+                .map(|&ci| rudy.sample_bbox_penalty(geoms[ci].true_bbox))
+                .sum();
             let new_local = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
             let new_cost = cur_cost + new_local - old_local;
-            let delta = new_cost - cur_cost;
-            if delta <= 0.0 || rng.next_f64() < (-delta / temp).exp() {
+            let eff_delta = (new_cost - cur_cost) + (new_rudy - old_rudy);
+            if eff_delta <= 0.0 || rng.next_f64() < (-eff_delta / temp).exp() {
                 cur_cost = new_cost;
                 if new_cost < *best_cost {
                     *best_cost = new_cost;
@@ -664,6 +685,7 @@ pub(super) fn greedy_zero_temp_polish(
     index: &CompIndex,
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
+    block_states: &mut [(Point2D, f64)],
     deadline: Option<Instant>,
     progress: bool,
 ) {
@@ -699,17 +721,79 @@ pub(super) fn greedy_zero_temp_polish(
                 viol_sum_before += c;
             }
         }
+        for blk in &ctx.unlocked_blocks {
+            let members: Vec<usize> = blk.members.iter().map(|m| m.0).collect();
+            let c = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
+            if c >= 10_000.0 {
+                violating += 1;
+                viol_sum_before += c;
+            }
+        }
         if pass >= 3 && violating == 0 {
             break;
         }
         if progress {
             eprintln!(
-                "place-auto: polish pass {}/8 ({} movable part(s) in violation)",
+                "place-auto: polish pass {}/8 ({} movable unit(s) in violation)",
                 pass + 1,
                 violating
             );
         }
         let mut improved_any = false;
+
+        // Polish unlocked RigidBlocks rigidly so block courtyards & internal copper legalize cleanly!
+        for (bi, blk) in ctx.unlocked_blocks.iter().enumerate() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return;
+            }
+            let members: Vec<usize> = blk.members.iter().map(|m| m.0).collect();
+            let (orig_anc, orig_drot) = block_states[bi];
+            let mut best_anc = orig_anc;
+            let mut best_drot = orig_drot;
+            let mut best_local = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
+            let blk_violation = best_local >= 10_000.0;
+            let radii: &[f64] = if blk_violation {
+                &[8.0, 5.0, 3.0, 1.5, 0.8, 0.4]
+            } else {
+                &[1.5, 0.8, 0.4, 0.2]
+            };
+            for &r in radii {
+                for &(du, dv) in &dirs {
+                    let cand_anc = Point2D::new(best_anc.u + du * r, best_anc.v + dv * r);
+                    let clamped = apply_block_pose(ctx, blk, cand_anc, best_drot, poses, geoms);
+                    for &ci in &members {
+                        spatial.insert_or_update(ci, geoms[ci].query_bbox);
+                    }
+                    let c = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
+                    if c + 1e-6 < best_local {
+                        best_local = c;
+                        best_anc = clamped;
+                        improved_any = true;
+                    }
+                }
+            }
+            for &drot in &cardinal_rots {
+                if (drot - best_drot).abs() < 1e-3 {
+                    continue;
+                }
+                let clamped = apply_block_pose(ctx, blk, best_anc, drot, poses, geoms);
+                for &ci in &members {
+                    spatial.insert_or_update(ci, geoms[ci].query_bbox);
+                }
+                let c = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
+                if c + 1e-6 < best_local {
+                    best_local = c;
+                    best_anc = clamped;
+                    best_drot = drot;
+                    improved_any = true;
+                }
+            }
+            let final_anc = apply_block_pose(ctx, blk, best_anc, best_drot, poses, geoms);
+            for &ci in &members {
+                spatial.insert_or_update(ci, geoms[ci].query_bbox);
+            }
+            block_states[bi] = (final_anc, best_drot);
+        }
 
         for &idx in &single_movable {
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -844,6 +928,13 @@ pub(super) fn greedy_zero_temp_polish(
             let mut viol_sum_after = 0.0;
             for &i in &single_movable {
                 let c = ctx.local_cost(index, Some(&spatial), &[i], poses, geoms);
+                if c >= 10_000.0 {
+                    viol_sum_after += c;
+                }
+            }
+            for blk in &ctx.unlocked_blocks {
+                let members: Vec<usize> = blk.members.iter().map(|m| m.0).collect();
+                let c = ctx.local_cost(index, Some(&spatial), &members, poses, geoms);
                 if c >= 10_000.0 {
                     viol_sum_after += c;
                 }

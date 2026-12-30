@@ -73,6 +73,7 @@ struct PlacedObstacle {
     has_thru_hole: bool,
     poly: Vec<Point2D>,
     bbox: Rect2D,
+    opp_polys: Vec<(Rect2D, Vec<Point2D>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +81,7 @@ struct BridgeGeom {
     start: Point2D,
     end: Point2D,
     dist: f64,
+    normal: (f64, f64),
     facing_half_span: f64,
     ext_a: f64,
     ext_b: f64,
@@ -97,9 +99,10 @@ fn closest_bridge_between_segments(
             start: mid,
             end: mid,
             dist: 0.0,
+            normal: (1.0, 0.0),
             facing_half_span: 0.0,
-            ext_a: 0.0,
-            ext_b: 0.0,
+            ext_a: 0.25,
+            ext_b: 0.25,
         };
     }
 
@@ -123,10 +126,17 @@ fn closest_bridge_between_segments(
                 let s_mid = 0.5 * (ov_lo + ov_hi);
                 let pa = Point2D::new(a0.u + dir_u * s_mid, a0.v + dir_v * s_mid);
                 let (pb, _) = pa.project_onto_segment(b0, b1);
+                let dist = pa.dist(pb);
+                let normal = if dist > 1e-6 {
+                    ((pb.u - pa.u) / dist, (pb.v - pa.v) / dist)
+                } else {
+                    (-dir_v, dir_u)
+                };
                 return BridgeGeom {
                     start: pa,
                     end: pb,
-                    dist: pa.dist(pb),
+                    dist,
+                    normal,
                     facing_half_span: 0.5 * (ov_hi - ov_lo),
                     ext_a: 0.25,
                     ext_b: 0.25,
@@ -148,10 +158,19 @@ fn closest_bridge_between_segments(
             best = (pa, pb, d);
         }
     }
+    let normal = if best.2 > 1e-6 {
+        (
+            (best.1.u - best.0.u) / best.2,
+            (best.1.v - best.0.v) / best.2,
+        )
+    } else {
+        (1.0, 0.0)
+    };
     BridgeGeom {
         start: best.0,
         end: best.1,
         dist: best.2,
+        normal,
         facing_half_span: 0.0,
         ext_a: 0.25,
         ext_b: 0.25,
@@ -202,20 +221,32 @@ fn closest_bridge_between_polygons(poly_a: &[Point2D], poly_b: &[Point2D]) -> Op
         }
     }
     if let Some(mut b) = best {
-        if b.dist > 1e-6 {
-            let n_u = (b.end.u - b.start.u) / b.dist;
-            let n_v = (b.end.v - b.start.v) / b.dist;
-            b.ext_a = if poly_a.len() >= 3 {
-                polygon_half_depth_along(poly_a, b.start, (-n_u, -n_v))
+        let (n_u, n_v) = if b.dist > 1e-6 {
+            (
+                (b.end.u - b.start.u) / b.dist,
+                (b.end.v - b.start.v) / b.dist,
+            )
+        } else {
+            let ca = Rect2D::from_points(poly_a).map_or(b.start, Rect2D::center);
+            let cb = Rect2D::from_points(poly_b).map_or(b.end, Rect2D::center);
+            let d = ca.dist(cb);
+            if d > 1e-6 {
+                ((cb.u - ca.u) / d, (cb.v - ca.v) / d)
             } else {
-                0.05
-            };
-            b.ext_b = if poly_b.len() >= 3 {
-                polygon_half_depth_along(poly_b, b.end, (n_u, n_v))
-            } else {
-                0.05
-            };
-        }
+                b.normal
+            }
+        };
+        b.normal = (n_u, n_v);
+        b.ext_a = if poly_a.len() >= 3 {
+            polygon_half_depth_along(poly_a, b.start, (-n_u, -n_v))
+        } else {
+            0.05
+        };
+        b.ext_b = if poly_b.len() >= 3 {
+            polygon_half_depth_along(poly_b, b.end, (n_u, n_v))
+        } else {
+            0.05
+        };
         Some(b)
     } else {
         None
@@ -258,18 +289,17 @@ fn mst_edge_crosses_cut(
         return false;
     }
 
-    if segments_intersect(edge.a, edge.b, bridge.start, bridge.end) {
+    if bridge.dist > 1e-6 && segments_intersect(edge.a, edge.b, bridge.start, bridge.end) {
         return true;
     }
 
     let len = bridge.dist;
-    if len <= 1e-6 {
+    let (n_u, n_v) = bridge.normal;
+    if n_u.hypot(n_v) <= 1e-6 {
         return false;
     }
 
     let mid = bridge.start.lerp(bridge.end, 0.5);
-    let n_u = (bridge.end.u - bridge.start.u) / len;
-    let n_v = (bridge.end.v - bridge.start.v) / len;
     let t_u = -n_v;
     let t_v = n_u;
 
@@ -289,13 +319,42 @@ fn mst_edge_crosses_cut(
         return false;
     }
 
+    // Determine whether this chord starts/ends on one of the two bounding obstacles.
+    // For incident chords, restrict inward extension to facing-side pads (<= 1.0 mm inset) so
+    // pins exiting the opposite face of an IC are NOT falsely counted in this cut.
+    let inc_a = edge.comp_a == between.0 || edge.comp_b == between.0;
+    let inc_b = edge.comp_a == between.1 || edge.comp_b == between.1;
+    let eff_ext_a = if inc_a {
+        bridge.ext_a.min(1.0)
+    } else {
+        bridge.ext_a
+    };
+    let eff_ext_b = if inc_b {
+        bridge.ext_b.min(1.0)
+    } else {
+        bridge.ext_b
+    };
+
+    if inc_a {
+        let w_pad = if edge.comp_a == between.0 { w0 } else { w1 };
+        if w_pad < -0.5 * len - eff_ext_a - 1e-4 {
+            return false;
+        }
+    }
+    if inc_b {
+        let w_pad = if edge.comp_a == between.1 { w0 } else { w1 };
+        if w_pad > 0.5 * len + eff_ext_b + 1e-4 {
+            return false;
+        }
+    }
+
     let demand_start = Point2D::new(
-        bridge.start.u - n_u * bridge.ext_a,
-        bridge.start.v - n_v * bridge.ext_a,
+        bridge.start.u - n_u * eff_ext_a,
+        bridge.start.v - n_v * eff_ext_a,
     );
     let demand_end = Point2D::new(
-        bridge.end.u + n_u * bridge.ext_b,
-        bridge.end.v + n_v * bridge.ext_b,
+        bridge.end.u + n_u * eff_ext_b,
+        bridge.end.v + n_v * eff_ext_b,
     );
     if segments_intersect(edge.a, edge.b, demand_start, demand_end) {
         return true;
@@ -305,7 +364,9 @@ fn mst_edge_crosses_cut(
     let ov_s0 = s_lo.max(-half_s);
     let ov_s1 = s_hi.min(half_s);
     let crosses_center = s0 * s1 <= 0.0;
-    let enters_channel = ov_s1 - ov_s0 >= 0.25;
+    // Non-incident pass-through chords must actually cross the channel centerline (`s = 0`).
+    // Incident pads on the facing edge may enter and exit one end of the channel.
+    let enters_channel = (inc_a || inc_b) && (ov_s1 - ov_s0 >= 0.25);
     if !crosses_center && !enters_channel {
         return false;
     }
@@ -318,7 +379,7 @@ fn mst_edge_crosses_cut(
         0.5 * (w0 + w1)
     };
 
-    w_eval >= -0.5 * len - bridge.ext_a && w_eval <= 0.5 * len + bridge.ext_b
+    w_eval >= -0.5 * len - eff_ext_a && w_eval <= 0.5 * len + eff_ext_b
 }
 
 fn collect_placed_pads_for_net(net_def: &NetDef, all_world_pads: &[WorldPad]) -> Vec<WorldPad> {
@@ -362,9 +423,12 @@ fn pad_layer_mask(board: &BoardState, pad: &WorldPad) -> u8 {
 
 fn compute_layer_capacities(
     board: &BoardState,
+    all_world_pads: &[WorldPad],
     cut_start: Point2D,
     cut_end: Point2D,
     clearance_span_mm: f64,
+    skip_comps: (Option<&str>, Option<&str>),
+    crossing_nets: &BTreeSet<String>,
 ) -> (BTreeMap<String, usize>, usize) {
     let default_width = board
         .rules
@@ -378,7 +442,14 @@ fn compute_layer_capacities(
         .max(board.rules.min_clearance_mm);
     let pitch = (default_width + default_clearance).max(0.05);
 
-    let cut_mid = cut_start.lerp(cut_end, 0.5);
+    if clearance_span_mm <= 1e-6 {
+        let mut per_layer = BTreeMap::new();
+        for layer in &board.stackup.copper_layers {
+            per_layer.insert(layer.clone(), 0);
+        }
+        return (per_layer, 0);
+    }
+
     let cut_len = clearance_span_mm.max(1e-6);
     let dir_u = (cut_end.u - cut_start.u) / cut_len;
     let dir_v = (cut_end.v - cut_start.v) / cut_len;
@@ -387,32 +458,78 @@ fn compute_layer_capacities(
     let mut total = 0usize;
 
     for layer in &board.stackup.copper_layers {
-        let blocked_by_keepout = board.keepouts.iter().any(|ko| {
+        let mut intervals: Vec<(f64, f64)> = Vec::new();
+
+        // 1. Keepout intervals along the cut (respecting `allow_nets` when crossing nets are known)
+        for ko in &board.keepouts {
             if !ko.forbid_tracks || !ko.applies_to_layer(layer) || ko.polygon.len() < 3 {
-                return false;
+                continue;
             }
-            if point_in_polygon(cut_mid, &ko.polygon)
-                || point_strictly_in_polygon(cut_start.lerp(cut_end, 0.25), &ko.polygon, 1e-4)
-                || point_strictly_in_polygon(cut_start.lerp(cut_end, 0.75), &ko.polygon, 1e-4)
+            if !ko.allow_nets.is_empty()
+                && !crossing_nets.is_empty()
+                && crossing_nets
+                    .iter()
+                    .all(|n| ko.allow_nets.iter().any(|a| a == n))
             {
-                return true;
+                continue;
             }
+            // Collect all crossing parameters `t` in [0, 1] along `cut_start -> cut_end`.
+            let mut ts = vec![0.0_f64, 1.0_f64];
             for i in 0..ko.polygon.len() {
                 let e0 = ko.polygon[i];
                 let e1 = ko.polygon[(i + 1) % ko.polygon.len()];
-                if segments_properly_cross(cut_start, cut_end, e0, e1, 1e-5) {
-                    return true;
+                if segments_intersect(cut_start, cut_end, e0, e1) {
+                    let pt = line_intersection_or_proj(e0, e1, cut_start, cut_end);
+                    let t = (((pt.u - cut_start.u) * dir_u + (pt.v - cut_start.v) * dir_v)
+                        / cut_len)
+                        .clamp(0.0, 1.0);
+                    ts.push(t);
                 }
             }
-            false
-        });
-
-        if blocked_by_keepout {
-            per_layer.insert(layer.clone(), 0);
-            continue;
+            ts.sort_by(|a, b| a.total_cmp(b));
+            for win in ts.windows(2) {
+                if win[1] - win[0] <= 1e-6 {
+                    continue;
+                }
+                let mid = cut_start.lerp(cut_end, 0.5 * (win[0] + win[1]));
+                if point_in_polygon(mid, &ko.polygon) {
+                    intervals.push((win[0] * clearance_span_mm, win[1] * clearance_span_mm));
+                }
+            }
         }
 
-        let mut intervals: Vec<(f64, f64)> = Vec::new();
+        // 2. Copper pads from third-party components (e.g., B.Cu SMD under an F.Cu gap or THT pads)
+        for pad in all_world_pads {
+            if skip_comps.0 == Some(pad.component_path.as_str())
+                || skip_comps.1 == Some(pad.component_path.as_str())
+                || !pad.copper_layers.contains(layer)
+            {
+                continue;
+            }
+            let pad_clr = pad
+                .net
+                .as_deref()
+                .and_then(|n| board.find_net(n))
+                .map_or(default_clearance, |n| board.rules.effective_clearance(n));
+            if pad.dist_to_segment(cut_start, cut_end) <= pad_clr + 1e-4 {
+                let (ew, eh) = pad.effective_size();
+                let rad = pad.angle_deg.to_radians();
+                let (s, c) = rad.sin_cos();
+                let proj_u = (c * dir_u + s * dir_v).abs();
+                let proj_v = (-s * dir_u + c * dir_v).abs();
+                let half_occ = 0.5 * (ew * proj_u + eh * proj_v) + pad_clr;
+                let sample = pad.center.project_onto_segment(cut_start, cut_end).0;
+                let pos = ((sample.u - cut_start.u) * dir_u + (sample.v - cut_start.v) * dir_v)
+                    .clamp(0.0, clearance_span_mm);
+                let lo = (pos - half_occ).max(0.0);
+                let hi = (pos + half_occ).min(clearance_span_mm);
+                if hi > lo {
+                    intervals.push((lo, hi));
+                }
+            }
+        }
+
+        // 3. Existing tracks on this layer
         for seg in &board.tracks {
             if &seg.layer != layer {
                 continue;
@@ -448,6 +565,7 @@ fn compute_layer_capacities(
             }
         }
 
+        // 4. Existing vias spanning this layer
         for via in &board.vias {
             if !board.via_spans_layer(via, layer) {
                 continue;
@@ -568,12 +686,21 @@ fn discover_cdt_adjacent_pairs(
     let mut builder = CdtBuilder::new();
 
     for (ci, comp) in comp_obs.iter().enumerate() {
-        if comp.side != side && !comp.has_thru_hole {
-            continue;
+        if comp.side == side {
+            let tag = (sites.len() + 1) as u32;
+            sites.push(CutSiteId::Comp(ci));
+            add_subdivided_polygon_to_cdt(&mut builder, &comp.poly, tag, 2.8);
+        } else if !comp.opp_polys.is_empty() {
+            let tag = (sites.len() + 1) as u32;
+            sites.push(CutSiteId::Comp(ci));
+            for (_, op) in &comp.opp_polys {
+                add_subdivided_polygon_to_cdt(&mut builder, op, tag, 2.8);
+            }
+        } else if comp.has_thru_hole {
+            let tag = (sites.len() + 1) as u32;
+            sites.push(CutSiteId::Comp(ci));
+            add_subdivided_polygon_to_cdt(&mut builder, &comp.poly, tag, 2.8);
         }
-        let tag = (sites.len() + 1) as u32;
-        sites.push(CutSiteId::Comp(ci));
-        add_subdivided_polygon_to_cdt(&mut builder, &comp.poly, tag, 2.8);
     }
 
     if sites.is_empty() {
@@ -621,6 +748,19 @@ fn discover_cdt_adjacent_pairs(
 
     for portal in &mesh.portals {
         if portal.constrained {
+            continue;
+        }
+        let p0 = mesh.vertices[portal.v0].pt;
+        let p1 = mesh.vertices[portal.v1].pt;
+        let mid = p0.lerp(p1, 0.5);
+        // Reject exterior air portals outside concave board outlines or across internal cutouts.
+        if outer_poly.len() >= 3 && !point_in_polygon(mid, outer_poly) {
+            continue;
+        }
+        if cutout_polys
+            .iter()
+            .any(|c| c.len() >= 3 && point_strictly_in_polygon(mid, c, 1e-4))
+        {
             continue;
         }
         let tags_0 = &mesh.vertices[portal.v0].tags;
@@ -688,6 +828,156 @@ fn count_mst_crossings(edges: &[UnroutedMstEdge]) -> (usize, Vec<usize>) {
     (total, per_edge)
 }
 
+fn refdes_alpha_prefix(refdes: &str) -> String {
+    refdes
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn is_fixed_function_token(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let tail = upper.rsplit('.').next().unwrap_or(&upper);
+    let tokens: Vec<&str> = tail
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if matches!(
+        tail,
+        "GND"
+            | "AGND"
+            | "DGND"
+            | "PGND"
+            | "VSS"
+            | "VSSA"
+            | "VSSD"
+            | "VDD"
+            | "VDDA"
+            | "VDDD"
+            | "VCC"
+            | "VBUS"
+            | "VBAT"
+            | "VREF"
+            | "3V3"
+            | "5V"
+            | "1V8"
+            | "1V2"
+            | "1V1"
+            | "12V"
+            | "24V"
+    ) {
+        return true;
+    }
+    if tail.starts_with("GND")
+        || tail.ends_with("GND")
+        || tail.starts_with("VDD")
+        || tail.starts_with("VCC")
+        || tail.starts_with("VSS")
+        || tail.starts_with("VBUS")
+        || tail.starts_with("VBAT")
+        || tail.starts_with("VREF")
+        || tail.starts_with("AVDD")
+        || tail.starts_with("DVDD")
+        || tail.starts_with("PVDD")
+        || tail.starts_with("IOVDD")
+    {
+        return true;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "GND"
+                | "VSS"
+                | "VDD"
+                | "VCC"
+                | "VREF"
+                | "VBAT"
+                | "VBUS"
+                | "3V3"
+                | "5V"
+                | "1V8"
+                | "1V2"
+                | "1V1"
+                | "12V"
+                | "CLK"
+                | "SCLK"
+                | "SCK"
+                | "MCLK"
+                | "BCLK"
+                | "XTAL"
+                | "XIN"
+                | "XOUT"
+                | "OSC"
+                | "RST"
+                | "NRST"
+                | "RESET"
+                | "SWD"
+                | "SWCLK"
+                | "SWDIO"
+                | "JTAG"
+                | "TCK"
+                | "TMS"
+                | "TDI"
+                | "TDO"
+                | "BOOT"
+                | "BOOT0"
+                | "MOSI"
+                | "MISO"
+                | "SDA"
+                | "SCL"
+                | "USB"
+                | "DP"
+                | "DM"
+                | "EN"
+                | "CE"
+                | "CS"
+                | "NCS"
+        )
+    })
+}
+
+fn is_swappable_component(comp: &kinection_model::ComponentInstance) -> bool {
+    if comp.pads.len() < 4 {
+        return false;
+    }
+    let prefix = refdes_alpha_prefix(&comp.refdes);
+    if matches!(
+        prefix.as_str(),
+        "J" | "CN"
+            | "P"
+            | "H"
+            | "SW"
+            | "BT"
+            | "Y"
+            | "X"
+            | "TP"
+            | "FID"
+            | "MP"
+            | "L"
+            | "FB"
+            | "F"
+            | "D"
+            | "LED"
+            | "Q"
+            | "T"
+    ) {
+        return false;
+    }
+    let fp_upper = comp.footprint_id.to_ascii_uppercase();
+    if fp_upper.contains("CONN")
+        || fp_upper.contains("HEADER")
+        || fp_upper.contains("SOCKET")
+        || fp_upper.contains("USB")
+        || fp_upper.contains("FPC")
+        || fp_upper.contains("FFC")
+    {
+        return false;
+    }
+    true
+}
+
 /// Identify single-component 2-pin signal swaps that strictly untangle ratsnest crossings.
 fn compute_pin_swap_hints(
     board: &BoardState,
@@ -707,23 +997,33 @@ fn compute_pin_swap_hints(
     let signal_nets: BTreeSet<&str> = board
         .nets
         .iter()
-        .filter(|n| n.role == NetRole::Signal && !dp_nets.contains(n.name.as_str()))
+        .filter(|n| {
+            n.role == NetRole::Signal
+                && !dp_nets.contains(n.name.as_str())
+                && !is_fixed_function_token(&n.name)
+        })
         .map(|n| n.name.as_str())
         .collect();
 
-    // Group eligible 2-pin signal MST edges touching each multi-pin component.
-    let mut comp_incidents: BTreeMap<&str, Vec<(usize, bool)>> = BTreeMap::new();
+    // Collect ALL incident MST edges per `(component, pad)` (including 0-crossing branches of
+    // multi-drop nets) so crossing & wirelength deltas after a swap are exact.
+    type PadEdgeMap<'a> = BTreeMap<&'a str, Vec<(usize, bool)>>;
+    let mut comp_pad_edges: BTreeMap<&str, PadEdgeMap<'_>> = BTreeMap::new();
     for (ei, e) in edges.iter().enumerate() {
-        if per_edge_crossings[ei] == 0 || !signal_nets.contains(e.net.as_str()) {
+        if !signal_nets.contains(e.net.as_str()) {
             continue;
         }
         if e.comp_a != e.comp_b {
-            comp_incidents
+            comp_pad_edges
                 .entry(e.comp_a.as_str())
                 .or_default()
+                .entry(e.pad_a.as_str())
+                .or_default()
                 .push((ei, true));
-            comp_incidents
+            comp_pad_edges
                 .entry(e.comp_b.as_str())
+                .or_default()
+                .entry(e.pad_b.as_str())
                 .or_default()
                 .push((ei, false));
         }
@@ -732,37 +1032,95 @@ fn compute_pin_swap_hints(
     let mut working = edges.to_vec();
     let mut hints = Vec::new();
 
-    for (comp_path, inc) in comp_incidents {
-        if inc.len() < 2 {
+    for (comp_path, pad_map) in comp_pad_edges {
+        if pad_map.len() < 2 {
             continue;
         }
         let Some(comp) = board.find_component(comp_path) else {
             continue;
         };
-        if comp.pads.len() < 4 {
+        if !is_swappable_component(comp) {
             continue;
         }
-        // Only consider pads where each net attaches once on this component.
-        let mut net_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for &(ei, _) in &inc {
-            *net_counts.entry(edges[ei].net.as_str()).or_insert(0) += 1;
+
+        // Only consider pads with a single unique swappable signal net on this component,
+        // compatible electrical type, and at least one crossing edge.
+        let mut net_pad_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for inc_list in pad_map.values() {
+            let mut pad_nets = BTreeSet::new();
+            for &(ei, _) in inc_list {
+                pad_nets.insert(edges[ei].net.as_str());
+            }
+            if pad_nets.len() == 1 {
+                if let Some(&n) = pad_nets.iter().next() {
+                    *net_pad_counts.entry(n).or_insert(0) += 1;
+                }
+            }
         }
-        let candidates: Vec<(usize, bool)> = inc
-            .into_iter()
-            .filter(|&(ei, _)| net_counts.get(edges[ei].net.as_str()) == Some(&1))
-            .collect();
+
+        struct PadCand<'a> {
+            pad_num: &'a str,
+            net: &'a str,
+            etype: String,
+            inc: Vec<(usize, bool)>,
+            has_crossing: bool,
+        }
+        let mut candidates: Vec<PadCand<'_>> = Vec::new();
+        for (pad_num, inc_list) in pad_map {
+            let first_net = edges[inc_list[0].0].net.as_str();
+            if !inc_list.iter().all(|&(ei, _)| edges[ei].net == first_net) {
+                continue;
+            }
+            if net_pad_counts.get(first_net) != Some(&1) {
+                continue;
+            }
+            let binding = comp.pads.iter().find(|p| p.pad_number == pad_num);
+            if let Some(b) = binding {
+                let et = b.etype.trim().to_ascii_lowercase();
+                if matches!(
+                    et.as_str(),
+                    "power_in"
+                        | "power_out"
+                        | "no_connect"
+                        | "open_collector"
+                        | "open_emitter"
+                        | "free"
+                ) {
+                    continue;
+                }
+                if is_fixed_function_token(&b.port_name) {
+                    continue;
+                }
+            }
+            let etype = binding
+                .map(|b| b.etype.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let has_crossing = inc_list.iter().any(|&(ei, _)| per_edge_crossings[ei] > 0);
+            candidates.push(PadCand {
+                pad_num,
+                net: first_net,
+                etype,
+                inc: inc_list,
+                has_crossing,
+            });
+        }
         if candidates.len() < 2 {
             continue;
         }
 
-        let count_pair_crossings = |state: &[UnroutedMstEdge], idx1: usize, idx2: usize| -> usize {
+        let count_edges_crossings = |state: &[UnroutedMstEdge], idxs: &[usize]| -> usize {
             let mut c = 0usize;
-            for (k, ek) in state.iter().enumerate() {
-                if k == idx1 || k == idx2 {
-                    continue;
-                }
-                for &idx in &[idx1, idx2] {
-                    let e = &state[idx];
+            for (pos, &idx) in idxs.iter().enumerate() {
+                let e = &state[idx];
+                for (k, ek) in state.iter().enumerate() {
+                    if k == idx {
+                        continue;
+                    }
+                    if let Some(k_pos) = idxs.iter().position(|&x| x == k) {
+                        if k_pos < pos {
+                            continue;
+                        }
+                    }
                     if e.net != ek.net
                         && (e.layer_mask & ek.layer_mask) != 0
                         && segments_properly_cross(e.a, e.b, ek.a, ek.b, 1e-4)
@@ -771,80 +1129,96 @@ fn compute_pin_swap_hints(
                     }
                 }
             }
-            let e1 = &state[idx1];
-            let e2 = &state[idx2];
-            if e1.net != e2.net
-                && (e1.layer_mask & e2.layer_mask) != 0
-                && segments_properly_cross(e1.a, e1.b, e2.a, e2.b, 1e-4)
-            {
-                c += 1;
-            }
             c
         };
 
         let mut used_local = vec![false; candidates.len()];
         for a_pos in 0..candidates.len() {
-            if used_local[a_pos] {
+            if used_local[a_pos] || !candidates[a_pos].has_crossing {
                 continue;
             }
-            let (ei_a, is_first_a) = candidates[a_pos];
             let mut best_swap: Option<(usize, usize, f64)> = None;
 
             for b_pos in (a_pos + 1)..candidates.len() {
                 if used_local[b_pos] {
                     continue;
                 }
-                let (ei_b, is_first_b) = candidates[b_pos];
-                if working[ei_a].net == working[ei_b].net {
+                let ca = &candidates[a_pos];
+                let cb = &candidates[b_pos];
+                if ca.net == cb.net || ca.pad_num == cb.pad_num {
                     continue;
                 }
-                let (pt_a, pad_a) = if is_first_a {
-                    (working[ei_a].a, working[ei_a].pad_a.as_str())
+                if !ca.etype.is_empty() && !cb.etype.is_empty() && ca.etype != cb.etype {
+                    continue;
+                }
+                let (e0_a, f0_a) = ca.inc[0];
+                let (e0_b, f0_b) = cb.inc[0];
+                let pt_a = if f0_a {
+                    working[e0_a].a
                 } else {
-                    (working[ei_a].b, working[ei_a].pad_b.as_str())
+                    working[e0_a].b
                 };
-                let (pt_b, pad_b) = if is_first_b {
-                    (working[ei_b].a, working[ei_b].pad_a.as_str())
+                let pt_b = if f0_b {
+                    working[e0_b].a
                 } else {
-                    (working[ei_b].b, working[ei_b].pad_b.as_str())
+                    working[e0_b].b
                 };
-                if pad_a == pad_b || pt_a.dist(pt_b) > 18.0 {
+                if pt_a.dist(pt_b) > 10.0 {
                     continue;
                 }
 
-                let before_cross = count_pair_crossings(&working, ei_a, ei_b);
+                let mut affected: Vec<usize> = ca
+                    .inc
+                    .iter()
+                    .chain(cb.inc.iter())
+                    .map(|&(ei, _)| ei)
+                    .collect();
+                affected.sort_unstable();
+                affected.dedup();
+
+                let before_cross = count_edges_crossings(&working, &affected);
                 if before_cross == 0 {
                     continue;
                 }
-                let before_len =
-                    working[ei_a].a.dist(working[ei_a].b) + working[ei_b].a.dist(working[ei_b].b);
+                let before_len: f64 = affected
+                    .iter()
+                    .map(|&ei| working[ei].a.dist(working[ei].b))
+                    .sum();
 
-                // Trial swap of pad coordinates on `comp`
-                if is_first_a {
-                    working[ei_a].a = pt_b;
-                } else {
-                    working[ei_a].b = pt_b;
+                for &(ei, is_first) in &ca.inc {
+                    if is_first {
+                        working[ei].a = pt_b;
+                    } else {
+                        working[ei].b = pt_b;
+                    }
                 }
-                if is_first_b {
-                    working[ei_b].a = pt_a;
-                } else {
-                    working[ei_b].b = pt_a;
+                for &(ei, is_first) in &cb.inc {
+                    if is_first {
+                        working[ei].a = pt_a;
+                    } else {
+                        working[ei].b = pt_a;
+                    }
                 }
 
-                let after_cross = count_pair_crossings(&working, ei_a, ei_b);
-                let after_len =
-                    working[ei_a].a.dist(working[ei_a].b) + working[ei_b].a.dist(working[ei_b].b);
+                let after_cross = count_edges_crossings(&working, &affected);
+                let after_len: f64 = affected
+                    .iter()
+                    .map(|&ei| working[ei].a.dist(working[ei].b))
+                    .sum();
 
-                // Revert trial
-                if is_first_a {
-                    working[ei_a].a = pt_a;
-                } else {
-                    working[ei_a].b = pt_a;
+                for &(ei, is_first) in &ca.inc {
+                    if is_first {
+                        working[ei].a = pt_a;
+                    } else {
+                        working[ei].b = pt_a;
+                    }
                 }
-                if is_first_b {
-                    working[ei_b].a = pt_b;
-                } else {
-                    working[ei_b].b = pt_b;
+                for &(ei, is_first) in &cb.inc {
+                    if is_first {
+                        working[ei].a = pt_b;
+                    } else {
+                        working[ei].b = pt_b;
+                    }
                 }
 
                 if after_cross < before_cross && after_len <= before_len + 2.5 {
@@ -859,31 +1233,40 @@ fn compute_pin_swap_hints(
             }
 
             if let Some((b_pos, gain, d_len)) = best_swap {
-                let (ei_b, is_first_b) = candidates[b_pos];
-                let (pt_a, pad_a) = if is_first_a {
-                    (working[ei_a].a, working[ei_a].pad_a.clone())
+                let ca = &candidates[a_pos];
+                let cb = &candidates[b_pos];
+                let (e0_a, f0_a) = ca.inc[0];
+                let (e0_b, f0_b) = cb.inc[0];
+                let pt_a = if f0_a {
+                    working[e0_a].a
                 } else {
-                    (working[ei_a].b, working[ei_a].pad_b.clone())
+                    working[e0_a].b
                 };
-                let (pt_b, pad_b) = if is_first_b {
-                    (working[ei_b].a, working[ei_b].pad_a.clone())
+                let pt_b = if f0_b {
+                    working[e0_b].a
                 } else {
-                    (working[ei_b].b, working[ei_b].pad_b.clone())
+                    working[e0_b].b
                 };
+                let pad_a = ca.pad_num.to_string();
+                let pad_b = cb.pad_num.to_string();
 
-                if is_first_a {
-                    working[ei_a].a = pt_b;
-                    working[ei_a].pad_a = pad_b.clone();
-                } else {
-                    working[ei_a].b = pt_b;
-                    working[ei_a].pad_b = pad_b.clone();
+                for &(ei, is_first) in &ca.inc {
+                    if is_first {
+                        working[ei].a = pt_b;
+                        working[ei].pad_a = pad_b.clone();
+                    } else {
+                        working[ei].b = pt_b;
+                        working[ei].pad_b = pad_b.clone();
+                    }
                 }
-                if is_first_b {
-                    working[ei_b].a = pt_a;
-                    working[ei_b].pad_a = pad_a.clone();
-                } else {
-                    working[ei_b].b = pt_a;
-                    working[ei_b].pad_b = pad_a.clone();
+                for &(ei, is_first) in &cb.inc {
+                    if is_first {
+                        working[ei].a = pt_a;
+                        working[ei].pad_a = pad_a.clone();
+                    } else {
+                        working[ei].b = pt_a;
+                        working[ei].pad_b = pad_a.clone();
+                    }
                 }
 
                 used_local[a_pos] = true;
@@ -891,9 +1274,9 @@ fn compute_pin_swap_hints(
                 hints.push(PinSwapHint {
                     component: comp_path.to_string(),
                     pad_a,
-                    net_a: working[ei_a].net.clone(),
+                    net_a: ca.net.to_string(),
                     pad_b,
-                    net_b: working[ei_b].net.clone(),
+                    net_b: cb.net.to_string(),
                     crossings_reduced: gain,
                     wirelength_delta_mm: round4(d_len),
                 });
@@ -953,6 +1336,8 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             let pts: Vec<Point2D> = reps.iter().map(|p| p.center).collect();
             for (ia, ib, dist) in mst_edges(&pts) {
                 total_ratsnest_mst_mm += dist;
+                let ma = pad_layer_mask(board, reps[ia]);
+                let mb = pad_layer_mask(board, reps[ib]);
                 mst_segments.push(UnroutedMstEdge {
                     net: net.name.clone(),
                     a: reps[ia].center,
@@ -961,7 +1346,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                     pad_a: reps[ia].pad_number.clone(),
                     comp_b: reps[ib].component_path.clone(),
                     pad_b: reps[ib].pad_number.clone(),
-                    layer_mask: pad_layer_mask(board, reps[ia]) & pad_layer_mask(board, reps[ib]),
+                    layer_mask: if (ma & mb) != 0 { ma & mb } else { ma | mb },
                 });
             }
         } else {
@@ -1003,12 +1388,18 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             .footprints
             .get(&comp.footprint_id)
             .is_some_and(|fp| fp.pads.iter().any(|p| p.kind != PadKind::Smd));
+        let opp_polys = board
+            .component_opposite_side_obstacles(comp, pl.side.flipped())
+            .into_iter()
+            .filter_map(|p| Rect2D::from_points(&p).map(|r| (r, p)))
+            .collect();
         comp_obs.push(PlacedObstacle {
             path: comp.path.clone(),
             side: pl.side,
             has_thru_hole,
             poly,
             bbox,
+            opp_polys,
         });
     }
     comp_obs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1037,11 +1428,24 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             }
             let third = &comp_obs[k];
             if let Some(side) = side_filter {
-                if third.side != side && !third.has_thru_hole {
-                    continue;
+                if third.side == side {
+                    if cut_passes_through_polygon(bridge.start, bridge.end, &third.poly) {
+                        return true;
+                    }
+                } else if !third.opp_polys.is_empty() {
+                    if third
+                        .opp_polys
+                        .iter()
+                        .any(|(_, op)| cut_passes_through_polygon(bridge.start, bridge.end, op))
+                    {
+                        return true;
+                    }
+                } else if third.has_thru_hole
+                    && cut_passes_through_polygon(bridge.start, bridge.end, &third.poly)
+                {
+                    return true;
                 }
-            }
-            if cut_passes_through_polygon(bridge.start, bridge.end, &third.poly) {
+            } else if cut_passes_through_polygon(bridge.start, bridge.end, &third.poly) {
                 return true;
             }
         }
@@ -1095,7 +1499,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                     } else {
                         None
                     };
-                    if bridge.dist > 0.05
+                    if bridge.dist >= 0.0
                         && bridge.dist <= 25.0
                         && !blocked_by_third_comp(bridge, Some(i), Some(j), side_flt)
                     {
@@ -1113,7 +1517,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                 if let Some(bridge) =
                     closest_bridge_between_polygons(&comp_obs[i].poly, &ko.polygon)
                 {
-                    if bridge.dist > 0.05
+                    if bridge.dist >= 0.0
                         && bridge.dist <= 25.0
                         && !blocked_by_third_comp(bridge, Some(i), None, Some(comp_obs[i].side))
                     {
@@ -1129,7 +1533,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             (CutSiteId::Comp(i), CutSiteId::Cutout(ci)) => {
                 let cut_poly = &cutout_polys[ci];
                 if let Some(bridge) = closest_bridge_between_polygons(&comp_obs[i].poly, cut_poly) {
-                    if bridge.dist > 0.05
+                    if bridge.dist >= 0.0
                         && bridge.dist <= 25.0
                         && !blocked_by_third_comp(bridge, Some(i), None, Some(comp_obs[i].side))
                     {
@@ -1149,7 +1553,7 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                     if let Some(bridge) =
                         closest_bridge_between_polygons(&comp_obs[i].poly, &[b0, b1])
                     {
-                        if bridge.dist > 0.05 && bridge.dist <= 15.0 {
+                        if bridge.dist >= 0.0 && bridge.dist <= 15.0 {
                             comp_outline_candidates.entry(i).or_default().push(bridge);
                         }
                     }
@@ -1171,18 +1575,28 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
                 })
         });
         let mut chosen_dirs: Vec<(f64, f64)> = Vec::new();
+        let mut used_labels: BTreeSet<String> = BTreeSet::new();
         for bridge in edge_bridges {
-            let du = (bridge.end.u - bridge.start.u) / bridge.dist;
-            let dv = (bridge.end.v - bridge.start.v) / bridge.dist;
+            let (du, dv) = if bridge.dist > 1e-6 {
+                (
+                    (bridge.end.u - bridge.start.u) / bridge.dist,
+                    (bridge.end.v - bridge.start.v) / bridge.dist,
+                )
+            } else {
+                bridge.normal
+            };
             if chosen_dirs
                 .iter()
                 .any(|&(cu, cv)| cu * du + cv * dv > std::f64::consts::FRAC_1_SQRT_2)
             {
                 continue;
             }
+            let edge_label = cardinal_outline_label(du, dv);
+            if !used_labels.insert(edge_label.clone()) {
+                continue;
+            }
             chosen_dirs.push((du, dv));
             if !blocked_by_third_comp(bridge, Some(i), None, Some(comp_obs[i].side)) {
-                let edge_label = cardinal_outline_label(du, dv);
                 candidate_cuts.push(((comp_obs[i].path.clone(), edge_label), bridge, true, false));
             }
         }
@@ -1195,14 +1609,13 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
     let mut diagnostics = validation.diagnostics.clone();
 
     for (between, bridge, is_comp_a, is_comp_b) in candidate_cuts {
-        let mut requested_tracks = 0usize;
         let mut crossing_set = BTreeSet::new();
         for edge in &mst_segments {
             if mst_edge_crosses_cut(edge, &between, bridge) {
-                requested_tracks += 1;
                 crossing_set.insert(edge.net.clone());
             }
         }
+        let requested_tracks = crossing_set.len();
 
         let cut_start = bridge.start.round4();
         let cut_end = bridge.end.round4();
@@ -1212,8 +1625,19 @@ pub fn estimate_routing_capacity(board: &BoardState) -> CapacityEstimateReport {
             .expand(0.5)
             .round4();
 
-        let (per_layer_capacity, total_estimated_capacity) =
-            compute_layer_capacities(board, cut_start, cut_end, bridge.dist);
+        let skip_comps = (
+            is_comp_a.then_some(between.0.as_str()),
+            is_comp_b.then_some(between.1.as_str()),
+        );
+        let (per_layer_capacity, total_estimated_capacity) = compute_layer_capacities(
+            board,
+            &all_world_pads,
+            cut_start,
+            cut_end,
+            bridge.dist,
+            skip_comps,
+            &crossing_set,
+        );
         let crossing_nets: Vec<String> = crossing_set.into_iter().collect();
 
         if requested_tracks > total_estimated_capacity && requested_tracks > 0 {

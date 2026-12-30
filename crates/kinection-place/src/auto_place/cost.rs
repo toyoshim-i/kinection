@@ -2,14 +2,28 @@ use crate::auto_place::{AutoPlaceConfig, SidePolicy};
 use crate::error::PlaceError;
 use crate::validate::resolve_nearby_pad_numbers;
 use kinection_model::geom::{
-    point_in_polygon, polygon_contained_in, polygons_overlap, segments_properly_cross,
+    mst_edges, point_in_polygon, point_to_segment_distance, polygon_contained_in, polygons_overlap,
+    segment_to_segment_distance, segments_intersect, segments_properly_cross,
 };
 use kinection_model::spatial::{offset_polygon_outward, SpatialGrid2D};
 use kinection_model::{
-    normalize_angle_deg, round4, BoardState, ComponentSide, NetRole, PadKind, Placement,
-    PlacementConstraint, Point2D, Rect2D,
+    normalize_angle_deg, round4, BoardState, ComponentInstance, ComponentSide, NetRole, PadKind,
+    Placement, PlacementConstraint, Point2D, Provenance, Rect2D,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+fn point_to_polygon_distance(pt: Point2D, poly: &[Point2D]) -> f64 {
+    if poly.is_empty() {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..poly.len() {
+        let e0 = poly[i];
+        let e1 = poly[(i + 1) % poly.len()];
+        best = best.min(point_to_segment_distance(pt, e0, e1));
+    }
+    best
+}
 
 pub(super) const SAFETY_COURTYARD_PAD_MM: f64 = 0.015;
 pub(super) const SAFETY_OUTLINE_MARGIN_MM: f64 = 0.02;
@@ -23,6 +37,7 @@ pub(super) struct CompStatic {
     pub(super) movable: bool,
     pub(super) can_flip_side: bool,
     pub(super) block_id: Option<String>,
+    pub(super) block_idx: Option<usize>,
     pub(super) pad_count: usize,
     pub(super) has_thru_hole: bool,
     pub(super) local_courtyard: Vec<(f64, f64)>,
@@ -30,6 +45,8 @@ pub(super) struct CompStatic {
     pub(super) courtyard_area: f64,
     pub(super) approx_radius: f64,
     pub(super) local_pads: Vec<(f64, f64)>,
+    pub(super) local_pad_thru_hole: Vec<bool>,
+    pub(super) local_pad_radii: Vec<f64>,
     pub(super) pad_num_to_idx: BTreeMap<String, usize>,
 }
 
@@ -84,12 +101,32 @@ pub(super) struct KeepoutObstacle {
 }
 
 #[derive(Clone)]
+pub(super) struct BlockLocalTrack {
+    pub(super) is_front: bool,
+    pub(super) is_back: bool,
+    pub(super) width_mm: f64,
+    pub(super) rel_start: Point2D,
+    pub(super) rel_end: Point2D,
+}
+
+#[derive(Clone)]
+pub(super) struct BlockLocalVia {
+    pub(super) diameter_mm: f64,
+    pub(super) spans_front: bool,
+    pub(super) spans_back: bool,
+    pub(super) rel_at: Point2D,
+}
+
+#[derive(Clone)]
 pub(super) struct UnlockedBlockSpec {
     pub(super) id: String,
     pub(super) orig_anchor: Point2D,
     pub(super) orig_rot_deg: f64,
     /// `(comp_idx, orig_u, orig_v, orig_rot_deg, orig_side)`
     pub(super) members: Vec<(usize, f64, f64, f64, ComponentSide)>,
+    pub(super) member_set: BTreeSet<usize>,
+    pub(super) local_tracks: Vec<BlockLocalTrack>,
+    pub(super) local_vias: Vec<BlockLocalVia>,
 }
 
 pub(super) struct CompIndex {
@@ -226,6 +263,8 @@ pub(super) struct SolverCtx {
     pub(super) keepouts: Vec<KeepoutObstacle>,
     pub(super) channel_margin_mm: f64,
     pub(super) crtyd_clearance_mm: f64,
+    pub(super) edge_clearance_mm: f64,
+    pub(super) min_clearance_mm: f64,
     pub(super) default_pitch_mm: f64,
     pub(super) copper_layers: usize,
 }
@@ -342,6 +381,215 @@ impl SolverCtx {
         pose
     }
 
+    /// Reconstruct `(anchor, delta_rot_deg)` of an unlocked block directly from its first member pose.
+    pub(super) fn block_pose_from_members(
+        &self,
+        bi: usize,
+        poses: &[CompPose],
+    ) -> Option<(Point2D, f64)> {
+        let blk = &self.unlocked_blocks[bi];
+        let &(ci, orig_u, orig_v, orig_rot, _) = blk.members.first()?;
+        if !poses[ci].placed {
+            return None;
+        }
+        let drot = normalize_angle_deg(poses[ci].rot_deg - orig_rot);
+        let rot_orig = Point2D::new(orig_u, orig_v).rotate_around(blk.orig_anchor, drot);
+        let anc = Point2D::new(
+            blk.orig_anchor.u + (poses[ci].u - rot_orig.u),
+            blk.orig_anchor.v + (poses[ci].v - rot_orig.v),
+        );
+        Some((anc, drot))
+    }
+
+    #[inline]
+    fn transform_rel_pt(rel: Point2D, anchor: Point2D, drot_deg: f64) -> Point2D {
+        let rad = drot_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        Point2D::new(
+            anchor.u + rel.u * c - rel.v * s,
+            anchor.v + rel.u * s + rel.v * c,
+        )
+    }
+
+    fn block_copper_boundary_penalty(&self, bi: usize, poses: &[CompPose]) -> f64 {
+        let blk = &self.unlocked_blocks[bi];
+        if blk.local_tracks.is_empty() && blk.local_vias.is_empty() {
+            return 0.0;
+        }
+        let Some((anchor, drot)) = self.block_pose_from_members(bi, poses) else {
+            return 0.0;
+        };
+        let mut pen = 0.0;
+        let edge_clr = self.edge_clearance_mm;
+
+        for tr in &blk.local_tracks {
+            let a = Self::transform_rel_pt(tr.rel_start, anchor, drot);
+            let b = Self::transform_rel_pt(tr.rel_end, anchor, drot);
+            let mid = a.lerp(b, 0.5);
+            let rad = tr.width_mm * 0.5;
+            if self.has_outline {
+                let inside = point_in_polygon(a, &self.outer_poly)
+                    && point_in_polygon(b, &self.outer_poly)
+                    && point_in_polygon(mid, &self.outer_poly);
+                if !inside {
+                    let d = point_to_polygon_distance(mid, &self.outer_poly).max(0.05);
+                    pen += 12_000.0 + 4_000.0 * d;
+                } else {
+                    for k in 0..self.outer_poly.len() {
+                        let e0 = self.outer_poly[k];
+                        let e1 = self.outer_poly[(k + 1) % self.outer_poly.len()];
+                        let d = segment_to_segment_distance(a, b, e0, e1);
+                        if d < rad + edge_clr {
+                            pen += 12_000.0 + 4_000.0 * (rad + edge_clr - d);
+                            break;
+                        }
+                    }
+                }
+                for (cut_poly, cut_bbox) in &self.cutouts {
+                    let sb = Rect2D::new(a.u, a.v, b.u, b.v).expand(rad + edge_clr);
+                    if sb.intersects(*cut_bbox)
+                        && (point_in_polygon(a, cut_poly)
+                            || point_in_polygon(b, cut_poly)
+                            || point_in_polygon(mid, cut_poly)
+                            || cut_poly.iter().enumerate().any(|(k, &e0)| {
+                                let e1 = cut_poly[(k + 1) % cut_poly.len()];
+                                segments_intersect(a, b, e0, e1)
+                                    || segment_to_segment_distance(a, b, e0, e1) < rad + edge_clr
+                            }))
+                    {
+                        pen += 12_000.0;
+                    }
+                }
+            }
+            for ko in &self.keepouts {
+                if !((tr.is_front && ko.front) || (tr.is_back && ko.back)) {
+                    continue;
+                }
+                let sb = Rect2D::new(a.u, a.v, b.u, b.v).expand(rad);
+                if sb.intersects(ko.bbox)
+                    && (point_in_polygon(a, &ko.polygon)
+                        || point_in_polygon(b, &ko.polygon)
+                        || point_in_polygon(mid, &ko.polygon)
+                        || ko.polygon.iter().enumerate().any(|(k, &e0)| {
+                            let e1 = ko.polygon[(k + 1) % ko.polygon.len()];
+                            segments_intersect(a, b, e0, e1)
+                                || segment_to_segment_distance(a, b, e0, e1) < rad
+                        }))
+                {
+                    pen += 12_000.0;
+                }
+            }
+        }
+
+        for via in &blk.local_vias {
+            let pt = Self::transform_rel_pt(via.rel_at, anchor, drot);
+            let rad = via.diameter_mm * 0.5;
+            if self.has_outline {
+                if !point_in_polygon(pt, &self.outer_poly)
+                    || point_to_polygon_distance(pt, &self.outer_poly) < rad + edge_clr
+                {
+                    let d = point_to_polygon_distance(pt, &self.outer_poly).max(0.05);
+                    pen += 12_000.0 + 4_000.0 * d;
+                }
+                for (cut_poly, cut_bbox) in &self.cutouts {
+                    if cut_bbox.expand(rad + edge_clr).contains(pt)
+                        && (point_in_polygon(pt, cut_poly)
+                            || point_to_polygon_distance(pt, cut_poly) < rad + edge_clr)
+                    {
+                        pen += 12_000.0;
+                    }
+                }
+            }
+            for ko in &self.keepouts {
+                if !((via.spans_front && ko.front) || (via.spans_back && ko.back)) {
+                    continue;
+                }
+                if ko.bbox.expand(rad).contains(pt)
+                    && (point_in_polygon(pt, &ko.polygon)
+                        || point_to_polygon_distance(pt, &ko.polygon) < rad)
+                {
+                    pen += 12_000.0;
+                }
+            }
+        }
+
+        pen
+    }
+
+    fn block_copper_vs_comp_penalty(
+        &self,
+        bi: usize,
+        comp_idx: usize,
+        poses: &[CompPose],
+        geoms: &[CompGeomCache],
+    ) -> f64 {
+        let blk = &self.unlocked_blocks[bi];
+        if (blk.local_tracks.is_empty() && blk.local_vias.is_empty())
+            || blk.member_set.contains(&comp_idx)
+            || !poses[comp_idx].placed
+        {
+            return 0.0;
+        }
+        let Some((anchor, drot)) = self.block_pose_from_members(bi, poses) else {
+            return 0.0;
+        };
+        let cs = &self.comps[comp_idx];
+        let g = &geoms[comp_idx];
+        let c_side = poses[comp_idx].side;
+        let clr = self.min_clearance_mm;
+        let mut pen = 0.0;
+
+        for tr in &blk.local_tracks {
+            let a = Self::transform_rel_pt(tr.rel_start, anchor, drot);
+            let b = Self::transform_rel_pt(tr.rel_end, anchor, drot);
+            let rad = tr.width_mm * 0.5 + clr;
+            let sb = Rect2D::new(a.u, a.v, b.u, b.v).expand(rad + 1.0);
+            if !sb.intersects(g.query_bbox) {
+                continue;
+            }
+            for (pi, &pc) in g.pad_centers.iter().enumerate() {
+                let pad_th = cs.local_pad_thru_hole.get(pi).copied().unwrap_or(false);
+                let pad_on_layer = pad_th
+                    || (c_side == ComponentSide::Front && tr.is_front)
+                    || (c_side == ComponentSide::Back && tr.is_back);
+                if !pad_on_layer {
+                    continue;
+                }
+                let pad_r = cs.local_pad_radii.get(pi).copied().unwrap_or(0.3);
+                let req = rad + pad_r;
+                let d = point_to_segment_distance(pc, a, b);
+                if d < req {
+                    pen += 15_000.0 + 6_000.0 * (req - d);
+                }
+            }
+        }
+
+        for via in &blk.local_vias {
+            let pt = Self::transform_rel_pt(via.rel_at, anchor, drot);
+            let rad = via.diameter_mm * 0.5 + clr;
+            if !g.query_bbox.expand(rad + 1.0).contains(pt) {
+                continue;
+            }
+            for (pi, &pc) in g.pad_centers.iter().enumerate() {
+                let pad_th = cs.local_pad_thru_hole.get(pi).copied().unwrap_or(false);
+                let pad_on_layer = pad_th
+                    || (c_side == ComponentSide::Front && via.spans_front)
+                    || (c_side == ComponentSide::Back && via.spans_back);
+                if !pad_on_layer {
+                    continue;
+                }
+                let pad_r = cs.local_pad_radii.get(pi).copied().unwrap_or(0.3);
+                let req = rad + pad_r;
+                let d = pt.dist(pc);
+                if d < req {
+                    pen += 15_000.0 + 6_000.0 * (req - d);
+                }
+            }
+        }
+
+        pen
+    }
+
     pub(super) fn single_comp_boundary_penalty(
         &self,
         idx: usize,
@@ -383,8 +631,13 @@ impl SolverCtx {
                         + (geom.true_bbox.u1 - self.outer_bbox.u1).max(0.0);
                     let over_v = (self.outer_bbox.v0 - geom.true_bbox.v0).max(0.0)
                         + (geom.true_bbox.v1 - self.outer_bbox.v1).max(0.0);
-                    let dist_center = geom.true_bbox.center().dist(self.outer_bbox.center()) * 0.05;
-                    penalty += 12_000.0 + 6_000.0 * (over_u + over_v + dist_center);
+                    let ctr = geom.true_bbox.center();
+                    let dist_to_edge = if point_in_polygon(ctr, &self.outer_poly) {
+                        0.0
+                    } else {
+                        point_to_polygon_distance(ctr, &self.outer_poly)
+                    };
+                    penalty += 12_000.0 + 6_000.0 * (over_u + over_v + dist_to_edge);
                 }
             }
             for (cut_poly, cut_bbox) in &self.cutouts {
@@ -493,14 +746,24 @@ impl SolverCtx {
             .get(ch.pad_b)
             .copied()
             .unwrap_or_else(|| Point2D::new(poses[ch.comp_b].u, poses[ch.comp_b].v));
-        let mask_a = if self.comps[ch.comp_a].has_thru_hole {
+        let pad_a_th = self.comps[ch.comp_a]
+            .local_pad_thru_hole
+            .get(ch.pad_a)
+            .copied()
+            .unwrap_or(self.comps[ch.comp_a].has_thru_hole);
+        let pad_b_th = self.comps[ch.comp_b]
+            .local_pad_thru_hole
+            .get(ch.pad_b)
+            .copied()
+            .unwrap_or(self.comps[ch.comp_b].has_thru_hole);
+        let mask_a = if pad_a_th {
             3u8
         } else if poses[ch.comp_a].side == ComponentSide::Front {
             1u8
         } else {
             2u8
         };
-        let mask_b = if self.comps[ch.comp_b].has_thru_hole {
+        let mask_b = if pad_b_th {
             3u8
         } else if poses[ch.comp_b].side == ComponentSide::Front {
             1u8
@@ -535,6 +798,13 @@ impl SolverCtx {
             return false;
         };
         if (m1 & m2) == 0 {
+            return false;
+        }
+        if a0.u.max(a1.u) < b0.u.min(b1.u)
+            || b0.u.max(b1.u) < a0.u.min(a1.u)
+            || a0.v.max(a1.v) < b0.v.min(b1.v)
+            || b0.v.max(b1.v) < a0.v.min(a1.v)
+        {
             return false;
         }
         segments_properly_cross(a0, a1, b0, b1, 1e-4)
@@ -709,6 +979,12 @@ impl SolverCtx {
                 cost += self.pair_overlap_penalty(i, poses[i], &geoms[i], j, poses[j], &geoms[j]);
             }
         }
+        for bi in 0..self.unlocked_blocks.len() {
+            cost += self.block_copper_boundary_penalty(bi, poses);
+            for j in 0..self.comps.len() {
+                cost += self.block_copper_vs_comp_penalty(bi, j, poses, geoms);
+            }
+        }
         cost
     }
 
@@ -837,6 +1113,29 @@ impl SolverCtx {
                 }
             }
         }
+        // Exact block internal copper cost delta (both when a block moves AND when a non-member moves)
+        if !self.unlocked_blocks.is_empty() {
+            let mut moved_blocks: BTreeSet<usize> = BTreeSet::new();
+            for &i in set {
+                if let Some(bi) = self.comps[i].block_idx {
+                    moved_blocks.insert(bi);
+                }
+            }
+            for &bi in &moved_blocks {
+                cost += self.block_copper_boundary_penalty(bi, poses);
+                for j in 0..self.comps.len() {
+                    cost += self.block_copper_vs_comp_penalty(bi, j, poses, geoms);
+                }
+            }
+            for bi in 0..self.unlocked_blocks.len() {
+                if moved_blocks.contains(&bi) {
+                    continue;
+                }
+                for &i in set {
+                    cost += self.block_copper_vs_comp_penalty(bi, i, poses, geoms);
+                }
+            }
+        }
         cost
     }
 }
@@ -856,15 +1155,22 @@ fn polygon_abs_area(poly: &[(f64, f64)]) -> f64 {
 
 pub(super) fn compute_board_hpwl(board: &BoardState) -> f64 {
     let mut pad_map: BTreeMap<(String, String), Point2D> = BTreeMap::new();
-    let mut net_pts: BTreeMap<String, Vec<Point2D>> = BTreeMap::new();
+    let mut ref_pad_map: BTreeMap<(String, String), (String, Point2D)> = BTreeMap::new();
+    let mut net_pads: BTreeMap<String, BTreeMap<(String, String), Point2D>> = BTreeMap::new();
     for comp in &board.components {
         for wp in board.component_world_pads(comp) {
             pad_map.insert((comp.path.clone(), wp.pad_number.clone()), wp.center);
             if !comp.refdes.is_empty() {
-                pad_map.insert((comp.refdes.clone(), wp.pad_number.clone()), wp.center);
+                ref_pad_map.insert(
+                    (comp.refdes.clone(), wp.pad_number.clone()),
+                    (comp.path.clone(), wp.center),
+                );
             }
             if let Some(net) = wp.net {
-                net_pts.entry(net).or_default().push(wp.center);
+                net_pads
+                    .entry(net)
+                    .or_default()
+                    .insert((comp.path.clone(), wp.pad_number.clone()), wp.center);
             }
         }
     }
@@ -874,24 +1180,69 @@ pub(super) fn compute_board_hpwl(board: &BoardState) -> f64 {
         if net.role == NetRole::Pour {
             continue;
         }
-        let mut pts = net_pts.remove(&net.name).unwrap_or_default();
-        if pts.is_empty() {
-            for pref in &net.pads {
-                if let Some(&pt) = pad_map
-                    .get(&(pref.component_path.clone(), pref.pad_number.clone()))
-                    .or_else(|| pad_map.get(&(pref.component_ref.clone(), pref.pad_number.clone())))
-                {
-                    pts.push(pt);
-                }
+        let mut pts_map = net_pads.remove(&net.name).unwrap_or_default();
+        for pref in &net.pads {
+            if let Some(&pt) = pad_map.get(&(pref.component_path.clone(), pref.pad_number.clone()))
+            {
+                pts_map
+                    .entry((pref.component_path.clone(), pref.pad_number.clone()))
+                    .or_insert(pt);
+            } else if let Some((cpath, pt)) =
+                ref_pad_map.get(&(pref.component_ref.clone(), pref.pad_number.clone()))
+            {
+                pts_map
+                    .entry((cpath.clone(), pref.pad_number.clone()))
+                    .or_insert(*pt);
             }
         }
-        if pts.len() >= 2 {
+        if pts_map.len() >= 2 {
+            let pts: Vec<Point2D> = pts_map.into_values().collect();
             if let Some(r) = Rect2D::from_points(&pts) {
                 total += r.width() + r.height();
             }
         }
     }
     round4(total)
+}
+
+fn is_back_eligible_passive(
+    board: &BoardState,
+    comp: &ComponentInstance,
+    pad_count: usize,
+    has_thru_hole: bool,
+    courtyard_area: f64,
+) -> bool {
+    if !board.footprints.contains_key(&comp.footprint_id)
+        || pad_count != 2
+        || has_thru_hole
+        || courtyard_area > 12.0
+    {
+        return false;
+    }
+    let prefix: String = comp
+        .refdes
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if !matches!(prefix.as_str(), "R" | "C" | "L" | "FB" | "RN" | "CB") {
+        return false;
+    }
+    let fp_upper = comp.footprint_id.to_ascii_uppercase();
+    if fp_upper.contains("ELEC")
+        || fp_upper.contains("THT")
+        || fp_upper.contains("SWITCH")
+        || fp_upper.contains("CONN")
+        || fp_upper.contains("LED")
+        || fp_upper.contains("DIODE")
+        || fp_upper.contains("XTAL")
+        || fp_upper.contains("CRYSTAL")
+        || fp_upper.contains("TESTPOINT")
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn build_solver_ctx(
@@ -920,24 +1271,44 @@ pub(super) fn build_solver_ctx(
     }
 
     // Identify unlocked RelocatableBlocks whose members are all selected, placed, and unlocked.
+    // Also identify unlocked blocks whose members are all unplaced (no rigid relative layout yet).
     let mut movable_block_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unplaced_unlocked_block_ids: BTreeSet<String> = BTreeSet::new();
     for (bid, blk) in &board.blocks {
         if blk.locked || blk.members.is_empty() {
             continue;
         }
-        let all_ok = blk.members.iter().all(|m| {
+        let all_selected_unlocked = blk.members.iter().all(|m| {
             path_to_idx.get(m).is_some_and(|&ci| {
                 let c = &board.components[ci];
                 selected_set.contains(c.path.as_str())
                     && !matches!(c.constraint, PlacementConstraint::Locked)
-                    && !(cfg.only_unplaced && c.placement.is_some())
-                    && c.placement.is_some()
             })
         });
-        if all_ok {
+        if !all_selected_unlocked {
+            continue;
+        }
+        let all_placed = blk.members.iter().all(|m| {
+            path_to_idx
+                .get(m)
+                .is_some_and(|&ci| board.components[ci].placement.is_some())
+        });
+        let none_placed = blk.members.iter().all(|m| {
+            path_to_idx
+                .get(m)
+                .is_some_and(|&ci| board.components[ci].placement.is_none())
+        });
+        if all_placed && !cfg.only_unplaced {
             movable_block_ids.insert(bid.clone());
+        } else if none_placed {
+            unplaced_unlocked_block_ids.insert(bid.clone());
         }
     }
+    let movable_block_order: BTreeMap<String, usize> = movable_block_ids
+        .iter()
+        .enumerate()
+        .map(|(bi, bid)| (bid.clone(), bi))
+        .collect();
 
     let mut comps = Vec::with_capacity(board.components.len());
     let mut poses = Vec::with_capacity(board.components.len());
@@ -945,64 +1316,92 @@ pub(super) fn build_solver_ctx(
     let mut total_area = 0.0;
 
     for (idx, comp) in board.components.iter().enumerate() {
-        let (local_courtyard, local_opp_obstacles, local_pads, pad_num_to_idx, has_thru_hole) =
-            if let Some(fp) = board.footprints.get(&comp.footprint_id) {
-                let lc = fp.local_courtyard_polygon();
-                let has_th = fp.pads.iter().any(|p| p.kind != PadKind::Smd);
-                let has_explicit_back_crtyd = fp.raw_kicad_mod.as_deref().is_some_and(|raw| {
-                    raw.contains("\"B.CrtYd\"")
-                        || raw.contains(" B.CrtYd)")
-                        || raw.contains("\"B.Courtyard\"")
-                });
-                let mut opp = Vec::new();
-                if has_explicit_back_crtyd {
-                    opp.push(lc.clone());
-                } else {
-                    for p in &fp.pads {
-                        let touches_opp_or_drill = p.drill_mm.is_some()
-                            || p.layers.iter().any(|l| l == "*.Cu" || l == "B.Cu");
-                        if touches_opp_or_drill {
-                            let hw = p.size_w * 0.5 + 0.20;
-                            let hh = p.size_h * 0.5 + 0.20;
-                            opp.push(vec![
-                                (p.local_x - hw, p.local_y - hh),
-                                (p.local_x + hw, p.local_y - hh),
-                                (p.local_x + hw, p.local_y + hh),
-                                (p.local_x - hw, p.local_y + hh),
-                            ]);
-                        }
+        let (
+            local_courtyard,
+            local_opp_obstacles,
+            local_pads,
+            local_pad_thru_hole,
+            local_pad_radii,
+            pad_num_to_idx,
+            has_thru_hole,
+        ) = if let Some(fp) = board.footprints.get(&comp.footprint_id) {
+            let lc = fp.local_courtyard_polygon();
+            let has_th = fp.pads.iter().any(|p| p.kind != PadKind::Smd);
+            let has_explicit_back_crtyd = fp.raw_kicad_mod.as_deref().is_some_and(|raw| {
+                raw.contains("\"B.CrtYd\"")
+                    || raw.contains(" B.CrtYd)")
+                    || raw.contains("\"B.Courtyard\"")
+            });
+            let mut opp = Vec::new();
+            if has_explicit_back_crtyd {
+                opp.push(lc.clone());
+            } else {
+                for p in &fp.pads {
+                    let touches_opp_or_drill =
+                        p.drill_mm.is_some() || p.layers.iter().any(|l| l == "*.Cu" || l == "B.Cu");
+                    if touches_opp_or_drill {
+                        let d_mm = p.drill_mm.unwrap_or(0.0);
+                        let hw = p.size_w.max(d_mm) * 0.5 + 0.20;
+                        let hh = p.size_h.max(d_mm) * 0.5 + 0.20;
+                        let rad = p.local_angle_deg.to_radians();
+                        let (s, c) = rad.sin_cos();
+                        let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+                        opp.push(
+                            corners
+                                .into_iter()
+                                .map(|(dx, dy)| {
+                                    (p.local_x + dx * c - dy * s, p.local_y + dx * s + dy * c)
+                                })
+                                .collect(),
+                        );
                     }
                 }
-                let mut lp = Vec::with_capacity(fp.pads.len());
-                let mut pmap = BTreeMap::new();
-                for (pi, p) in fp.pads.iter().enumerate() {
-                    lp.push((p.local_x, p.local_y));
-                    pmap.insert(p.number.clone(), pi);
-                }
-                (lc, opp, lp, pmap, has_th)
-            } else {
-                let lc = vec![(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
-                let mut lp = Vec::new();
-                let mut pmap = BTreeMap::new();
-                for (pi, p) in comp.pads.iter().enumerate() {
-                    lp.push((0.0, 0.0));
-                    pmap.insert(p.pad_number.clone(), pi);
-                }
-                (lc, Vec::new(), lp, pmap, false)
-            };
+            }
+            let mut lp = Vec::with_capacity(fp.pads.len());
+            let mut lp_th = Vec::with_capacity(fp.pads.len());
+            let mut lp_r = Vec::with_capacity(fp.pads.len());
+            let mut pmap = BTreeMap::new();
+            for (pi, p) in fp.pads.iter().enumerate() {
+                lp.push((p.local_x, p.local_y));
+                lp_th.push(p.kind != PadKind::Smd || p.drill_mm.is_some());
+                let d_mm = p.drill_mm.unwrap_or(0.0);
+                lp_r.push(0.5 * p.size_w.max(p.size_h).max(d_mm));
+                pmap.insert(p.number.clone(), pi);
+            }
+            (lc, opp, lp, lp_th, lp_r, pmap, has_th)
+        } else {
+            let lc = vec![(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+            let mut lp = Vec::new();
+            let mut lp_th = Vec::new();
+            let mut lp_r = Vec::new();
+            let mut pmap = BTreeMap::new();
+            for (pi, p) in comp.pads.iter().enumerate() {
+                lp.push((0.0, 0.0));
+                lp_th.push(false);
+                lp_r.push(0.25);
+                pmap.insert(p.pad_number.clone(), pi);
+            }
+            (lc, Vec::new(), lp, lp_th, lp_r, pmap, false)
+        };
 
         let courtyard_area = polygon_abs_area(&local_courtyard);
         let approx_radius = (courtyard_area / std::f64::consts::PI).sqrt().max(0.45);
         total_area += courtyard_area;
         let pad_count = local_pads.len().max(comp.pads.len());
-        let is_passive_2pin = pad_count <= 2 && !has_thru_hole;
+        let is_passive_2pin =
+            is_back_eligible_passive(board, comp, pad_count, has_thru_hole, courtyard_area);
 
         let is_locked = matches!(comp.constraint, PlacementConstraint::Locked);
         let skip_placed = cfg.only_unplaced && comp.placement.is_some();
-        let in_frozen_block = comp
+        let block_idx = comp
             .block_id
             .as_ref()
-            .is_some_and(|bid| !movable_block_ids.contains(bid));
+            .and_then(|bid| movable_block_order.get(bid).copied());
+        let in_frozen_block = comp.block_id.as_ref().is_some_and(|bid| {
+            board.blocks.contains_key(bid)
+                && !movable_block_ids.contains(bid)
+                && !unplaced_unlocked_block_ids.contains(bid)
+        });
         let movable = selected_set.contains(comp.path.as_str())
             && !is_locked
             && !in_frozen_block
@@ -1013,7 +1412,7 @@ pub(super) fn build_solver_ctx(
         }
 
         let can_flip_side = movable
-            && comp.block_id.is_none()
+            && block_idx.is_none()
             && !matches!(comp.constraint, PlacementConstraint::SlideSegment { .. })
             && match cfg.sides {
                 SidePolicy::Front => false,
@@ -1027,12 +1426,21 @@ pub(super) fn build_solver_ctx(
             } else {
                 0.5
             };
+            let side = if cfg.sides == SidePolicy::Front
+                && movable
+                && block_idx.is_none()
+                && !matches!(comp.constraint, PlacementConstraint::SlideSegment { .. })
+            {
+                ComponentSide::Front
+            } else {
+                pl.side
+            };
             CompPose {
                 placed: true,
                 u: pl.u,
                 v: pl.v,
                 rot_deg: pl.rot_deg,
-                side: pl.side,
+                side,
                 slide_t,
             }
         } else {
@@ -1052,7 +1460,12 @@ pub(super) fn build_solver_ctx(
             constraint: comp.constraint.clone(),
             movable,
             can_flip_side,
-            block_id: comp.block_id.clone(),
+            block_id: if block_idx.is_some() {
+                comp.block_id.clone()
+            } else {
+                None
+            },
+            block_idx,
             pad_count,
             has_thru_hole,
             local_courtyard,
@@ -1060,6 +1473,8 @@ pub(super) fn build_solver_ctx(
             courtyard_area,
             approx_radius,
             local_pads,
+            local_pad_thru_hole,
+            local_pad_radii,
             pad_num_to_idx,
         });
         poses.push(pose);
@@ -1069,17 +1484,45 @@ pub(super) fn build_solver_ctx(
     for bid in &movable_block_ids {
         if let Some(blk) = board.blocks.get(bid) {
             let mut members = Vec::new();
+            let mut member_set = BTreeSet::new();
             for m in &blk.members {
                 if let Some(&ci) = path_to_idx.get(m) {
                     let p = poses[ci];
                     members.push((ci, p.u, p.v, p.rot_deg, p.side));
+                    member_set.insert(ci);
                 }
             }
+            let local_tracks: Vec<BlockLocalTrack> = board
+                .tracks
+                .iter()
+                .filter(|t| matches!(&t.provenance, Provenance::Block { id } if id == bid))
+                .map(|t| BlockLocalTrack {
+                    is_front: t.layer == "F.Cu",
+                    is_back: t.layer == "B.Cu",
+                    width_mm: t.width_mm,
+                    rel_start: Point2D::new(t.start.u - blk.anchor.u, t.start.v - blk.anchor.v),
+                    rel_end: Point2D::new(t.end.u - blk.anchor.u, t.end.v - blk.anchor.v),
+                })
+                .collect();
+            let local_vias: Vec<BlockLocalVia> = board
+                .vias
+                .iter()
+                .filter(|v| matches!(&v.provenance, Provenance::Block { id } if id == bid))
+                .map(|v| BlockLocalVia {
+                    diameter_mm: v.diameter_mm,
+                    spans_front: board.via_spans_layer(v, "F.Cu"),
+                    spans_back: board.via_spans_layer(v, "B.Cu"),
+                    rel_at: Point2D::new(v.at.u - blk.anchor.u, v.at.v - blk.anchor.v),
+                })
+                .collect();
             unlocked_blocks.push(UnlockedBlockSpec {
                 id: bid.clone(),
                 orig_anchor: blk.anchor,
                 orig_rot_deg: blk.rot_deg,
                 members,
+                member_set,
+                local_tracks,
+                local_vias,
             });
         }
     }
@@ -1100,23 +1543,21 @@ pub(super) fn build_solver_ctx(
                 .or_else(|| ref_to_idx.get(&pref.component_ref))
                 .copied();
             if let Some(ci) = ci_opt {
-                let pi = comps[ci]
-                    .pad_num_to_idx
-                    .get(&pref.pad_number)
-                    .copied()
-                    .unwrap_or(0);
-                pad_set.insert((ci, pi));
+                if let Some(&pi) = comps[ci].pad_num_to_idx.get(&pref.pad_number) {
+                    pad_set.insert((ci, pi));
+                } else if comps[ci].local_pads.is_empty() {
+                    pad_set.insert((ci, 0));
+                }
             }
         }
         for (ci, comp) in board.components.iter().enumerate() {
             for binding in &comp.pads {
                 if binding.net.as_deref() == Some(net.name.as_str()) {
-                    let pi = comps[ci]
-                        .pad_num_to_idx
-                        .get(&binding.pad_number)
-                        .copied()
-                        .unwrap_or(0);
-                    pad_set.insert((ci, pi));
+                    if let Some(&pi) = comps[ci].pad_num_to_idx.get(&binding.pad_number) {
+                        pad_set.insert((ci, pi));
+                    } else if comps[ci].local_pads.is_empty() {
+                        pad_set.insert((ci, 0));
+                    }
                 }
             }
         }
@@ -1134,18 +1575,49 @@ pub(super) fn build_solver_ctx(
                 }
             }
             let net_idx = nets.len();
-            if net.role == NetRole::Signal && pads.len() <= 5 && chords.len() < 420 {
-                for k in 0..(pads.len() - 1) {
-                    let (ca, pa) = pads[k];
-                    let (cb, pb) = pads[k + 1];
-                    if ca != cb {
-                        chords.push(SignalChord {
-                            net_idx,
-                            comp_a: ca,
-                            pad_a: pa,
-                            comp_b: cb,
-                            pad_b: pb,
-                        });
+            if net.role == NetRole::Signal && pads.len() <= 6 && chords.len() < 1200 {
+                let all_placed_for_mst = pads.iter().all(|&(ci, _)| poses[ci].placed);
+                if all_placed_for_mst && pads.len() > 2 {
+                    let pts: Vec<Point2D> = pads
+                        .iter()
+                        .map(|&(ci, pi)| {
+                            let pl = Placement {
+                                u: poses[ci].u,
+                                v: poses[ci].v,
+                                rot_deg: poses[ci].rot_deg,
+                                side: poses[ci].side,
+                            };
+                            let (lx, ly) =
+                                comps[ci].local_pads.get(pi).copied().unwrap_or((0.0, 0.0));
+                            pl.local_to_board(lx, ly)
+                        })
+                        .collect();
+                    for (ia, ib, _) in mst_edges(&pts) {
+                        let (ca, pa) = pads[ia];
+                        let (cb, pb) = pads[ib];
+                        if ca != cb {
+                            chords.push(SignalChord {
+                                net_idx,
+                                comp_a: ca,
+                                pad_a: pa,
+                                comp_b: cb,
+                                pad_b: pb,
+                            });
+                        }
+                    }
+                } else {
+                    for k in 0..(pads.len() - 1) {
+                        let (ca, pa) = pads[k];
+                        let (cb, pb) = pads[k + 1];
+                        if ca != cb {
+                            chords.push(SignalChord {
+                                net_idx,
+                                comp_a: ca,
+                                pad_a: pa,
+                                comp_b: cb,
+                                pad_b: pb,
+                            });
+                        }
                     }
                 }
             }
@@ -1300,6 +1772,8 @@ pub(super) fn build_solver_ctx(
             keepouts,
             channel_margin_mm: cfg.channel_margin_mm.max(0.0),
             crtyd_clearance_mm: board.rules.courtyard_clearance_mm.max(0.0),
+            edge_clearance_mm: board.rules.edge_clearance_mm.max(0.0),
+            min_clearance_mm: board.rules.min_clearance_mm.max(0.0),
             default_pitch_mm,
             copper_layers: board.stackup.copper_layers.len().max(1),
         },

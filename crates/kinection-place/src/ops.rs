@@ -2,7 +2,7 @@ use crate::error::PlaceError;
 use crate::validate::validate_placement;
 use kinection_model::{
     normalize_angle_deg, BoardState, ComponentSide, Diagnostic, Placement, PlacementConstraint,
-    Point2D,
+    Point2D, Provenance,
 };
 
 const SLIDE_TOLERANCE_MM: f64 = 0.02;
@@ -40,6 +40,7 @@ pub fn set_placements_batch(
 
     let mut trial = board.clone();
     let mut affected = Vec::with_capacity(items.len());
+    let mut constraint_updated = std::collections::BTreeSet::new();
     for (target, placement_opt, constraint_opt) in items {
         let comp = trial
             .find_component_mut(target)
@@ -49,9 +50,41 @@ pub fn set_placements_batch(
         }
         if let Some(c) = constraint_opt {
             comp.constraint = c.clone();
+            constraint_updated.insert(comp.path.clone());
         }
         if !affected.contains(&comp.path) {
             affected.push(comp.path.clone());
+        }
+    }
+
+    // Keep RelocatableBlock::locked synchronized when member constraints are batch-updated.
+    if !constraint_updated.is_empty() {
+        let lock_map: std::collections::BTreeMap<String, bool> = trial
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    c.path.clone(),
+                    matches!(c.constraint, PlacementConstraint::Locked),
+                )
+            })
+            .collect();
+        for blk in trial.blocks.values_mut() {
+            if blk.members.is_empty() || !blk.members.iter().any(|m| constraint_updated.contains(m))
+            {
+                continue;
+            }
+            if blk
+                .members
+                .iter()
+                .all(|m| lock_map.get(m).copied().unwrap_or(false))
+            {
+                blk.locked = true;
+            } else if blk.members.iter().any(|m| {
+                constraint_updated.contains(m) && !lock_map.get(m).copied().unwrap_or(false)
+            }) {
+                blk.locked = false;
+            }
         }
     }
 
@@ -70,11 +103,37 @@ pub fn move_component(
     flip_side: bool,
     force_unlock: bool,
 ) -> Result<Vec<Diagnostic>, PlaceError> {
-    let (comp_path, final_placement) = {
+    let (comp_path, final_placement, detach_block) = {
         let comp = board
             .find_component(target)
             .ok_or_else(|| PlaceError::instance_not_found(target))?;
         let cur_pl = comp.placement;
+
+        // Enforce RelocatableBlock lock and protect captured rigid internal copper from accidental
+        // single-member tearing unless `force_unlock` is explicitly passed.
+        let mut detach_block: Option<String> = None;
+        if let Some(bid) = comp.block_id.as_deref() {
+            if let Some(blk) = board.blocks.get(bid) {
+                let has_captured_copper = board
+                    .tracks
+                    .iter()
+                    .any(|t| matches!(&t.provenance, Provenance::Block { id } if id == bid))
+                    || board
+                        .vias
+                        .iter()
+                        .any(|v| matches!(&v.provenance, Provenance::Block { id } if id == bid));
+                if (blk.locked || has_captured_copper) && !force_unlock {
+                    return Err(PlaceError::anchor_locked(
+                        &comp.path,
+                        cur_pl.map(Placement::position),
+                    ));
+                }
+                if has_captured_copper && force_unlock {
+                    detach_block = Some(bid.to_string());
+                }
+            }
+        }
+
         let side = if flip_side {
             cur_pl.map_or(ComponentSide::Back, |p| p.side.flipped())
         } else {
@@ -144,11 +203,38 @@ pub fn move_component(
             }
         }
 
-        (comp.path.clone(), Placement::new(pos.u, pos.v, rot, side))
+        (
+            comp.path.clone(),
+            Placement::new(pos.u, pos.v, rot, side),
+            detach_block,
+        )
     };
 
     if let Some(comp) = board.find_component_mut(&comp_path) {
         comp.placement = Some(final_placement);
+        if detach_block.is_some() {
+            comp.block_id = None;
+        }
+    }
+    if let Some(bid) = detach_block {
+        let mut emptied = false;
+        if let Some(blk) = board.blocks.get_mut(&bid) {
+            blk.members.retain(|m| m != &comp_path);
+            emptied = blk.members.is_empty();
+        }
+        if emptied {
+            board.blocks.remove(&bid);
+            for seg in &mut board.tracks {
+                if matches!(&seg.provenance, Provenance::Block { id } if id == &bid) {
+                    seg.provenance = Provenance::Manual;
+                }
+            }
+            for via in &mut board.vias {
+                if matches!(&via.provenance, Provenance::Block { id } if id == &bid) {
+                    via.provenance = Provenance::Manual;
+                }
+            }
+        }
     }
 
     let validation = validate_placement(board);
@@ -168,10 +254,15 @@ pub fn nudge_component(
         let comp = board
             .find_component(target)
             .ok_or_else(|| PlaceError::instance_not_found(target))?;
+        let block_locked = comp
+            .block_id
+            .as_deref()
+            .and_then(|bid| board.blocks.get(bid))
+            .is_some_and(|blk| blk.locked);
         (
             comp.path.clone(),
             comp.placement,
-            matches!(comp.constraint, PlacementConstraint::Locked),
+            matches!(comp.constraint, PlacementConstraint::Locked) || block_locked,
         )
     };
 

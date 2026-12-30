@@ -3,6 +3,7 @@ use kinection_model::{
     normalize_angle_deg, ComponentSide, DeterministicRng, PlacementConstraint, Point2D,
 };
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 /// Hierarchical macro representation unifying unlocked `RelocatableBlock`s,
 /// auto-clustered IC + decoupling-cap subsystems, and standalone movable components.
@@ -127,6 +128,29 @@ pub(super) fn build_macro_units(ctx: &SolverCtx) -> Vec<MacroUnit> {
                 sats.push(d.cap_idx);
             }
         }
+        // Also cluster dedicated 2-pin passives connected exclusively to this hub IC.
+        for &ci in &ctx.movable_indices {
+            if sats.len() >= 28 {
+                break;
+            }
+            if assigned.contains(&ci)
+                || ctx.comps[ci].pad_count != 2
+                || ctx.comps[ci].has_thru_hole
+                || ctx.comps[ci].courtyard_area > 12.0
+                || !matches!(
+                    ctx.comps[ci].constraint,
+                    PlacementConstraint::Free | PlacementConstraint::RegionBox { .. }
+                )
+            {
+                continue;
+            }
+            let nbrs = &ctx.comp_neighbors[ci];
+            if nbrs.len() == 1 && nbrs[0].0 == hub_idx {
+                assigned.insert(ci);
+                sat_area += ctx.comps[ci].courtyard_area;
+                sats.push(ci);
+            }
+        }
         let eff_area =
             ctx.comps[hub_idx].courtyard_area + sat_area * 0.85 + ctx.channel_margin_mm * 3.0;
         let rad = (eff_area / std::f64::consts::PI)
@@ -160,7 +184,7 @@ pub(super) fn build_macro_units(ctx: &SolverCtx) -> Vec<MacroUnit> {
 }
 
 /// Transform all member poses of an unlocked `RelocatableBlock` to `(new_anchor, delta_rot_deg)`
-/// relative to its original `orig_anchor` and `orig_rot_deg`.
+/// relative to its original `orig_anchor` and `orig_rot_deg`, returning the clamped anchor actually applied.
 pub(super) fn apply_block_pose(
     ctx: &SolverCtx,
     blk: &UnlockedBlockSpec,
@@ -168,14 +192,16 @@ pub(super) fn apply_block_pose(
     delta_rot_deg: f64,
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
-) {
+) -> Point2D {
+    let margin_u = 1.0_f64.min(ctx.outer_bbox.width() * 0.25);
+    let margin_v = 1.0_f64.min(ctx.outer_bbox.height() * 0.25);
     let clamped_anchor = Point2D::new(
         new_anchor
             .u
-            .clamp(ctx.outer_bbox.u0 + 1.0, ctx.outer_bbox.u1 - 1.0),
+            .clamp(ctx.outer_bbox.u0 + margin_u, ctx.outer_bbox.u1 - margin_u),
         new_anchor
             .v
-            .clamp(ctx.outer_bbox.v0 + 1.0, ctx.outer_bbox.v1 - 1.0),
+            .clamp(ctx.outer_bbox.v0 + margin_v, ctx.outer_bbox.v1 - margin_v),
     );
     for &(ci, orig_u, orig_v, orig_rot, orig_side) in &blk.members {
         let rotated = Point2D::new(orig_u, orig_v).rotate_around(blk.orig_anchor, delta_rot_deg);
@@ -190,6 +216,7 @@ pub(super) fn apply_block_pose(
         poses[ci] = p;
         geoms[ci] = ctx.compute_geom(ci, p);
     }
+    clamped_anchor
 }
 
 /// Rigidly translate and rotate an `IcSubsystem` (hub + placed satellites) around the hub center.
@@ -345,14 +372,15 @@ pub(super) fn local_candidate_cost(
     cost
 }
 
-/// Place decoupling capacitors around `hub_idx` respecting `channel_margin_mm`, `limit_mm`,
-/// and back-side availability (`can_flip_side`).
+/// Place decoupling capacitors and dedicated 2-pin satellites around `hub_idx` respecting
+/// `channel_margin_mm`, `limit_mm`, back-side availability (`can_flip_side`), and wall-clock budget.
 pub(super) fn place_satellites_around_hub(
     ctx: &SolverCtx,
     hub_idx: usize,
     satellites: &[usize],
     poses: &mut [CompPose],
     geoms: &mut [CompGeomCache],
+    deadline: Option<Instant>,
     _rng: &mut DeterministicRng,
 ) {
     if !poses[hub_idx].placed || satellites.is_empty() {
@@ -383,22 +411,60 @@ pub(super) fn place_satellites_around_hub(
     let cardinal_rots = [0.0, 90.0, 180.0, 270.0];
     let hub_center = Point2D::new(poses[hub_idx].u, poses[hub_idx].v);
 
-    for cap_idx in ordered {
-        let Some(spec) = ctx
+    for (sat_ord, cap_idx) in ordered.into_iter().enumerate() {
+        let mut hub_pads: Vec<Point2D> = if let Some(spec) = ctx
             .decouples
             .iter()
             .find(|d| d.hub_idx == hub_idx && d.cap_idx == cap_idx)
-        else {
-            continue;
-        };
-        let hub_pads: Vec<Point2D> = if spec.hub_pads.is_empty() {
-            vec![hub_center]
+        {
+            if spec.hub_pads.is_empty() {
+                vec![hub_center]
+            } else {
+                spec.hub_pads
+                    .iter()
+                    .filter_map(|&pi| geoms[hub_idx].pad_centers.get(pi).copied())
+                    .collect()
+            }
         } else {
-            spec.hub_pads
-                .iter()
-                .filter_map(|&pi| geoms[hub_idx].pad_centers.get(pi).copied())
-                .collect()
+            // Dedicated 2-pin passive (e.g. crystal / pull-up): find connected pad(s) on `hub_idx`.
+            let mut pts = Vec::new();
+            for net in &ctx.nets {
+                let touches_cap = net.pads.iter().any(|&(ci, _)| ci == cap_idx);
+                if touches_cap {
+                    for &(ci, pi) in &net.pads {
+                        if ci == hub_idx {
+                            if let Some(&pt) = geoms[hub_idx].pad_centers.get(pi) {
+                                pts.push(pt);
+                            }
+                        }
+                    }
+                }
+            }
+            if pts.is_empty() {
+                vec![hub_center]
+            } else {
+                pts
+            }
         };
+
+        // Bound multi-pin supply rail probes to at most 6 well-spread distinct hub pads so
+        // 20-pin VDD rails stay fast and spread caps cleanly around the perimeter.
+        if hub_pads.len() > 6 {
+            let stride = hub_pads.len() as f64 / 6.0;
+            let offset = sat_ord % hub_pads.len();
+            let mut sampled = Vec::with_capacity(6);
+            for k in 0..6 {
+                let idx = (offset + ((k as f64) * stride).floor() as usize) % hub_pads.len();
+                let pt = hub_pads[idx];
+                if !sampled.iter().any(|&p: &Point2D| p.dist(pt) < 0.3) {
+                    sampled.push(pt);
+                }
+            }
+            if !sampled.is_empty() {
+                hub_pads = sampled;
+            }
+        }
+
         let target = neighbor_attraction_target(ctx, cap_idx, poses);
         let sides: &[ComponentSide] = if ctx.comps[cap_idx].can_flip_side {
             &[ComponentSide::Back, ComponentSide::Front]
@@ -409,8 +475,9 @@ pub(super) fn place_satellites_around_hub(
         let mut best_pose = None;
         let mut best_geom = None;
         let mut best_cost = f64::INFINITY;
+        let budget_expired = deadline.is_some_and(|d| Instant::now() >= d);
 
-        for &side in sides {
+        'probe: for &side in sides {
             for &hp in &hub_pads {
                 let base_ang = if hp.dist(hub_center) > 1e-4 {
                     (hp.v - hub_center.v).atan2(hp.u - hub_center.u)
@@ -419,13 +486,20 @@ pub(super) fn place_satellites_around_hub(
                 };
                 // On opposite side of an SMD IC, probe directly under/near the pad first!
                 let start_step = if side != poses[hub_idx].side { 0 } else { 1 };
-                for r_step in start_step..=15 {
+                let max_step = if budget_expired { 4 } else { 11 };
+                for r_step in start_step..=max_step {
                     let radius = if r_step == 0 {
                         0.15
                     } else {
-                        0.50 + 0.30 * (r_step as f64)
+                        0.50 + 0.42 * (r_step as f64)
                     };
-                    let spokes = if r_step == 0 { 4 } else { 16 };
+                    let spokes = if r_step == 0 {
+                        4
+                    } else if budget_expired {
+                        6
+                    } else {
+                        12
+                    };
                     for a_step in 0..spokes {
                         let ang =
                             base_ang + (a_step as f64) * std::f64::consts::TAU / (spokes as f64);
@@ -451,6 +525,9 @@ pub(super) fn place_satellites_around_hub(
                                 best_geom = Some(g);
                             }
                         }
+                    }
+                    if best_cost < 10_000.0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                        break 'probe;
                     }
                 }
             }

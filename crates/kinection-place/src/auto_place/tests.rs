@@ -459,3 +459,375 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
         "Expected PassivesBack to place decoupling cap(s) on B.Cu"
     );
 }
+
+#[test]
+fn test_audit_passives_back_filter_and_front_reset() {
+    let mut board = BoardState::new(
+        "passives_filter",
+        LayerStackup::two_layer(1.6),
+        DesignRules::default(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 30.0, 20.0);
+    board.footprints.insert(
+        "SMD2".into(),
+        FootprintDef {
+            footprint_id: "SMD2".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.5,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.5,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            courtyards: vec![vec![(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+
+    for (path, refdes, side) in [
+        ("J_PWR", "J1", ComponentSide::Front),
+        ("SW_BTN", "SW1", ComponentSide::Front),
+        ("D_LED", "D1", ComponentSide::Front),
+        ("TP_1", "TP1", ComponentSide::Front),
+        ("R_BACK", "R1", ComponentSide::Back),
+        ("C_OK", "C1", ComponentSide::Front),
+    ] {
+        board.components.push(ComponentInstance {
+            uuid: path.into(),
+            path: path.into(),
+            module_name: "M".into(),
+            refdes: refdes.into(),
+            value: "V".into(),
+            footprint_id: "SMD2".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![
+                ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("SIG".into()),
+                },
+                ComponentPadBinding {
+                    pad_number: "2".into(),
+                    port_name: "2".into(),
+                    etype: "passive".into(),
+                    net: Some("GND".into()),
+                },
+            ],
+            placement: Some(Placement::new(10.0, 10.0, 0.0, side)),
+            constraint: PlacementConstraint::Free,
+            block_id: None,
+            silk: None,
+        });
+    }
+
+    let (ctx_pb, _) = build_solver_ctx(
+        &board,
+        &AutoPlaceConfig {
+            sides: SidePolicy::PassivesBack,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .unwrap();
+    let flip_of = |p: &str| {
+        ctx_pb
+            .comps
+            .iter()
+            .find(|c| c.path == p)
+            .unwrap()
+            .can_flip_side
+    };
+    assert!(!flip_of("J_PWR"), "2-pin connector must NOT flip to B.Cu");
+    assert!(!flip_of("SW_BTN"), "2-pin switch must NOT flip to B.Cu");
+    assert!(!flip_of("D_LED"), "2-pin LED/diode must NOT flip to B.Cu");
+    assert!(!flip_of("TP_1"), "Testpoint must NOT flip to B.Cu");
+    assert!(flip_of("R_BACK"), "2-pin SMD resistor may flip to B.Cu");
+    assert!(flip_of("C_OK"), "2-pin SMD capacitor may flip to B.Cu");
+
+    // Running SidePolicy::Front must reset previously Back-side movable R_BACK back to F.Cu!
+    let rep = auto_place(
+        &mut board,
+        &AutoPlaceConfig {
+            sides: SidePolicy::Front,
+            iterations: 300,
+            seed: 7,
+            ..AutoPlaceConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.validation.overlaps.is_empty());
+    for comp in &board.components {
+        assert_eq!(
+            comp.placement.unwrap().side,
+            ComponentSide::Front,
+            "{} should be on F.Cu under SidePolicy::Front",
+            comp.path
+        );
+    }
+}
+
+#[test]
+fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
+    use crate::blocks::move_block;
+    use crate::ops::{move_component, set_lock};
+    use kinection_model::codes;
+
+    let mut board = BoardState::new(
+        "audit_blk_est",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline.outer = Contour::rect(0.0, 0.0, 50.0, 30.0);
+    board
+        .footprints
+        .insert("BUS6".into(), make_bus_ic_fp("BUS6", 6, 0.8));
+    board.footprints.insert(
+        "R0402".into(),
+        FootprintDef {
+            footprint_id: "R0402".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.5,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.5,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.5,
+                    size_h: 0.5,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            courtyards: vec![vec![(-0.9, -0.5), (0.9, -0.5), (0.9, 0.5), (-0.9, 0.5)]],
+            silk_lines: Vec::new(),
+            fab_lines: Vec::new(),
+            raw_kicad_mod: None,
+        },
+    );
+
+    // 1. Passing GND trunk through a block envelope must NOT be hijacked by define_block!
+    for (path, refdes, u) in [("B.R1", "R1", 10.0), ("B.R2", "R2", 13.0)] {
+        board.components.push(ComponentInstance {
+            uuid: path.into(),
+            path: path.into(),
+            module_name: "R".into(),
+            refdes: refdes.into(),
+            value: "1k".into(),
+            footprint_id: "R0402".into(),
+            mpn: None,
+            dnp: false,
+            properties: BTreeMap::new(),
+            pads: vec![
+                ComponentPadBinding {
+                    pad_number: "1".into(),
+                    port_name: "1".into(),
+                    etype: "passive".into(),
+                    net: Some("INT_SIG".into()),
+                },
+                ComponentPadBinding {
+                    pad_number: "2".into(),
+                    port_name: "2".into(),
+                    etype: "passive".into(),
+                    net: Some("GND".into()),
+                },
+            ],
+            placement: Some(Placement::new(u, 15.0, 0.0, ComponentSide::Front)),
+            constraint: PlacementConstraint::Free,
+            block_id: None,
+            silk: None,
+        });
+    }
+    board.nets.push(NetDef {
+        name: "INT_SIG".into(),
+        width_mm: None,
+        clearance_mm: None,
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Signal,
+        pads: Vec::new(),
+    });
+    board.nets.push(NetDef {
+        name: "GND".into(),
+        width_mm: None,
+        clearance_mm: None,
+        current: None,
+        netclass: None,
+        diffpair: None,
+        role: NetRole::Pour,
+        pads: Vec::new(),
+    });
+    let p1 = board.component_world_pads(&board.components[0])[0].center;
+    let p2 = board.component_world_pads(&board.components[1])[0].center;
+    board.tracks.push(TrackSegment {
+        id: "t_int".into(),
+        net: "INT_SIG".into(),
+        layer: "F.Cu".into(),
+        width_mm: 0.2,
+        start: p1,
+        end: p2,
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+    // Unrelated passing GND segment inside bbox that does NOT touch B.R1/B.R2 pads
+    board.tracks.push(TrackSegment {
+        id: "t_gnd_pass".into(),
+        net: "GND".into(),
+        layer: "B.Cu".into(),
+        width_mm: 0.4,
+        start: Point2D::new(9.5, 14.0),
+        end: Point2D::new(13.5, 14.0),
+        provenance: Provenance::Manual,
+        locked: false,
+    });
+
+    define_block(&mut board, "blk_a", &["B.*".into()], None, true).unwrap();
+    assert_eq!(
+        board.tracks[0].provenance,
+        Provenance::Block { id: "blk_a".into() }
+    );
+    assert_eq!(
+        board.tracks[1].provenance,
+        Provenance::Manual,
+        "Unrelated passing GND trunk must NOT be hijacked into block"
+    );
+
+    // Individual member move on block with captured copper must be rejected without force_unlock
+    let tear_err = move_component(
+        &mut board,
+        "B.R1",
+        Point2D::new(20.0, 20.0),
+        None,
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(tear_err.code(), Some(codes::ANCHOR_LOCKED));
+
+    // Locking the block must reject move_block
+    set_lock(&mut board, &["block:blk_a".into()], true).unwrap();
+    let lock_err = move_block(&mut board, "blk_a", Point2D::new(25.0, 15.0), 0.0).unwrap_err();
+    assert_eq!(lock_err.code(), Some(codes::ANCHOR_LOCKED));
+    set_lock(&mut board, &["block:blk_a".into()], false).unwrap();
+
+    // 2. Verify pin_swap_hints excludes connectors & power/clock nets while catching true GPIO twists!
+    let mut est_board = BoardState::new(
+        "pin_swap_safety",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    est_board.outline.outer = Contour::rect(0.0, 0.0, 40.0, 30.0);
+    est_board
+        .footprints
+        .insert("BUS6".into(), make_bus_ic_fp("BUS6", 6, 0.8));
+
+    let make_ic = |path: &str, refdes: &str, u: f64, rot: f64, nets: [&str; 6]| ComponentInstance {
+        uuid: path.into(),
+        path: path.into(),
+        module_name: "IC".into(),
+        refdes: refdes.into(),
+        value: "IC".into(),
+        footprint_id: "BUS6".into(),
+        mpn: None,
+        dnp: false,
+        properties: BTreeMap::new(),
+        pads: (0..6)
+            .map(|i| ComponentPadBinding {
+                pad_number: (i + 1).to_string(),
+                port_name: nets[i].into(),
+                etype: "bidirectional".into(),
+                net: Some(nets[i].into()),
+            })
+            .collect(),
+        placement: Some(Placement::new(u, 15.0, rot, ComponentSide::Front)),
+        constraint: PlacementConstraint::Locked,
+        block_id: None,
+        silk: None,
+    };
+
+    // Connector J1 (must NOT get swap hints) paired with MCU U1 (twisted GPIO0/GPIO1 + twisted SCLK/VDD!)
+    est_board.components.push(make_ic(
+        "J_BUS",
+        "J1",
+        10.0,
+        0.0,
+        ["GPIO0", "GPIO1", "SCLK", "VDD_IO", "GPIO2", "GPIO3"],
+    ));
+    est_board.components.push(make_ic(
+        "U_MCU",
+        "U1",
+        24.0,
+        180.0,
+        ["GPIO3", "GPIO2", "SCLK", "VDD_IO", "GPIO0", "GPIO1"],
+    ));
+    for n in ["GPIO0", "GPIO1", "SCLK", "VDD_IO", "GPIO2", "GPIO3"] {
+        est_board.nets.push(NetDef {
+            name: n.into(),
+            width_mm: None,
+            clearance_mm: None,
+            current: None,
+            netclass: None,
+            diffpair: None,
+            role: NetRole::Signal,
+            pads: Vec::new(),
+        });
+    }
+
+    let est = estimate_routing_capacity(&est_board);
+    assert!(
+        est.pin_swap_hints.iter().all(|h| h.component != "J_BUS"),
+        "Must NOT suggest pin swaps on connector J_BUS: {:?}",
+        est.pin_swap_hints
+    );
+    assert!(
+        est.pin_swap_hints.iter().all(|h| h.net_a != "SCLK"
+            && h.net_b != "SCLK"
+            && h.net_a != "VDD_IO"
+            && h.net_b != "VDD_IO"),
+        "Must NOT suggest swapping clock or power nets: {:?}",
+        est.pin_swap_hints
+    );
+    assert!(
+        est.pin_swap_hints
+            .iter()
+            .any(|h| h.component == "U_MCU" && h.net_a.starts_with("GPIO")),
+        "Expected GPIO pin swap hint on U_MCU, got {:?}",
+        est.pin_swap_hints
+    );
+}
