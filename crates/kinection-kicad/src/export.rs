@@ -812,6 +812,9 @@ fn transform_raw_kicad_mod(
                                 silk_override_in_pcb_local(pl, silk.du, silk.dv, silk.rot_deg);
                             set_at_child(&mut node, cx, cy, Some(ang));
                             set_hide_flag(&mut node, silk.hidden);
+                            if let Some(sz) = silk.size_mm {
+                                set_property_font_size(&mut node, sz);
+                            }
                         }
                     }
                     "Value" => {
@@ -870,7 +873,7 @@ fn transform_raw_kicad_mod(
                         let (cx, cy, ang) = extract_at_xya(&node);
                         (cx, cy, ang, orig_hidden)
                     };
-                    extra_props.push(make_property_node(
+                    let mut prop = make_property_node(
                         "Reference",
                         &comp.refdes,
                         cx,
@@ -880,7 +883,11 @@ fn transform_raw_kicad_mod(
                         hidden,
                         is_back,
                         &deterministic_uuid(&["fp-prop", &comp.uuid, "Reference"]),
-                    ));
+                    );
+                    if let Some(sz) = comp.silk.and_then(|s| s.size_mm) {
+                        set_property_font_size(&mut prop, sz);
+                    }
+                    extra_props.push(prop);
                     continue;
                 } else if kind == "value" {
                     if raw_has_val_prop {
@@ -924,8 +931,10 @@ fn transform_raw_kicad_mod(
                     .and_then(Sexpr::as_atom)
                     .unwrap_or("")
                     .to_string();
-                let keep_pad =
-                    transform_pad_node(&mut node, comp, &pad_num, pad_idx, pl, is_back, net_codes);
+                let zc = board.effective_pad_zone_connect(comp, &pad_num);
+                let keep_pad = transform_pad_node(
+                    &mut node, comp, &pad_num, pad_idx, pl, is_back, net_codes, zc,
+                );
                 pad_idx += 1;
                 if keep_pad {
                     body_children.push(node);
@@ -963,7 +972,7 @@ fn transform_raw_kicad_mod(
                 false,
             ),
         };
-        extra_props.push(make_property_node(
+        let mut prop = make_property_node(
             "Reference",
             &comp.refdes,
             cx,
@@ -973,7 +982,11 @@ fn transform_raw_kicad_mod(
             hidden,
             is_back,
             &deterministic_uuid(&["fp-prop", &comp.uuid, "Reference"]),
-        ));
+        );
+        if let Some(sz) = comp.silk.and_then(|s| s.size_mm) {
+            set_property_font_size(&mut prop, sz);
+        }
+        extra_props.push(prop);
     }
     if !seen_value {
         extra_props.push(make_property_node(
@@ -1118,7 +1131,7 @@ fn synthesize_footprint_node(
         round4(if is_back { -raw_y } else { raw_y })
     };
 
-    items.push(make_property_node(
+    let mut ref_prop = make_property_node(
         "Reference",
         &comp.refdes,
         ref_cx,
@@ -1128,7 +1141,11 @@ fn synthesize_footprint_node(
         ref_hidden,
         is_back,
         &deterministic_uuid(&["synth-prop", &comp.uuid, "Reference"]),
-    ));
+    );
+    if let Some(sz) = comp.silk.and_then(|s| s.size_mm) {
+        set_property_font_size(&mut ref_prop, sz);
+    }
+    items.push(ref_prop);
     items.push(make_property_node(
         "Value",
         &comp.value,
@@ -1259,7 +1276,8 @@ fn synthesize_footprint_node(
             ));
         }
         for (pad_idx, pad) in fp.pads.iter().enumerate() {
-            if let Some(pad_node) = synthesize_pad_node(comp, pad, pad_idx, pl, net_codes) {
+            let zc = board.effective_pad_zone_connect(comp, &pad.number);
+            if let Some(pad_node) = synthesize_pad_node(comp, pad, pad_idx, pl, net_codes, zc) {
                 items.push(pad_node);
             }
         }
@@ -1283,6 +1301,7 @@ fn synthesize_pad_node(
     pad_idx: usize,
     pl: Placement,
     net_codes: &BTreeMap<String, usize>,
+    zone_connect: Option<kinection_model::ZoneConnect>,
 ) -> Option<Sexpr> {
     let is_back = pl.side == ComponentSide::Back;
     let kind_sym = match pad.kind {
@@ -1405,6 +1424,13 @@ fn synthesize_pad_node(
         }
     }
 
+    if let Some(zc) = zone_connect {
+        pad_items.push(Sexpr::list(vec![
+            Sexpr::sym("zone_connect"),
+            Sexpr::int(i64::from(zc.kicad_code())),
+        ]));
+    }
+
     pad_items.push(Sexpr::list(vec![
         Sexpr::sym("uuid"),
         Sexpr::str(pad_instance_uuid(&comp.uuid, &pad.number, pad_idx)),
@@ -1522,6 +1548,49 @@ fn ensure_text_mirror_justify(node: &mut Sexpr) {
     }
 }
 
+/// Update `(effects (font (size s s) (thickness t)))` on a footprint property node (#42).
+fn set_property_font_size(node: &mut Sexpr, size_mm: f64) {
+    let sz = round4(size_mm.clamp(0.4, 5.0));
+    let thick = round4((sz * 0.15).clamp(0.10, 0.25));
+    let Some(items) = node.as_list_mut() else {
+        return;
+    };
+    if let Some(effects) = items.iter_mut().find(|c| c.is_tagged("effects")) {
+        if let Some(eff_items) = effects.as_list_mut() {
+            if let Some(font) = eff_items.iter_mut().find(|c| c.is_tagged("font")) {
+                if let Some(font_items) = font.as_list_mut() {
+                    font_items.retain(|c| !c.is_tagged("size") && !c.is_tagged("thickness"));
+                    font_items.push(Sexpr::list(vec![
+                        Sexpr::sym("size"),
+                        Sexpr::num(sz),
+                        Sexpr::num(sz),
+                    ]));
+                    font_items.push(Sexpr::list(vec![
+                        Sexpr::sym("thickness"),
+                        Sexpr::num(thick),
+                    ]));
+                    return;
+                }
+            }
+            eff_items.push(Sexpr::list(vec![
+                Sexpr::sym("font"),
+                Sexpr::list(vec![Sexpr::sym("size"), Sexpr::num(sz), Sexpr::num(sz)]),
+                Sexpr::list(vec![Sexpr::sym("thickness"), Sexpr::num(thick)]),
+            ]));
+            return;
+        }
+    }
+    items.push(Sexpr::list(vec![
+        Sexpr::sym("effects"),
+        Sexpr::list(vec![
+            Sexpr::sym("font"),
+            Sexpr::list(vec![Sexpr::sym("size"), Sexpr::num(sz), Sexpr::num(sz)]),
+            Sexpr::list(vec![Sexpr::sym("thickness"), Sexpr::num(thick)]),
+        ]),
+    ]));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn transform_pad_node(
     node: &mut Sexpr,
     comp: &ComponentInstance,
@@ -1530,6 +1599,7 @@ fn transform_pad_node(
     pl: Placement,
     is_back: bool,
     net_codes: &BTreeMap<String, usize>,
+    zone_connect: Option<kinection_model::ZoneConnect>,
 ) -> bool {
     // Update `(layers ...)` (stripping `*.Paste` on DNP components) and check whether this pad carries copper
     let mut has_copper = false;
@@ -1624,6 +1694,13 @@ fn transform_pad_node(
                     ]));
                 }
             }
+        }
+        if let Some(zc) = zone_connect {
+            items.retain(|c| !c.is_tagged("zone_connect"));
+            items.push(Sexpr::list(vec![
+                Sexpr::sym("zone_connect"),
+                Sexpr::int(i64::from(zc.kicad_code())),
+            ]));
         }
     }
 

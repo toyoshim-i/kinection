@@ -71,12 +71,14 @@ fn build_bus_board(net_count: usize, layers: usize) -> BoardState {
             port_name: format!("P{i}"),
             etype: "bidirectional".into(),
             net: Some(net_name.clone()),
+            zone_connect: None,
         });
         right_pads.push(ComponentPadBinding {
             pad_number: (i + 1).to_string(),
             port_name: format!("P{i}"),
             etype: "bidirectional".into(),
             net: Some(net_name.clone()),
+            zone_connect: None,
         });
         board.nets.push(NetDef {
             name: net_name,
@@ -102,6 +104,7 @@ fn build_bus_board(net_count: usize, layers: usize) -> BoardState {
                     etype: "bidirectional".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -179,6 +182,7 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
         diffpair: None,
         role: NetRole::Pour,
         pads: Vec::new(),
+        zone_connect: None,
     });
     for (path, refdes, v_pos) in [("U_MCU", "U3", 7.8), ("J_USB", "J1", 21.0)] {
         board.components.push(ComponentInstance {
@@ -196,6 +200,7 @@ fn test_narrow_channel_bottleneck_then_slide_connector_succeeds() {
                 port_name: "S".into(),
                 etype: "passive".into(),
                 net: Some("SHIELD".into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(20.0, v_pos, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Free,
@@ -351,6 +356,7 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
         diffpair: None,
         role: NetRole::Pour,
         pads: Vec::new(),
+        zone_connect: None,
     });
     board.footprints.insert(
         "Test:CAP".into(),
@@ -371,6 +377,7 @@ fn test_fanout_manual_diffpair_and_serpentine_length_tuning() {
             port_name: "G".into(),
             etype: "passive".into(),
             net: Some("GND".into()),
+            zone_connect: None,
         }],
         placement: Some(Placement::new(20.0, 24.0, 0.0, ComponentSide::Front)),
         constraint: PlacementConstraint::Free,
@@ -532,12 +539,14 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
             port_name: pin.into(),
             etype: "passive".into(),
             net: Some(net_name.into()),
+            zone_connect: None,
         });
         j1_bindings.push(ComponentPadBinding {
             pad_number: pin.into(),
             port_name: pin.into(),
             etype: "passive".into(),
             net: Some(net_name.into()),
+            zone_connect: None,
         });
         board.nets.push(NetDef {
             name: net_name.into(),
@@ -563,6 +572,7 @@ fn test_offgrid_04mm_qfn_wide_power_neckdown_and_coupled_diffpair_autoroute() {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -766,6 +776,7 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
                 port_name: (*p).into(),
                 etype: "passive".into(),
                 net: Some((*n).into()),
+                zone_connect: None,
             })
             .collect(),
         placement: Some(Placement::new(15.0, 12.0, 0.0, ComponentSide::Front)),
@@ -789,12 +800,14 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("V5_IN".into()),
+                zone_connect: None,
             },
             ComponentPadBinding {
                 pad_number: "2".into(),
                 port_name: "2".into(),
                 etype: "passive".into(),
                 net: Some("GND".into()),
+                zone_connect: None,
             },
         ],
         placement: Some(Placement::new(15.0, 3.0, 0.0, ComponentSide::Front)),
@@ -822,6 +835,7 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
             pref("PWR.U1", "U1", "3"),
             pref("PWR.J1", "J1", "1"),
         ],
+        zone_connect: None,
     });
     for (name, pads) in [
         (
@@ -844,6 +858,7 @@ fn test_wide_power_net_necks_down_into_sot23_pads_without_clearance_violation() 
                 NetRole::Signal
             },
             pads,
+            zone_connect: None,
         });
     }
 
@@ -912,6 +927,7 @@ fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("V3_D".into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -935,6 +951,7 @@ fn test_high_fanout_net_routes_reachable_pads_and_names_sealed_pad() {
         diffpair: None,
         role: NetRole::Power,
         pads,
+        zone_connect: None,
     });
     // Seal P.J4 inside a box of four track/via keepouts.
     for (i, r) in [
@@ -1147,6 +1164,7 @@ fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
                 port_name: format!("P{i}"),
                 etype: "bidirectional".into(),
                 net: Some(net.clone()),
+                zone_connect: None,
             });
         }
         board.nets.push(NetDef {
@@ -1167,6 +1185,7 @@ fn test_fine_pitch_adjacent_pins_stay_routable_one_after_another() {
                     etype: "bidirectional".into(),
                 })
                 .collect(),
+            zone_connect: None,
         });
     }
     // Place U1 slightly off the 0.10 mm grid with a tight F.Cu fanout box (3.0 mm past the QFN
@@ -1305,6 +1324,7 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some(net.into()),
+                    zone_connect: None,
                 }],
                 placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
                 constraint: PlacementConstraint::Locked,
@@ -1336,6 +1356,7 @@ fn test_route_tune_meander_signal_integrity_skew_band_and_lock_warning() {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
         add_manual_route(
             &mut board,
@@ -1545,6 +1566,7 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some(net.into()),
+                    zone_connect: None,
                 }],
                 placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
                 constraint: PlacementConstraint::Locked,
@@ -1576,6 +1598,7 @@ fn test_route_tune_falls_back_to_min_skew_floor_delta() {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
     // SD2 = 13.15 mm; SD0 = 12.12 mm (1.03 mm shorter, 0.03 mm past max_skew_mm = 1.00 mm).
@@ -1698,6 +1721,7 @@ fn test_autoroute_taps_into_existing_locked_manual_trunks() {
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some(net.into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -1728,6 +1752,7 @@ fn test_autoroute_taps_into_existing_locked_manual_trunks() {
                 etype: "passive".into(),
             })
             .collect(),
+        zone_connect: None,
     });
     add_manual_route(
         &mut board,
@@ -1766,6 +1791,7 @@ fn test_autoroute_taps_into_existing_locked_manual_trunks() {
                 etype: "passive".into(),
             })
             .collect(),
+        zone_connect: None,
     });
     board.tracks.push(kinection_model::TrackSegment {
         id: "bus_spine".into(),
@@ -1846,6 +1872,7 @@ fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
             port_name: format!("P{i}"),
             etype: "bidirectional".into(),
             net: Some(net.clone()),
+            zone_connect: None,
         });
         board.nets.push(NetDef {
             name: net,
@@ -1862,6 +1889,7 @@ fn test_staggered_fanout_escapes_04mm_qfn_row_without_via_collisions() {
                 port_name: format!("P{i}"),
                 etype: "bidirectional".into(),
             }],
+            zone_connect: None,
         });
     }
     board.footprints.insert(
@@ -1967,6 +1995,7 @@ fn test_keepout_allow_nets_exempts_protected_net_and_blocks_others() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some(net.into()),
+                    zone_connect: None,
                 }],
                 placement: Some(Placement::new(u, v0, 0.0, ComponentSide::Front)),
                 constraint: PlacementConstraint::Locked,
@@ -1992,6 +2021,7 @@ fn test_keepout_allow_nets_exempts_protected_net_and_blocks_others() {
                     etype: "passive".into(),
                 })
                 .collect(),
+            zone_connect: None,
         });
     }
 
@@ -2053,6 +2083,7 @@ fn test_multilayer_twin_via_diffpair_and_zero_90deg_bends() {
                 port_name: format!("P{}", i + 1),
                 etype: "bidirectional".into(),
                 net: Some((*n).into()),
+                zone_connect: None,
             })
             .collect();
         board.components.push(ComponentInstance {
@@ -2127,6 +2158,7 @@ fn test_multilayer_twin_via_diffpair_and_zero_90deg_bends() {
                     etype: "bidirectional".into(),
                 })
                 .collect(),
+            zone_connect: None,
         });
     }
 

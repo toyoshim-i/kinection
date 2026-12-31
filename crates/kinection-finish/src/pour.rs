@@ -17,6 +17,10 @@ const MIN_REPORTED_ISLAND_AREA_MM2: f64 = 0.20;
 const PAD_TO_STITCH_VIA_GAP_MM: f64 = 0.20;
 const TOUCH_TOL_MM: f64 = 0.05;
 
+fn default_min_thermal_spokes() -> usize {
+    2
+}
+
 /// Configuration for copper pour zone creation, flooded island detection, and stitching vias.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PourConfig {
@@ -30,6 +34,13 @@ pub struct PourConfig {
     pub thermal_gap_mm: f64,
     pub thermal_bridge_width_mm: f64,
     pub stitch_pitch_mm: Option<f64>,
+    /// Minimum required thermal relief spokes before a pad is flagged as starved (default 2, #41).
+    #[serde(default = "default_min_thermal_spokes")]
+    pub min_thermal_spokes: usize,
+    /// Automatically resolve starved thermal pads: switch to `none` if a track/via already connects
+    /// the pad to the net, otherwise `solid` (#41).
+    #[serde(default)]
+    pub fix_starved: bool,
 }
 
 impl Default for PourConfig {
@@ -45,8 +56,24 @@ impl Default for PourConfig {
             thermal_gap_mm: 0.40,
             thermal_bridge_width_mm: 0.40,
             stitch_pitch_mm: Some(4.5),
+            min_thermal_spokes: 2,
+            fix_starved: false,
         }
     }
+}
+
+/// A thermal-relief pad with fewer unobstructed spokes than `min_thermal_spokes` (#41).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StarvedThermalPad {
+    pub component: String,
+    pub refdes: String,
+    pub pad: String,
+    pub layer: String,
+    pub location: Point2D,
+    pub spoke_count: usize,
+    pub has_track_or_via: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_to: Option<kinection_model::ZoneConnect>,
 }
 
 /// Metrics for a flooded 2D copper pour island on a single layer.
@@ -71,6 +98,8 @@ pub struct PourReport {
     pub islands: Vec<PourIslandInfo>,
     pub isolated_island_count: usize,
     pub unreached_pads: Vec<(String, String, Point2D)>,
+    #[serde(default)]
+    pub starved_thermals: Vec<StarvedThermalPad>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -204,6 +233,7 @@ pub fn apply_copper_pour(
             islands: Vec::new(),
             isolated_island_count: 0,
             unreached_pads: Vec::new(),
+            starved_thermals: Vec::new(),
             diagnostics: Vec::new(),
         });
     };
@@ -588,6 +618,102 @@ pub fn apply_copper_pour(
         }
     }
 
+    // Detect thermal-relief pads with fewer than `cfg.min_thermal_spokes` unobstructed spokes (#41).
+    let min_spokes = cfg.min_thermal_spokes.max(1);
+    let mut starved_thermals: Vec<StarvedThermalPad> = Vec::new();
+    let mut fix_updates: Vec<(String, String, kinection_model::ZoneConnect)> = Vec::new();
+
+    for pad in &net_pads {
+        let Some(comp) = board.find_component(&pad.component_path) else {
+            continue;
+        };
+        let eff_zc = board.effective_pad_zone_connect(comp, &pad.pad_number);
+        if matches!(
+            eff_zc,
+            Some(kinection_model::ZoneConnect::None | kinection_model::ZoneConnect::Solid)
+        ) {
+            continue;
+        }
+        let has_track_or_via = net_segs.iter().any(|seg| {
+            pad.touches_point_on_layer(seg.start, &seg.layer, seg.width_mm * 0.5 + TOUCH_TOL_MM)
+                || pad.touches_point_on_layer(
+                    seg.end,
+                    &seg.layer,
+                    seg.width_mm * 0.5 + TOUCH_TOL_MM,
+                )
+                || (pad.copper_layers.contains(&seg.layer)
+                    && point_to_segment_distance(pad.center, seg.start, seg.end)
+                        <= pad.size_w.min(pad.size_h) * 0.5 + seg.width_mm * 0.5 + TOUCH_TOL_MM)
+        }) || net_vias.iter().any(|via| {
+            pad.copper_layers
+                .iter()
+                .any(|l| board.via_spans_layer(via, l))
+                && pad.center.dist(via.at)
+                    <= pad.size_w.max(pad.size_h) * 0.5 + via.diameter_mm * 0.5 + TOUCH_TOL_MM
+        });
+
+        let pad_bb = pad.bbox();
+        let half_u = pad_bb.width() * 0.5;
+        let half_v = pad_bb.height() * 0.5;
+        let reach_u = half_u + cfg.thermal_gap_mm + 0.15;
+        let reach_v = half_v + cfg.thermal_gap_mm + 0.15;
+
+        for lg in &layer_grids {
+            if !pad.copper_layers.contains(&lg.layer) {
+                continue;
+            }
+            if !lg.grid_bbox.contains(pad.center) {
+                continue;
+            }
+            let dirs = [
+                (reach_u, 0.0),
+                (-reach_u, 0.0),
+                (0.0, reach_v),
+                (0.0, -reach_v),
+            ];
+            let mut spokes = 0usize;
+            for (du, dv) in dirs {
+                let probe = Point2D::new(pad.center.u + du, pad.center.v + dv);
+                if lg.is_point_filled(probe) {
+                    spokes += 1;
+                }
+            }
+            // Flag pads with 1..(min_spokes) spokes (starved thermal). Pads with 0 spokes are
+            // either completely outside copper or already caught by `unreached_pads`.
+            if spokes > 0 && spokes < min_spokes {
+                let resolved = if cfg.fix_starved {
+                    let target = if has_track_or_via {
+                        kinection_model::ZoneConnect::None
+                    } else {
+                        kinection_model::ZoneConnect::Solid
+                    };
+                    fix_updates.push((pad.component_path.clone(), pad.pad_number.clone(), target));
+                    Some(target)
+                } else {
+                    None
+                };
+                starved_thermals.push(StarvedThermalPad {
+                    component: pad.component_path.clone(),
+                    refdes: pad.component_ref.clone(),
+                    pad: pad.pad_number.clone(),
+                    layer: lg.layer.clone(),
+                    location: pad.center.round4(),
+                    spoke_count: spokes,
+                    has_track_or_via,
+                    resolved_to: resolved,
+                });
+            }
+        }
+    }
+
+    for (comp_path, pad_num, zc) in fix_updates {
+        if let Some(comp) = board.find_component_mut(&comp_path) {
+            if let Some(binding) = comp.pads.iter_mut().find(|p| p.pad_number == pad_num) {
+                binding.zone_connect = Some(zc);
+            }
+        }
+    }
+
     Ok(PourReport {
         net: cfg.net.clone(),
         zones_updated,
@@ -596,6 +722,7 @@ pub fn apply_copper_pour(
         islands,
         isolated_island_count,
         unreached_pads,
+        starved_thermals,
         diagnostics,
     })
 }
@@ -914,6 +1041,18 @@ struct LayerFloodGrid {
 }
 
 impl LayerFloodGrid {
+    fn is_point_filled(&self, pt: Point2D) -> bool {
+        if !self.grid_bbox.contains(pt) || self.cols == 0 || self.rows == 0 {
+            return false;
+        }
+        let ix = ((pt.u - self.grid_bbox.u0) / self.pitch).floor() as isize;
+        let iy = ((pt.v - self.grid_bbox.v0) / self.pitch).floor() as isize;
+        if ix < 0 || iy < 0 || (ix as usize) >= self.cols || (iy as usize) >= self.rows {
+            return false;
+        }
+        self.valid[(iy as usize) * self.cols + (ix as usize)]
+    }
+
     fn compute_2d_components(&mut self) {
         let total = self.cols * self.rows;
         self.comp_id.fill(u32::MAX);

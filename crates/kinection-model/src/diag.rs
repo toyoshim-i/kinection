@@ -26,6 +26,8 @@ pub struct Diagnostic {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<Point2D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<Point2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<Rect2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +47,7 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             location: None,
+            locations: Vec::new(),
             region: None,
             layer: None,
             instances: Vec::new(),
@@ -59,6 +62,7 @@ impl Diagnostic {
             severity: Severity::Warning,
             message: message.into(),
             location: None,
+            locations: Vec::new(),
             region: None,
             layer: None,
             instances: Vec::new(),
@@ -73,6 +77,7 @@ impl Diagnostic {
             severity: Severity::Info,
             message: message.into(),
             location: None,
+            locations: Vec::new(),
             region: None,
             layer: None,
             instances: Vec::new(),
@@ -83,6 +88,14 @@ impl Diagnostic {
 
     pub fn with_location(mut self, pt: Point2D) -> Self {
         self.location = Some(pt.round4());
+        self
+    }
+
+    pub fn with_locations<I>(mut self, pts: I) -> Self
+    where
+        I: IntoIterator<Item = Point2D>,
+    {
+        self.locations = pts.into_iter().map(Point2D::round4).collect();
         self
     }
 
@@ -126,7 +139,14 @@ impl Diagnostic {
             self.code,
             self.message
         );
-        if let Some(loc) = self.location {
+        if !self.locations.is_empty() {
+            let pts: Vec<String> = self
+                .locations
+                .iter()
+                .map(|p| format!("({:.2}, {:.2})", p.u, p.v))
+                .collect();
+            line.push_str(&format!(" at {}", pts.join(" <-> ")));
+        } else if let Some(loc) = self.location {
             line.push_str(&format!(" at ({:.2}, {:.2})", loc.u, loc.v));
         } else if let Some(reg) = self.region {
             line.push_str(&format!(

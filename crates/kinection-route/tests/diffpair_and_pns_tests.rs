@@ -97,6 +97,7 @@ fn add_comp(
             port_name: (*num).into(),
             etype: "bidirectional".into(),
             net: Some((*net).into()),
+            zone_connect: None,
         })
         .collect();
     board.components.push(ComponentInstance {
@@ -142,6 +143,7 @@ fn add_net(
                 etype: "bidirectional".into(),
             })
             .collect(),
+        zone_connect: None,
     });
 }
 
@@ -919,6 +921,7 @@ fn test_issue_31_permuted_fine_pitch_qfn_to_buffer_bus_global_channel_and_drc() 
                     etype: "bidirectional".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -1015,6 +1018,7 @@ fn test_issue_31_stagnation_early_stop_reports_crossing_pairs() {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
     // Block B.Cu completely so planar crossing cannot hop layers, and pinch F.Cu to 0.50 mm slit (1 track!)

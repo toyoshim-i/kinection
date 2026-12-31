@@ -96,12 +96,14 @@ fn test_issue_30_net_tie_copper_graphic_blocks_foreign_manual_and_auto_routes_wi
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("GND".into()),
+                zone_connect: None,
             },
             ComponentPadBinding {
                 pad_number: "2".into(),
                 port_name: "2".into(),
                 etype: "passive".into(),
                 net: Some("AGND".into()),
+                zone_connect: None,
             },
         ],
         placement: Some(Placement::new(16.0, 15.0, 0.0, ComponentSide::Front)),
@@ -125,6 +127,7 @@ fn test_issue_30_net_tie_copper_graphic_blocks_foreign_manual_and_auto_routes_wi
                 port_name: "1".into(),
                 etype: "power_in".into(),
                 net: Some("MSX_5V".into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(16.0, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -147,6 +150,7 @@ fn test_issue_30_net_tie_copper_graphic_blocks_foreign_manual_and_auto_routes_wi
             port_name: "1".into(),
             etype: "passive".into(),
         }],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "AGND".into(),
@@ -163,6 +167,7 @@ fn test_issue_30_net_tie_copper_graphic_blocks_foreign_manual_and_auto_routes_wi
             port_name: "2".into(),
             etype: "passive".into(),
         }],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "MSX_5V".into(),
@@ -188,6 +193,7 @@ fn test_issue_30_net_tie_copper_graphic_blocks_foreign_manual_and_auto_routes_wi
                 etype: "power_in".into(),
             },
         ],
+        zone_connect: None,
     });
 
     // 1. Manual route straight through the NetTie body on F.Cu must be REJECTED!
@@ -303,6 +309,7 @@ fn test_issue_27_gold_finger_mask_opening_forces_inner_top_entry() {
                 port_name: format!("D{i}"),
                 etype: "bidirectional".into(),
                 net: Some(format!("D{i}")),
+                zone_connect: None,
             })
             .collect(),
         placement: Some(Placement::new(18.0, 5.0, 0.0, ComponentSide::Front)),
@@ -332,6 +339,7 @@ fn test_issue_27_gold_finger_mask_opening_forces_inner_top_entry() {
                 port_name: "1".into(),
                 etype: "bidirectional".into(),
                 net: Some(net.clone()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -362,6 +370,7 @@ fn test_issue_27_gold_finger_mask_opening_forces_inner_top_entry() {
                     etype: "bidirectional".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -433,6 +442,7 @@ fn test_issue_28_fanout_skips_pad_already_routed_to_existing_same_net_via() {
             port_name: "GND".into(),
             etype: "power_in".into(),
             net: Some("GND".into()),
+            zone_connect: None,
         }],
         placement: Some(Placement::new(10.0, 10.0, 0.0, ComponentSide::Front)),
         constraint: PlacementConstraint::Locked,
@@ -454,6 +464,7 @@ fn test_issue_28_fanout_skips_pad_already_routed_to_existing_same_net_via() {
             port_name: "GND".into(),
             etype: "power_in".into(),
         }],
+        zone_connect: None,
     });
     // Manual track connects pad (10, 10) to a GND via 3 mm away at (13, 10)
     board.tracks.push(TrackSegment {
@@ -544,6 +555,7 @@ fn test_issue_29_three_terminal_triangle_t_tap_connects_cleanly_and_passes_kicad
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("AUD_L.LPF1".into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -567,6 +579,7 @@ fn test_issue_29_three_terminal_triangle_t_tap_connects_cleanly_and_passes_kicad
         diffpair: None,
         role: NetRole::Signal,
         pads: net_pads,
+        zone_connect: None,
     });
 
     let rep = auto_route(&mut board, &AutoRouteConfig::default()).expect("route 3-pad triangle");
@@ -652,6 +665,7 @@ fn test_issue_32_wide_power_width_fallback_widening_and_fixed_infeasible_early_s
                 port_name: "1".into(),
                 etype: "power_in".into(),
                 net: Some(net.into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -683,6 +697,7 @@ fn test_issue_32_wide_power_width_fallback_widening_and_fixed_infeasible_early_s
                 etype: "power_in".into(),
             },
         ],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "SEALED_NET".into(),
@@ -708,6 +723,7 @@ fn test_issue_32_wide_power_width_fallback_widening_and_fixed_infeasible_early_s
                 etype: "passive".into(),
             },
         ],
+        zone_connect: None,
     });
 
     // Two keepout walls leaving ONLY a 0.90 mm F.Cu slit at u = 21..23, v = 11.55..12.45 (and blocking B.Cu!)
@@ -868,6 +884,7 @@ fn test_issue_33_return_plane_protection_and_diffpair_resistor_gap_guard() {
                 port_name: format!("P{i}"),
                 etype: "passive".into(),
                 net: Some("GND".into()),
+                zone_connect: None,
             })
             .collect(),
         placement: Some(Placement::new(20.0, 10.0, 0.0, ComponentSide::Front)),
@@ -891,12 +908,14 @@ fn test_issue_33_return_plane_protection_and_diffpair_resistor_gap_guard() {
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("USB_DP_R".into()),
+                zone_connect: None,
             },
             ComponentPadBinding {
                 pad_number: "2".into(),
                 port_name: "2".into(),
                 etype: "passive".into(),
                 net: Some("USB_DP".into()),
+                zone_connect: None,
             },
         ],
         placement: Some(Placement::new(20.0, 22.0, 0.0, ComponentSide::Front)),
@@ -926,6 +945,7 @@ fn test_issue_33_return_plane_protection_and_diffpair_resistor_gap_guard() {
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some(net.into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(u, v, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -977,6 +997,7 @@ fn test_issue_33_return_plane_protection_and_diffpair_resistor_gap_guard() {
                     etype: "passive".into(),
                 })
                 .collect(),
+            zone_connect: None,
         });
     }
 

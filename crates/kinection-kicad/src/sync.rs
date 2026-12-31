@@ -1357,6 +1357,7 @@ fn sync_board_with_parsed_ir(
                         p.etype.clone()
                     },
                     net: p.net.clone(),
+                    zone_connect: None,
                 },
             );
         }
@@ -1411,6 +1412,7 @@ fn sync_board_with_parsed_ir(
                                 pr.etype.clone()
                             },
                             net: Some(flat_net.name.clone()),
+                            zone_connect: None,
                         });
                 binding.net = Some(flat_net.name.clone());
                 if binding.port_name.is_empty() && !pr.port_name.is_empty() {
@@ -1646,6 +1648,7 @@ fn sync_board_with_parsed_ir(
             diffpair: flat_net.diffpair,
             role,
             pads: pad_refs,
+            zone_connect: None,
         });
     }
 

@@ -4,17 +4,19 @@ use super::{
 };
 use kinection_finish::{
     apply_copper_pour, audit_board, auto_place_silkscreen_with_options, cleanup_copper,
-    render_board, set_silkscreen, HighlightBox, PourConfig, RenderOptions, SilkOptions,
+    render_board, set_silkscreen, set_silkscreen_with_size, HighlightBox, PourConfig,
+    RenderOptions, SilkOptions,
 };
 use kinection_kicad::{
     export_gerbers_and_fab, export_kicad_pro_and_dru, refill_kicad_zones, run_kicad_drc,
     write_kicad_pcb,
 };
-use kinection_model::{summarize_metrics, Rect2D};
+use kinection_model::{summarize_metrics, Rect2D, ZoneConnect};
 use kinection_place::validate_placement;
 use std::fs;
 use std::path::Path;
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_pour(
     board_path: &Path,
     net: &str,
@@ -25,10 +27,56 @@ pub fn cmd_pour(
     clearance: Option<f64>,
     stitch_pitch: Option<f64>,
     no_stitch: bool,
+    pad_connects: &[String],
+    net_connects: &[String],
+    fix_starved: bool,
     want_render: bool,
     mcp_mode: bool,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
+
+    // Apply any explicit per-net or per-pad zone connection overrides (#41).
+    for spec in net_connects {
+        let Some((target_net, mode_str)) = spec.split_once('=') else {
+            return CommandResult::err(format!(
+                "Expected --net-connect 'NET=solid|thermal|none', got '{spec}'"
+            ));
+        };
+        let zc = try_cmd!(ZoneConnect::parse_str(mode_str).map_err(CommandResult::err));
+        let Some(nd) = board.nets.iter_mut().find(|n| n.name == target_net.trim()) else {
+            return CommandResult::err(format!("Net '{}' not found", target_net.trim()));
+        };
+        nd.zone_connect = Some(zc);
+    }
+    for spec in pad_connects {
+        let Some((lhs, mode_str)) = spec.split_once('=') else {
+            return CommandResult::err(format!(
+                "Expected --pad-connect 'REF.PAD=solid|thermal|none', got '{spec}'"
+            ));
+        };
+        let Some((comp_key, pad_num)) = lhs.rsplit_once('.') else {
+            return CommandResult::err(format!(
+                "Expected 'REF.PAD' on left side of --pad-connect, got '{lhs}'"
+            ));
+        };
+        let zc = try_cmd!(ZoneConnect::parse_str(mode_str).map_err(CommandResult::err));
+        let Some(comp) = board.find_component_mut(comp_key.trim()) else {
+            return CommandResult::err(format!("Component '{}' not found", comp_key.trim()));
+        };
+        let Some(binding) = comp
+            .pads
+            .iter_mut()
+            .find(|p| p.pad_number == pad_num.trim())
+        else {
+            return CommandResult::err(format!(
+                "Pad '{}' not found on component '{}'",
+                pad_num.trim(),
+                comp_key.trim()
+            ));
+        };
+        binding.zone_connect = Some(zc);
+    }
+
     let layer_list = {
         let l = parse_csv_list(layers);
         if l.is_empty() {
@@ -59,6 +107,7 @@ pub fn cmd_pour(
         } else {
             Some(stitch_pitch.unwrap_or(4.5))
         },
+        fix_starved,
         ..Default::default()
     };
     match apply_copper_pour(&mut board, &cfg) {
@@ -66,14 +115,32 @@ pub fn cmd_pour(
             try_cmd!(save_board(&mut board, board_path));
             let img = maybe_render_preview(&board, want_render, Vec::new(), None);
             let mut msg = format!(
-                "Applied '{}' pour: {} zone(s), {} stitch via(s) ({} unanchored pruned), {} isolated island(s), {} unreached pad(s)",
+                "Applied '{}' pour: {} zone(s), {} stitch via(s) ({} unanchored pruned), {} isolated island(s), {} unreached pad(s), {} starved thermal pad(s)",
                 rep.net,
                 rep.zones_updated,
                 rep.stitch_vias_added,
                 rep.stitch_vias_pruned,
                 rep.isolated_island_count,
-                rep.unreached_pads.len()
+                rep.unreached_pads.len(),
+                rep.starved_thermals.len()
             );
+            for st in &rep.starved_thermals {
+                let res_note = match st.resolved_to {
+                    Some(zc) => format!(" -> set zone_connect={zc:?}"),
+                    None => String::new(),
+                };
+                msg.push_str(&format!(
+                    "\n  starved thermal: {}.{} on {} ({} spoke(s), track/via={}{} at ({:.2}, {:.2}))",
+                    st.refdes,
+                    st.pad,
+                    st.layer,
+                    st.spoke_count,
+                    st.has_track_or_via,
+                    res_note,
+                    st.location.u,
+                    st.location.v
+                ));
+            }
             append_diagnostics(&mut msg, &rep.diagnostics, mcp_mode);
             CommandResult::ok(
                 msg,
@@ -107,6 +174,7 @@ pub fn cmd_silk(
     overwrite: bool,
     hide_unresolved: bool,
     set_spec: Option<&str>,
+    size_mm: Option<f64>,
     hide_target: Option<&str>,
 ) -> CommandResult {
     let mut board = try_cmd!(load_board(board_path));
@@ -137,7 +205,9 @@ pub fn cmd_silk(
         } else {
             0.0
         };
-        if let Err(e) = set_silkscreen(&mut board, target.trim(), du, dv, rot, false) {
+        if let Err(e) =
+            set_silkscreen_with_size(&mut board, target.trim(), du, dv, rot, false, size_mm)
+        {
             return CommandResult::err(e.to_string());
         }
     }
@@ -155,6 +225,13 @@ pub fn cmd_silk(
     try_cmd!(save_board(&mut board, board_path));
     CommandResult::ok(
         match &rep {
+            Some(r) if !r.unresolved_refs.is_empty() => format!(
+                "Placed {} silkscreen label(s) ({} collision-free, {} unresolved: {})",
+                r.placed_count,
+                r.collision_free_count,
+                r.unresolved_count,
+                r.unresolved_refs.join(", ")
+            ),
             Some(r) => format!(
                 "Placed {} silkscreen label(s) ({} collision-free, {} unresolved)",
                 r.placed_count, r.collision_free_count, r.unresolved_count
@@ -170,7 +247,7 @@ pub fn cmd_audit(board_path: &Path) -> CommandResult {
     let report = audit_board(&board);
     let summary = &report.summary;
     let msg = format!(
-        "SI audit: {} ({} flagged return path(s), {} diffpair crossing(s), {} active pour island(s), {} 90-deg bend(s) [{} high-priority], {} footprint-copper violation(s), {} mask-opening violation(s))",
+        "SI audit: {} ({} flagged return path(s), {} diffpair crossing(s), {} active pour island(s), {} 90-deg bend(s) [{} high-priority], {} footprint-copper violation(s), {} mask-opening violation(s), {} outline error(s))",
         if report.passed { "PASSED" } else { "ISSUES FOUND" },
         summary.flagged_return_paths,
         summary.diffpair_crossings,
@@ -178,7 +255,8 @@ pub fn cmd_audit(board_path: &Path) -> CommandResult {
         summary.bends_90deg,
         summary.high_priority_bends_90deg,
         summary.footprint_copper_violations,
-        summary.mask_opening_violations
+        summary.mask_opening_violations,
+        summary.outline_errors
     );
     CommandResult::ok(
         msg,
@@ -223,7 +301,8 @@ pub fn cmd_inspect(board_path: &Path) -> CommandResult {
         })
         .collect();
 
-    let summary = format!(
+    let outline_diagnostics = board.validate_outline();
+    let mut summary = format!(
         "Board '{}': {}/{} placed, {}/{} signal/power nets routed, {:.1} mm tracks, {} vias, {} overlaps",
         board.project_name,
         metrics.placed_components,
@@ -234,12 +313,17 @@ pub fn cmd_inspect(board_path: &Path) -> CommandResult {
         metrics.total_vias,
         placement_val.overlaps.len()
     );
+    if !outline_diagnostics.is_empty() {
+        summary.push_str(&format!(", {} outline error(s)", outline_diagnostics.len()));
+        append_diagnostics(&mut summary, &outline_diagnostics, false);
+    }
     CommandResult::ok(
         summary,
         serde_json::json!({
             "project_name": board.project_name,
             "stackup": board.stackup,
             "outline_bbox": board.outline.bbox(),
+            "outline_diagnostics": outline_diagnostics,
             "metrics": metrics,
             "placement_validation": placement_val,
             "blocks": board.blocks.keys().collect::<Vec<_>>(),

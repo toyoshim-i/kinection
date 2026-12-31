@@ -14,11 +14,12 @@ pub use audit::{
 pub use cleanup::{cleanup_copper, CleanupReport};
 pub use pour::{
     apply_copper_pour, prune_unanchored_stitch_vias, PourConfig, PourIslandInfo, PourReport,
+    StarvedThermalPad,
 };
 pub use render::{render_board, HighlightBox, RenderOptions, RenderedBoard};
 pub use silk::{
-    auto_place_silkscreen, auto_place_silkscreen_with_options, set_silkscreen, SilkOptions,
-    SilkReport,
+    auto_place_silkscreen, auto_place_silkscreen_with_options, set_silkscreen,
+    set_silkscreen_with_size, SilkOptions, SilkReport,
 };
 
 use kinection_model::{codes, Diagnostic};

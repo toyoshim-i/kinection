@@ -10,6 +10,7 @@ pub const ANCHOR_LOCKED: &str = "anchor-locked";
 pub const EDGE_SLIDE_VIOLATION: &str = "edge-slide-violation";
 pub const COURTYARD_OVERLAP: &str = "courtyard-overlap";
 pub const OUT_OF_OUTLINE: &str = "out-of-outline";
+pub const OUTLINE_INVALID: &str = "outline-invalid";
 pub const KEEPOUT_VIOLATION: &str = "keepout-violation";
 pub const DECOUPLE_DISTANCE_EXCEEDED: &str = "decouple-distance-exceeded";
 pub const CHANNEL_CAPACITY_DEFICIT: &str = "channel-capacity-deficit";
@@ -28,6 +29,7 @@ pub const ALL: &[&str] = &[
     EDGE_SLIDE_VIOLATION,
     COURTYARD_OVERLAP,
     OUT_OF_OUTLINE,
+    OUTLINE_INVALID,
     KEEPOUT_VIOLATION,
     DECOUPLE_DISTANCE_EXCEEDED,
     CHANNEL_CAPACITY_DEFICIT,

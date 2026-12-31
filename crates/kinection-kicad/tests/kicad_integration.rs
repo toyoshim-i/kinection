@@ -258,6 +258,7 @@ via_drill = "0.35mm"
             dv: 1.5,
             rot_deg: 0.0,
             hidden: false,
+            size_mm: None,
         });
 
         let r2 = board.find_component_mut("MCU.R2").unwrap();
@@ -550,6 +551,7 @@ fn test_export_routed_board_passes_real_kicad_cli_drc_and_exports_fab() {
             dv: 0.0,
             rot_deg: 90.0,
             hidden: false,
+            size_mm: None,
         });
     }
     {
@@ -770,12 +772,14 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("NET_A".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("NET_B".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(u, 10.0, 0.0, ComponentSide::Front)),
@@ -810,6 +814,7 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -830,12 +835,25 @@ fn test_synthetic_four_layer_board_and_drc_violation_mapping() {
         .expect("diagnostic mapped to NET_A");
     assert!(diag_net_a.instances.contains(&"TOP.R1".to_string()));
     assert!(diag_net_a.instances.contains(&"TOP.R2".to_string()));
-    // R1.1 is at (9.4, 10.0) and R2.1 is at (19.4, 10.0) -> midpoint is (14.4, 10.0)
-    let loc = diag_net_a
-        .location
-        .expect("unconnected diagnostic location");
-    assert!((loc.u - 14.4).abs() < 0.05, "unexpected u: {}", loc.u);
-    assert!((loc.v - 10.0).abs() < 0.05, "unexpected v: {}", loc.v);
+    // R1.1 is at (9.4, 10.0) and R2.1 is at (19.4, 10.0) -> far-apart unconnected items emit
+    // both concrete endpoint positions in `locations` rather than an empty-space midpoint (#40).
+    assert!(
+        diag_net_a.location.is_none(),
+        "far unconnected items should omit empty-space midpoint"
+    );
+    assert_eq!(diag_net_a.locations.len(), 2);
+    let mut us: Vec<f64> = diag_net_a.locations.iter().map(|p| p.u).collect();
+    us.sort_by(f64::total_cmp);
+    assert!((us[0] - 9.4).abs() < 0.05, "unexpected u[0]: {}", us[0]);
+    assert!((us[1] - 19.4).abs() < 0.05, "unexpected u[1]: {}", us[1]);
+    assert!(
+        diag_net_a
+            .locations
+            .iter()
+            .all(|p| (p.v - 10.0).abs() < 0.05),
+        "unexpected v: {:?}",
+        diag_net_a.locations
+    );
 
     // 2) Route NET_A on F.Cu and NET_B through In1.Cu via 2 vias -> DRC must PASS on 4-layer synthetic board!
     board.tracks.push(TrackSegment {

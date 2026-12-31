@@ -88,12 +88,14 @@ fn test_local_cost_delta_matches_total_cost_delta() {
                     port_name: "A".into(),
                     etype: "passive".into(),
                     net: Some(format!("N{}", i / 2)),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "B".into(),
                     etype: "passive".into(),
                     net: Some(format!("N{}", (i + 1) / 2 + 10)),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(
@@ -139,6 +141,7 @@ fn test_local_cost_delta_matches_total_cost_delta() {
             diffpair: None,
             role: NetRole::Signal,
             pads,
+            zone_connect: None,
         });
     }
 
@@ -236,12 +239,14 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
             port_name: lp.clone(),
             etype: "bidirectional".into(),
             net: Some(net.clone()),
+            zone_connect: None,
         });
         right_pads.push(ComponentPadBinding {
             pad_number: rp.clone(),
             port_name: rp.clone(),
             etype: "bidirectional".into(),
             net: Some(net.clone()),
+            zone_connect: None,
         });
         board.nets.push(NetDef {
             name: net,
@@ -267,6 +272,7 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
                     etype: String::new(),
                 },
             ],
+            zone_connect: None,
         });
     }
 
@@ -322,12 +328,14 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("D[0]".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("GND".into()),
+                    zone_connect: None,
                 },
             ],
             placement: None,
@@ -362,12 +370,14 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("BLK.INT".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some(if idx == 1 { "D[11]" } else { "GND" }.into()),
+                    zone_connect: None,
                 },
             ],
             placement: None,
@@ -407,6 +417,7 @@ fn test_analytical_torque_untwists_bus_and_passives_back_and_unlocked_block() {
                 etype: String::new(),
             },
         ],
+        zone_connect: None,
     });
     board.nets[11].pads.push(PadRef {
         component_path: "BLK.C1".into(),
@@ -533,12 +544,14 @@ fn test_audit_passives_back_filter_and_front_reset() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("SIG".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("GND".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(10.0, 10.0, 0.0, side)),
@@ -664,12 +677,14 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("INT_SIG".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("GND".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(u, 15.0, 0.0, ComponentSide::Front)),
@@ -687,6 +702,7 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
         diffpair: None,
         role: NetRole::Signal,
         pads: Vec::new(),
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "GND".into(),
@@ -697,6 +713,7 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
         diffpair: None,
         role: NetRole::Pour,
         pads: Vec::new(),
+        zone_connect: None,
     });
     let p1 = board.component_world_pads(&board.components[0])[0].center;
     let p2 = board.component_world_pads(&board.components[1])[0].center;
@@ -778,6 +795,7 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
                 port_name: nets[i].into(),
                 etype: "bidirectional".into(),
                 net: Some(nets[i].into()),
+                zone_connect: None,
             })
             .collect(),
         placement: Some(Placement::new(u, 15.0, rot, ComponentSide::Front)),
@@ -811,6 +829,7 @@ fn test_audit_block_locks_copper_capture_and_estimate_edge_cases() {
             diffpair: None,
             role: NetRole::Signal,
             pads: Vec::new(),
+            zone_connect: None,
         });
     }
 
@@ -931,6 +950,7 @@ fn test_issue_25_circuit_function_aware_placement() {
                 port_name: (*pnum).into(),
                 etype: "passive".into(),
                 net: Some((*n).into()),
+                zone_connect: None,
             })
             .collect(),
         placement: pl.map(|(u, v)| Placement::new(u, v, 0.0, ComponentSide::Front)),
@@ -1137,6 +1157,7 @@ fn test_issue_25_circuit_function_aware_placement() {
             diffpair: None,
             role,
             pads: Vec::new(),
+            zone_connect: None,
         });
     }
 

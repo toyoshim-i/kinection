@@ -103,6 +103,8 @@ pub struct AuditSummary {
     pub footprint_copper_violations: usize,
     #[serde(default)]
     pub mask_opening_violations: usize,
+    #[serde(default)]
+    pub outline_errors: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +118,8 @@ pub struct AuditReport {
     pub footprint_copper_violations: Vec<FootprintCopperViolation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mask_opening_violations: Vec<MaskOpeningViolation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_diagnostics: Vec<kinection_model::Diagnostic>,
     pub summary: AuditSummary,
 }
 
@@ -414,6 +418,7 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
     let bends_90deg = audit_90deg_bends(board);
     let footprint_copper_violations = audit_footprint_copper(board);
     let mask_opening_violations = audit_mask_openings(board, &all_pads);
+    let outline_diagnostics = board.validate_outline();
 
     let flagged_return_paths = return_paths.iter().filter(|r| r.flagged).count();
     let diffpair_crossings = diffpairs.iter().map(|d| d.crossings.len()).sum();
@@ -422,12 +427,14 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
     let high_priority_bends_90deg = bends_90deg.iter().filter(|b| b.high_priority).count();
     let fp_cu_count = footprint_copper_violations.len();
     let mask_count = mask_opening_violations.len();
+    let outline_errors = outline_diagnostics.len();
     let passed = flagged_return_paths == 0
         && diffpair_crossings == 0
         && active_pour_islands == 0
         && high_priority_bends_90deg == 0
         && fp_cu_count == 0
-        && mask_count == 0;
+        && mask_count == 0
+        && outline_errors == 0;
 
     AuditReport {
         passed,
@@ -436,6 +443,7 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
         pour_islands,
         footprint_copper_violations,
         mask_opening_violations,
+        outline_diagnostics,
         summary: AuditSummary {
             flagged_return_paths,
             diffpair_crossings,
@@ -445,6 +453,7 @@ pub fn audit_board(board: &BoardState) -> AuditReport {
             high_priority_bends_90deg,
             footprint_copper_violations: fp_cu_count,
             mask_opening_violations: mask_count,
+            outline_errors,
         },
         bends_90deg,
     }
@@ -1211,6 +1220,7 @@ mod tests {
                 port_name: "GND".into(),
                 etype: "power_in".into(),
                 net: Some("GND".into()),
+                zone_connect: None,
             }],
             placement: Some(Placement::new(16.0, 10.0, 0.0, ComponentSide::Front)),
             constraint: PlacementConstraint::Locked,
@@ -1232,6 +1242,7 @@ mod tests {
                 port_name: "GND".into(),
                 etype: "power_in".into(),
             }],
+            zone_connect: None,
         });
         board.zones.push(CopperZone {
             id: "z2".into(),
@@ -1365,12 +1376,14 @@ mod tests {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("GND".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("AGND".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(10.0, 15.0, 0.0, ComponentSide::Front)),
@@ -1394,12 +1407,14 @@ mod tests {
                     port_name: "1".into(),
                     etype: "passive".into(),
                     net: Some("D0".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "2".into(),
                     etype: "passive".into(),
                     net: Some("D1".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(25.0, 5.0, 0.0, ComponentSide::Front)),

@@ -542,12 +542,16 @@ pub fn render_board(
             if comp.silk.is_some_and(|s| s.hidden) {
                 continue;
             }
-            let (world_pos, rot_deg) = match comp.silk {
-                Some(s) => (Point2D::new(pl.u + s.du, pl.v + s.dv), s.rot_deg),
-                None => (pl.position(), 0.0),
+            let (world_pos, rot_deg, size_scale) = match comp.silk {
+                Some(s) => (
+                    Point2D::new(pl.u + s.du, pl.v + s.dv),
+                    s.rot_deg,
+                    s.size_mm.map_or(1.0, |sz| (sz / 1.0).clamp(0.6, 1.8)),
+                ),
+                None => (pl.position(), 0.0, 1.0),
             };
             let c_px = tf.to_px(world_pos);
-            let font_scale = (tf.mm_to_px(0.16)).clamp(1.0, 2.4);
+            let font_scale = (tf.mm_to_px(0.16) * size_scale).clamp(0.8, 2.4);
             let vertical = (rot_deg - 90.0).abs() < 45.0 || (rot_deg - 270.0).abs() < 45.0;
             canvas.draw_text_centered(
                 &comp.refdes,

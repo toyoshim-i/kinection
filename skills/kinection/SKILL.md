@@ -35,6 +35,7 @@ Run `kinection guide` to browse available documentation and topics.
 - **length-limit-exceeded**: Routed trace length (including via barrel thickness) violates a max_length or skew_group rule. (`kinection explain length-limit-exceeded`)
 - **net-not-found**: Referenced net name or bus selector matched zero nets in BoardState. (`kinection explain net-not-found`)
 - **out-of-outline**: Courtyard, pad, track, or via violates the board outer contour or internal cutout clearance. (`kinection explain out-of-outline`)
+- **outline-invalid**: Two or more internal board cutouts overlap or duplicate each other, which can cause self-intersecting Edge.Cuts geometry in KiCad DRC. (`kinection explain outline-invalid`)
 - **pour-island-isolated**: A copper pour zone is split by signal tracks into disconnected islands or cannot reach a pour pad. (`kinection explain pour-island-isolated`)
 - **route-infeasible**: No valid path exists between net endpoints even when ignoring negotiable peer nets. (`kinection explain route-infeasible`)
 - **route-timeout**: Individual nets are reachable, but PathFinder negotiation did not resolve channel contention within iteration budget. (`kinection explain route-timeout`)

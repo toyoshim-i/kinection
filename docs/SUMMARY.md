@@ -26,6 +26,7 @@
 - [length-limit-exceeded](rules/length-limit-exceeded.md)
 - [net-not-found](rules/net-not-found.md)
 - [out-of-outline](rules/out-of-outline.md)
+- [outline-invalid](rules/outline-invalid.md)
 - [pour-island-isolated](rules/pour-island-isolated.md)
 - [route-infeasible](rules/route-infeasible.md)
 - [route-timeout](rules/route-timeout.md)

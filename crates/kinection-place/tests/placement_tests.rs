@@ -244,6 +244,7 @@ fn connect_pad(
                 port_name: format!("P{pad_num}"),
                 etype: "bidirectional".into(),
                 net: Some(net_name.into()),
+                zone_connect: None,
             });
         }
         comp.refdes.clone()
@@ -259,6 +260,7 @@ fn connect_pad(
             diffpair: None,
             role,
             pads: Vec::new(),
+            zone_connect: None,
         });
     }
     let net = board.find_net_mut(net_name).unwrap();

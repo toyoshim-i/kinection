@@ -106,12 +106,14 @@ fn populate_two_resistor_board(board_path: &std::path::Path) {
                     port_name: "A".into(),
                     etype: "passive".into(),
                     net: Some("SIG_A".into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "B".into(),
                     etype: "passive".into(),
                     net: Some("GND".into()),
+                    zone_connect: None,
                 },
             ],
             placement: Some(Placement::new(u, 15.0, 0.0, ComponentSide::Front)),
@@ -145,6 +147,7 @@ fn populate_two_resistor_board(board_path: &std::path::Path) {
                 etype: "passive".into(),
             },
         ],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "GND".into(),
@@ -170,6 +173,7 @@ fn populate_two_resistor_board(board_path: &std::path::Path) {
                 etype: "passive".into(),
             },
         ],
+        zone_connect: None,
     });
 
     board.save_to_path(board_path).expect("save demo board");

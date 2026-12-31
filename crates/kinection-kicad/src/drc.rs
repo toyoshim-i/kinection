@@ -452,11 +452,22 @@ fn convert_drc_violation(
         &uv_points
     };
     if !loc_points.is_empty() {
-        // Use first item's exact `(u, v)` if single item, or midpoint across involved items
-        let sum_u: f64 = loc_points.iter().map(|p| p.u).sum();
-        let sum_v: f64 = loc_points.iter().map(|p| p.v).sum();
-        let n = loc_points.len() as f64;
-        diag = diag.with_location(Point2D::new(sum_u / n, sum_v / n));
+        let mut max_pair_dist = 0.0_f64;
+        for i in 0..loc_points.len() {
+            for j in (i + 1)..loc_points.len() {
+                max_pair_dist = max_pair_dist.max(loc_points[i].dist(loc_points[j]));
+            }
+        }
+        // For far-apart multi-item violations (such as `unconnected_items` or items > 5 mm apart),
+        // report the exact item positions in `locations` instead of a single midpoint in empty space (#40).
+        if loc_points.len() >= 2 && (is_unconnected || max_pair_dist > 5.0) {
+            diag = diag.with_locations(loc_points.iter().copied());
+        } else {
+            let sum_u: f64 = loc_points.iter().map(|p| p.u).sum();
+            let sum_v: f64 = loc_points.iter().map(|p| p.v).sum();
+            let n = loc_points.len() as f64;
+            diag = diag.with_location(Point2D::new(sum_u / n, sum_v / n));
+        }
         if loc_points.len() >= 2 {
             if let Some(rect) = Rect2D::from_points(loc_points) {
                 if rect.width() > 1e-4 || rect.height() > 1e-4 {
@@ -700,5 +711,46 @@ mod tests {
             diag.region.is_none(),
             "single concrete pad item should not emit a zone-corner bounding region"
         );
+    }
+
+    #[test]
+    fn test_convert_drc_violation_uses_locations_for_far_unconnected_items() {
+        let board = BoardState::new(
+            "drc-unconnected-locs-test",
+            LayerStackup::default(),
+            DesignRules::default(),
+        );
+        let lookup = build_uuid_lookup(&board);
+        let p1 = Point2D::new(10.0, 20.0);
+        let p2 = Point2D::new(50.0, 60.0);
+        let (x1, y1) = board.frame.to_kicad(p1);
+        let (x2, y2) = board.frame.to_kicad(p2);
+
+        let violation = KicadDrcViolation {
+            violation_type: "unconnected_items".to_string(),
+            severity: "error".to_string(),
+            description: "Missing connection between items".to_string(),
+            items: vec![
+                KicadDrcItem {
+                    description: "SMD pad 1 [SIG] of R1".to_string(),
+                    pos: Some(KicadDrcPos { x: x1, y: y1 }),
+                    uuid: None,
+                },
+                KicadDrcItem {
+                    description: "SMD pad 2 [SIG] of R2".to_string(),
+                    pos: Some(KicadDrcPos { x: x2, y: y2 }),
+                    uuid: None,
+                },
+            ],
+        };
+
+        let diag = convert_drc_violation(&board, &violation, &lookup, true);
+        assert!(
+            diag.location.is_none(),
+            "far unconnected items should omit empty-space midpoint"
+        );
+        assert_eq!(diag.locations.len(), 2);
+        assert!((diag.locations[0].u - 10.0).abs() < 1e-4);
+        assert!((diag.locations[1].u - 50.0).abs() < 1e-4);
     }
 }

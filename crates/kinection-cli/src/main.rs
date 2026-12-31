@@ -556,6 +556,15 @@ pub enum Commands {
         /// Disable automatic stitching via insertion
         #[arg(long)]
         no_stitch: bool,
+        /// Per-pad zone connection override 'REF.PAD=solid|thermal|none' (repeatable)
+        #[arg(long = "pad-connect")]
+        pad_connects: Vec<String>,
+        /// Per-net zone connection override 'NET=solid|thermal|none' (repeatable)
+        #[arg(long = "net-connect")]
+        net_connects: Vec<String>,
+        /// Automatically resolve starved thermal pads (none if track/via connected, else solid)
+        #[arg(long)]
+        fix_starved: bool,
         #[arg(long)]
         render: bool,
         #[arg(long)]
@@ -584,6 +593,9 @@ pub enum Commands {
         /// Set manual offset 'target=du,dv[,rot_deg]'
         #[arg(long)]
         set: Option<String>,
+        /// Optional RefDes text height in mm for --set (defaults to 1.0 mm)
+        #[arg(long)]
+        size: Option<f64>,
         /// Hide Reference Designator silkscreen for component
         #[arg(long)]
         hide: Option<String>,
@@ -1168,6 +1180,9 @@ fn execute_command(
             clearance,
             stitch_pitch,
             no_stitch,
+            pad_connects,
+            net_connects,
+            fix_starved,
             render,
             json,
         } => (
@@ -1181,6 +1196,9 @@ fn execute_command(
                 clearance,
                 stitch_pitch,
                 no_stitch,
+                &pad_connects,
+                &net_connects,
+                fix_starved,
                 render,
                 mcp_mode,
             ),
@@ -1193,6 +1211,7 @@ fn execute_command(
             overwrite,
             hide_unresolved,
             set,
+            size,
             hide,
             json,
         } => (
@@ -1202,6 +1221,7 @@ fn execute_command(
                 overwrite,
                 hide_unresolved,
                 set.as_deref(),
+                size,
                 hide.as_deref(),
             ),
             json,

@@ -26,6 +26,7 @@
 - [Routed Net Length or Matched Group Skew Exceeded](rules/length-limit-exceeded.md): Routed trace length (including via barrel thickness) violates a max_length or skew_group rule.
 - [Net Name or Pattern Matched Nothing](rules/net-not-found.md): Referenced net name or bus selector matched zero nets in BoardState.
 - [Item Extends Outside Board Outline or Into Cutout](rules/out-of-outline.md): Courtyard, pad, track, or via violates the board outer contour or internal cutout clearance.
+- [Board Outline or Internal Cutouts Overlap or Duplicate](rules/outline-invalid.md): Two or more internal board cutouts overlap or duplicate each other, which can cause self-intersecting Edge.Cuts geometry in KiCad DRC.
 - [Isolated Copper Pour Island or Unconnected Pour Pad](rules/pour-island-isolated.md): A copper pour zone is split by signal tracks into disconnected islands or cannot reach a pour pad.
 - [Net Topologically Unreachable Against Fixed Obstacles](rules/route-infeasible.md): No valid path exists between net endpoints even when ignoring negotiable peer nets.
 - [Negotiated Routing Reached Iteration Limit With Congestion](rules/route-timeout.md): Individual nets are reachable, but PathFinder negotiation did not resolve channel contention within iteration budget.

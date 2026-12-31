@@ -111,6 +111,7 @@ fn make_net(name: &str, pads: Vec<(&str, &str)>) -> NetDef {
         netclass: None,
         diffpair: None,
         role: NetRole::Signal,
+        zone_connect: None,
         pads: pads
             .into_iter()
             .map(|(comp, pin)| PadRef {
@@ -151,12 +152,14 @@ fn place_r0402(
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: pad1_net.map(str::to_string),
+                zone_connect: None,
             },
             ComponentPadBinding {
                 pad_number: "2".into(),
                 port_name: "2".into(),
                 etype: "passive".into(),
                 net: pad2_net.map(str::to_string),
+                zone_connect: None,
             },
         ],
         placement: Some(Placement::new(u, v, rot_deg, side)),
@@ -749,12 +752,14 @@ fn test_render_board_full_and_zoom_svg_and_png_decoding() {
                 port_name: "1".into(),
                 etype: "passive".into(),
                 net: Some("GND".into()),
+                zone_connect: None,
             },
             ComponentPadBinding {
                 pad_number: "2".into(),
                 port_name: "2".into(),
                 etype: "passive".into(),
                 net: Some("UNROUTED_B".into()),
+                zone_connect: None,
             },
         ],
         placement: Some(Placement::new(4.0, 7.0, 0.0, ComponentSide::Front)),

@@ -24,18 +24,30 @@ pub struct SilkOptions {
 }
 
 /// Summary of automatic Reference Designator placement produced by [`auto_place_silkscreen`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SilkReport {
     pub placed_count: usize,
     pub collision_free_count: usize,
     pub unresolved_count: usize,
+    #[serde(default)]
+    pub unresolved_refs: Vec<String>,
 }
 
-/// Estimates the local `(width_mm, height_mm)` bounding box of a RefDes silkscreen string.
+/// Estimates the local `(width_mm, height_mm)` bounding box of a RefDes silkscreen string
+/// at the default 1.0 mm text height.
 #[inline]
 pub fn estimate_refdes_box_size(refdes: &str) -> (f64, f64) {
-    let w = (refdes.chars().count() as f64) * SILK_CHAR_WIDTH_MM + SILK_PAD_MARGIN_MM;
-    (w, SILK_HEIGHT_MM)
+    estimate_refdes_box_size_for_height(refdes, 1.0)
+}
+
+/// Estimates the local `(width_mm, height_mm)` bounding box of a RefDes silkscreen string
+/// scaled to a specific text height `text_size_mm` (#42).
+#[inline]
+pub fn estimate_refdes_box_size_for_height(refdes: &str, text_size_mm: f64) -> (f64, f64) {
+    let scale = (text_size_mm / 1.0).clamp(0.5, 3.0);
+    let w = (refdes.chars().count() as f64) * (SILK_CHAR_WIDTH_MM * scale)
+        + (SILK_PAD_MARGIN_MM * scale);
+    (w, SILK_HEIGHT_MM * scale)
 }
 
 /// Manually sets or hides a component's Reference Designator silkscreen override.
@@ -47,6 +59,19 @@ pub fn set_silkscreen(
     rot_deg: f64,
     hidden: bool,
 ) -> Result<(), FinishError> {
+    set_silkscreen_with_size(board, target, du, dv, rot_deg, hidden, None)
+}
+
+/// Manually sets or hides a component's Reference Designator silkscreen override with optional text size (#42).
+pub fn set_silkscreen_with_size(
+    board: &mut BoardState,
+    target: &str,
+    du: f64,
+    dv: f64,
+    rot_deg: f64,
+    hidden: bool,
+    size_mm: Option<f64>,
+) -> Result<(), FinishError> {
     let Some(comp) = board.find_component_mut(target) else {
         return Err(FinishError::InstanceNotFound {
             target: target.to_string(),
@@ -57,6 +82,7 @@ pub fn set_silkscreen(
         dv: round4(dv),
         rot_deg: normalize_angle_deg(rot_deg),
         hidden,
+        size_mm: size_mm.map(|s| round4(s.clamp(0.4, 5.0))),
     });
     Ok(())
 }
@@ -125,7 +151,8 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
             if silk.hidden || comp.refdes.trim().is_empty() {
                 continue;
             }
-            let (w, h) = estimate_refdes_box_size(&comp.refdes);
+            let (w, h) =
+                estimate_refdes_box_size_for_height(&comp.refdes, silk.size_mm.unwrap_or(1.0));
             let center = Point2D::new(pl.u + silk.du, pl.v + silk.dv);
             let poly = oriented_rect_polygon(center, w, h, silk.rot_deg);
             if let Some(bbox) = Rect2D::from_points(&poly) {
@@ -295,6 +322,7 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
                         dv,
                         rot_deg,
                         hidden: false,
+                        size_mm: None,
                     };
 
                     if penalty == 0.0 {
@@ -405,25 +433,174 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
                 ComponentSide::Back => placed_back_boxes.push((cand.bbox, cand.poly)),
             }
             report.collision_free_count += 1;
-        } else if let Some((mut silk, bbox, poly, _)) = plan.fallback {
-            if opts.hide_unresolved {
-                silk.hidden = true;
-            } else {
+        } else {
+            // Fallback passes at smaller text heights (0.8 mm, then 0.7 mm) before giving up (#42).
+            let refdes = board.components[comp_idx].refdes.clone();
+            let (_, cy_bbox, _) = courtyards_by_idx[comp_idx].as_ref().unwrap();
+            let cy_center = cy_bbox.center();
+            let side_pads = match pl.side {
+                ComponentSide::Front => &front_pad_polys,
+                ComponentSide::Back => &back_pad_polys,
+            };
+            let side_cu = pl.side.primary_copper_layer();
+
+            let mut shrunk_placed: Option<(SilkOverride, Rect2D, Vec<Point2D>)> = None;
+            for &try_size in &[0.8_f64, 0.7_f64] {
+                let (lw, lh) = estimate_refdes_box_size_for_height(&refdes, try_size);
+                let max_half = lw.max(lh) * 0.5;
+                let search_bbox = Rect2D::new(
+                    cy_bbox.u0 - MAX_SEARCH_DIST_MM - max_half,
+                    cy_bbox.v0 - MAX_SEARCH_DIST_MM - max_half,
+                    cy_bbox.u1 + MAX_SEARCH_DIST_MM + max_half,
+                    cy_bbox.v1 + MAX_SEARCH_DIST_MM + max_half,
+                )
+                .expand(SILK_COPPER_CLEARANCE_MM.max(SILK_LABEL_CLEARANCE_MM) + 0.5);
+                let local_pads: Vec<&(Rect2D, Vec<Point2D>)> = side_pads
+                    .iter()
+                    .filter(|(pb, _)| pb.intersects(search_bbox))
+                    .collect();
+                let local_vias: Vec<(Point2D, f64)> = board
+                    .vias
+                    .iter()
+                    .filter(|v| board.via_spans_layer(v, side_cu))
+                    .filter_map(|v| {
+                        let excl_r = v.diameter_mm * 0.5 + SILK_VIA_CLEARANCE_MM;
+                        (search_bbox.dist_to_point(v.at) <= excl_r).then_some((v.at, excl_r))
+                    })
+                    .collect();
+                let local_other_cys: Vec<(Rect2D, &Vec<Point2D>, Point2D)> = courtyards_by_idx
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(other_idx, entry)| {
+                        if other_idx == comp_idx {
+                            return None;
+                        }
+                        let (other_side, other_rect, other_poly) = entry.as_ref()?;
+                        if *other_side == pl.side
+                            && other_rect
+                                .expand(MAX_SEARCH_DIST_MM)
+                                .intersects(search_bbox)
+                        {
+                            Some((*other_rect, other_poly, other_rect.center()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let gx0 = ((cy_bbox.u0 - MAX_SEARCH_DIST_MM) / GRID_STEP_MM).floor() as i32;
+                let gx1 = ((cy_bbox.u1 + MAX_SEARCH_DIST_MM) / GRID_STEP_MM).ceil() as i32;
+                let gy0 = ((cy_bbox.v0 - MAX_SEARCH_DIST_MM) / GRID_STEP_MM).floor() as i32;
+                let gy1 = ((cy_bbox.v1 + MAX_SEARCH_DIST_MM) / GRID_STEP_MM).ceil() as i32;
+
+                let mut best_small: Option<(SilkOverride, Rect2D, Vec<Point2D>, SilkRank)> = None;
+                for gx in gx0..=gx1 {
+                    let cu = (gx as f64) * GRID_STEP_MM;
+                    for gy in gy0..=gy1 {
+                        let cv = (gy as f64) * GRID_STEP_MM;
+                        let world_center = Point2D::new(cu, cv);
+                        let edge_dist = cy_bbox.dist_to_point(world_center);
+                        if edge_dist > MAX_SEARCH_DIST_MM + 1e-6 {
+                            continue;
+                        }
+                        let du = round4(cu - pl.u);
+                        let dv = round4(cv - pl.v);
+                        let snapped_center = Point2D::new(pl.u + du, pl.v + dv);
+                        let own_dist = snapped_center.dist(cy_center);
+                        let closer_to_neighbor = local_other_cys
+                            .iter()
+                            .any(|(_, _, oc)| snapped_center.dist(*oc) + 0.05 < own_dist);
+                        let prefer_vertical = (snapped_center.u - cy_center.u).abs()
+                            > (snapped_center.v - cy_center.v).abs() + 1e-3;
+                        for &rot_deg in &rotations {
+                            let orient_pref: u8 = if prefer_vertical {
+                                u8::from((rot_deg - 90.0).abs() >= 1e-3)
+                            } else {
+                                u8::from(rot_deg.abs() >= 1e-3)
+                            };
+                            let box_poly = oriented_rect_polygon(snapped_center, lw, lh, rot_deg);
+                            let Some(box_bbox) = Rect2D::from_points(&box_poly) else {
+                                continue;
+                            };
+                            if evaluate_silk_static_penalty(
+                                &box_poly,
+                                box_bbox,
+                                snapped_center,
+                                &outer_poly,
+                                &cutout_polys,
+                                &local_pads,
+                                &local_vias,
+                                &[],
+                            ) > 0.0
+                                || overlaps_existing_labels(&box_poly, box_bbox, existing_boxes)
+                            {
+                                continue;
+                            }
+                            let overlaps_other_cy =
+                                local_other_cys.iter().any(|(other_rect, other_poly, _)| {
+                                    box_bbox.intersects(*other_rect)
+                                        && polygons_overlap(&box_poly, other_poly, 1e-4)
+                                });
+                            let rank: SilkRank = (
+                                u8::from(overlaps_other_cy),
+                                u8::from(closer_to_neighbor),
+                                (edge_dist * 1000.0).round() as i64,
+                                orient_pref,
+                                (own_dist * 10_000.0).round() as i64,
+                            );
+                            if best_small.as_ref().is_none_or(|b| rank < b.3) {
+                                best_small = Some((
+                                    SilkOverride {
+                                        du,
+                                        dv,
+                                        rot_deg,
+                                        hidden: false,
+                                        size_mm: Some(try_size),
+                                    },
+                                    box_bbox,
+                                    box_poly,
+                                    rank,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some((silk, bbox, poly, _)) = best_small {
+                    shrunk_placed = Some((silk, bbox, poly));
+                    break;
+                }
+            }
+
+            if let Some((silk, bbox, poly)) = shrunk_placed {
+                board.components[comp_idx].silk = Some(silk);
                 match pl.side {
                     ComponentSide::Front => placed_front_boxes.push((bbox, poly)),
                     ComponentSide::Back => placed_back_boxes.push((bbox, poly)),
                 }
+                report.collision_free_count += 1;
+            } else if let Some((mut silk, bbox, poly, _)) = plan.fallback {
+                if opts.hide_unresolved {
+                    silk.hidden = true;
+                } else {
+                    match pl.side {
+                        ComponentSide::Front => placed_front_boxes.push((bbox, poly)),
+                        ComponentSide::Back => placed_back_boxes.push((bbox, poly)),
+                    }
+                }
+                board.components[comp_idx].silk = Some(silk);
+                report.unresolved_count += 1;
+                report.unresolved_refs.push(refdes);
+            } else {
+                board.components[comp_idx].silk = Some(SilkOverride {
+                    du: 0.0,
+                    dv: round4(SILK_HEIGHT_MM),
+                    rot_deg: 0.0,
+                    hidden: opts.hide_unresolved,
+                    size_mm: None,
+                });
+                report.unresolved_count += 1;
+                report.unresolved_refs.push(refdes);
             }
-            board.components[comp_idx].silk = Some(silk);
-            report.unresolved_count += 1;
-        } else {
-            board.components[comp_idx].silk = Some(SilkOverride {
-                du: 0.0,
-                dv: round4(SILK_HEIGHT_MM),
-                rot_deg: 0.0,
-                hidden: opts.hide_unresolved,
-            });
-            report.unresolved_count += 1;
         }
     }
 

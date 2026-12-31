@@ -81,12 +81,14 @@ fn seed_demo_board(board_path: &Path) {
                     port_name: "A".into(),
                     etype: "passive".into(),
                     net: Some(net1.into()),
+                    zone_connect: None,
                 },
                 ComponentPadBinding {
                     pad_number: "2".into(),
                     port_name: "B".into(),
                     etype: "passive".into(),
                     net: Some(net2.into()),
+                    zone_connect: None,
                 },
             ],
             placement: pl.map(|(u, v)| Placement::new(u, v, 0.0, ComponentSide::Front)),
@@ -112,6 +114,7 @@ fn seed_demo_board(board_path: &Path) {
         diffpair: None,
         role: NetRole::Signal,
         pads: vec![pref("AUD_R1", "R1", "1"), pref("AUD_R2", "R2", "1")],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "SIG_B".into(),
@@ -122,6 +125,7 @@ fn seed_demo_board(board_path: &Path) {
         diffpair: None,
         role: NetRole::Signal,
         pads: vec![pref("AUD_R3", "R3", "1"), pref("DIG_R4", "R4", "1")],
+        zone_connect: None,
     });
     board.nets.push(NetDef {
         name: "GND".into(),
@@ -137,6 +141,7 @@ fn seed_demo_board(board_path: &Path) {
             pref("AUD_R3", "R3", "2"),
             pref("DIG_R4", "R4", "2"),
         ],
+        zone_connect: None,
     });
     board.save_to_path(board_path).unwrap();
 }

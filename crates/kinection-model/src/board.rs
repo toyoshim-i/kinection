@@ -721,6 +721,38 @@ pub enum PlacementConstraint {
     },
 }
 
+/// Explicit copper zone connection override for a pad or net (#41).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneConnect {
+    None,
+    Thermal,
+    Solid,
+}
+
+impl ZoneConnect {
+    /// KiCad `.kicad_pcb` integer code for `(zone_connect <n>)`.
+    #[inline]
+    pub fn kicad_code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Thermal => 1,
+            Self::Solid => 2,
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" => Ok(Self::None),
+            "thermal" | "1" => Ok(Self::Thermal),
+            "solid" | "2" => Ok(Self::Solid),
+            other => Err(format!(
+                "Invalid zone connection '{other}' (expected 'none', 'thermal', or 'solid')"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SilkOverride {
     /// Offset from component `(u, v)` center in Board Frame millimeters.
@@ -729,6 +761,9 @@ pub struct SilkOverride {
     pub rot_deg: f64,
     #[serde(default)]
     pub hidden: bool,
+    /// Optional explicit RefDes text height in mm (defaults to footprint/standard 1.0 mm) (#42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -738,6 +773,8 @@ pub struct ComponentPadBinding {
     pub etype: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_connect: Option<ZoneConnect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -825,6 +862,8 @@ pub struct NetDef {
     pub diffpair: Option<String>,
     #[serde(default)]
     pub role: NetRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_connect: Option<ZoneConnect>,
     pub pads: Vec<PadRef>,
 }
 
@@ -1848,6 +1887,72 @@ impl BoardState {
     }
 
     /// Analyze copper connectivity for a single net across pads, tracks, vias, and copper zones.
+    /// Effective zone connection override for a component pad (pad override takes precedence over
+    /// net-level override; returns `None` to inherit footprint/zone default) (#41).
+    pub fn effective_pad_zone_connect(
+        &self,
+        comp: &ComponentInstance,
+        pad_number: &str,
+    ) -> Option<ZoneConnect> {
+        let binding = comp.pads.iter().find(|p| p.pad_number == pad_number);
+        if let Some(zc) = binding.and_then(|b| b.zone_connect) {
+            return Some(zc);
+        }
+        let net_name = binding.and_then(|b| b.net.as_deref())?;
+        self.find_net(net_name).and_then(|n| n.zone_connect)
+    }
+
+    /// Validate board outline and internal cutouts for duplicate or overlapping cutouts (#36).
+    pub fn validate_outline(&self) -> Vec<crate::Diagnostic> {
+        let mut diags = Vec::new();
+        let cutouts = &self.outline.cutouts;
+        if cutouts.len() < 2 {
+            return diags;
+        }
+        let polys: Vec<(usize, Vec<Point2D>, Rect2D)> = cutouts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let poly = c.discretize(0.05);
+                if poly.len() < 3 {
+                    return None;
+                }
+                let bbox = Rect2D::from_points(&poly)?;
+                Some((i, poly, bbox))
+            })
+            .collect();
+
+        for a in 0..polys.len() {
+            for b in (a + 1)..polys.len() {
+                let (ia, ref pa, ba) = polys[a];
+                let (ib, ref pb, bb) = polys[b];
+                if !ba.expand(1e-3).intersects(bb) {
+                    continue;
+                }
+                if crate::geom::polygons_overlap(pa, pb, 1e-4)
+                    || crate::geom::polygon_to_polygon_distance(pa, pb) < 1e-3
+                {
+                    let region = ba.union(bb);
+                    diags.push(
+                        crate::Diagnostic::error(
+                            crate::codes::OUTLINE_INVALID,
+                            format!(
+                                "Board outline cutouts #{ia} and #{ib} overlap or duplicate each other (use `outline --clear-cutouts` or re-import with `outline --from-kicad`)"
+                            ),
+                        )
+                        .with_location(region.center())
+                        .with_region(region)
+                        .with_details(serde_json::json!({
+                            "cutout_a": ia,
+                            "cutout_b": ib,
+                        })),
+                    );
+                }
+            }
+        }
+        diags
+    }
+
     pub fn net_connectivity(&self, net_name: &str) -> NetConnectivity {
         let Some(net_def) = self.find_net(net_name) else {
             return NetConnectivity {

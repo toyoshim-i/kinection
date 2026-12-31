@@ -75,6 +75,7 @@ mod tests {
                 diffpair: None,
                 role: NetRole::Signal,
                 pads: Vec::new(),
+                zone_connect: None,
             });
         }
         assert_eq!(
@@ -148,6 +149,7 @@ mod tests {
                     port_name: "A".into(),
                     etype: "passive".into(),
                     net: Some("SIG".into()),
+                    zone_connect: None,
                 }],
                 placement: Some(Placement::new(u, 10.0, 0.0, ComponentSide::Front)),
                 constraint: PlacementConstraint::Free,
@@ -179,6 +181,7 @@ mod tests {
                     etype: "passive".into(),
                 },
             ],
+            zone_connect: None,
         });
 
         assert!(!board.net_connectivity("SIG").is_fully_routed());
