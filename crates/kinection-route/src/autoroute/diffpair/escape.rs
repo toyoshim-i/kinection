@@ -1,8 +1,8 @@
 use super::super::embed::emit_segments_into;
 use super::super::portal_graph::{is_via_site_allowed_for_job, PadMouthLane};
 use crate::geom_util::{
-    coalesce_collinear_octilinear, copper_sets_conflict, is_track_segment_clean,
-    octilinearize_polyline, CachedOutline,
+    coalesce_collinear_octilinear, copper_sets_conflict, dist_segment_to_pad,
+    is_track_segment_clean, octilinearize_polyline, CachedOutline,
 };
 use crate::manual::offset_octilinear_polyline;
 use kinection_model::{
@@ -1002,18 +1002,20 @@ pub(super) fn attach_extra_dp_sibling_pads(
         .min(dp.width_mm)
         .max(board.rules.min_track_width_mm);
     let req_internal = min_gap.max(board.rules.min_clearance_mm);
-    let mut p_cnt = pos_tracks.len() + 500;
-    let mut n_cnt = neg_tracks.len() + 500;
+    let p_cnt = pos_tracks.len() + 500;
+    let n_cnt = neg_tracks.len() + 500;
 
     let route_one_extra = |net_name: &str,
+                           sib_net_name: &str,
                            ep: &WorldPad,
                            primaries: [&WorldPad; 2],
-                           own_tracks: &mut Vec<TrackSegment>,
+                           own_tracks: &[TrackSegment],
                            own_vias: &[Via],
                            sib_tracks: &[TrackSegment],
                            sib_vias: &[Via],
-                           cnt: &mut usize|
-     -> bool {
+                           prefer_side: Option<usize>,
+                           cnt: usize|
+     -> Option<(Vec<TrackSegment>, usize)> {
         let anchor = if ep.center.dist(primaries[0].center) <= ep.center.dist(primaries[1].center) {
             primaries[0]
         } else {
@@ -1035,21 +1037,69 @@ pub(super) fn attach_extra_dp_sibling_pads(
             .max(pad_extent_along(anchor, perp_l))
             .max(0.25);
 
+        let perp_order: [(f64, f64); 2] = match prefer_side {
+            Some(1) => [perp_r, perp_l],
+            _ => [perp_l, perp_r],
+        };
+
+        // Allow intra-pair gap clearance against the sibling net's own pads while keeping full
+        // `ext_clr` against all unrelated nets (#35).
+        let mut sibling_aware_clr_map = net_clr_map.clone();
+        sibling_aware_clr_map.insert(sib_net_name.to_string(), req_internal.min(ext_clr));
+        let pad_check_clr = req_internal.min(ext_clr);
+
         let mut cand_paths: Vec<Vec<Point2D>> = Vec::new();
         // Direct octilinear first (if unblocked)
         cand_paths.push(octilinearize_polyline(&[anchor.center, ep.center]));
-        // Front and back U-bridges around the pad column at increasing standoffs
-        for standoff in [0.32, 0.48, 0.68, 0.92, 1.22, 1.58] {
-            let r = base_ext + standoff;
-            for perp in [perp_l, perp_r] {
+        // Front and back U-bridges around the pad column with tight-to-wide standoffs and
+        // compact chamfers so diagonal corners do not clip adjacent long SMD pads (#35).
+        for perp in perp_order {
+            for standoff in [0.30, 0.42, 0.56, 0.74, 0.96, 1.25, 1.60] {
+                let r = base_ext + standoff;
                 let p1 = Point2D::new(anchor.center.u + perp.0 * r, anchor.center.v + perp.1 * r)
                     .round4();
                 let p2 = Point2D::new(ep.center.u + perp.0 * r, ep.center.v + perp.1 * r).round4();
-                if let Some(cl) = chamfer_centerline_90s(
-                    &[anchor.center.round4(), p1, p2, ep.center.round4()],
-                    (standoff * 0.65).clamp(0.16, 0.45),
-                ) {
-                    cand_paths.push(cl);
+                for chamfer in [0.10_f64, 0.16, (standoff * 0.45).clamp(0.12, 0.35)] {
+                    if let Some(cl) = chamfer_centerline_90s(
+                        &[anchor.center.round4(), p1, p2, ep.center.round4()],
+                        chamfer,
+                    ) {
+                        cand_paths.push(cl);
+                    }
+                }
+            }
+        }
+        // Also allow tapping directly off an already-embedded same-net escape segment near `anchor`
+        // (e.g., front-side pad escape trunk) with a short 45° elbow into `ep` (#35).
+        for seg in own_tracks {
+            if seg.layer != layer {
+                continue;
+            }
+            for &tap in &[seg.start, seg.end, seg.start.lerp(seg.end, 0.5)] {
+                let d_anc = tap.dist(anchor.center);
+                if d_anc < base_ext * 0.5 || d_anc > 2.2 {
+                    continue;
+                }
+                for pts in [
+                    octilinearize_polyline(&[tap, ep.center]),
+                    vec![
+                        tap.round4(),
+                        Point2D::new(tap.u, ep.center.v).round4(),
+                        ep.center.round4(),
+                    ],
+                    vec![
+                        tap.round4(),
+                        Point2D::new(ep.center.u, tap.v).round4(),
+                        ep.center.round4(),
+                    ],
+                ] {
+                    if pts.len() == 3 {
+                        if let Some(cl) = chamfer_centerline_90s(&pts, 0.20) {
+                            cand_paths.push(cl);
+                        }
+                    } else {
+                        cand_paths.push(pts);
+                    }
                 }
             }
         }
@@ -1059,28 +1109,52 @@ pub(super) fn attach_extra_dp_sibling_pads(
         } else {
             vec![stub_w]
         };
+        let eff_internal_clr = req_internal.max(board.rules.min_clearance_mm);
         for w in try_ws {
             for pts in &cand_paths {
                 let fixed_ok = pts.windows(2).all(|seg| {
-                    seg[0].dist(seg[1]) <= 1e-5
-                        || is_track_segment_clean(
-                            board,
-                            outline,
-                            all_pads,
-                            net_clr_map,
-                            net_name,
-                            ext_clr,
-                            layer,
-                            seg[0],
-                            seg[1],
-                            w,
-                        )
+                    if seg[0].dist(seg[1]) <= 1e-5 {
+                        return true;
+                    }
+                    // Check full `ext_clr` against non-sibling obstacles, and `eff_internal_clr`
+                    // against sibling-net pads inside the pad-escape region.
+                    let clean_sib = is_track_segment_clean(
+                        board,
+                        outline,
+                        all_pads,
+                        &sibling_aware_clr_map,
+                        net_name,
+                        pad_check_clr,
+                        layer,
+                        seg[0],
+                        seg[1],
+                        w,
+                    );
+                    if !clean_sib {
+                        return false;
+                    }
+                    // Verify full `ext_clr` against every pad that is neither own net nor sibling net.
+                    let half_w = w * 0.5;
+                    all_pads.iter().all(|pad| {
+                        let pnet = pad.net.as_deref();
+                        if pnet == Some(net_name)
+                            || pnet == Some(sib_net_name)
+                            || !pad.copper_layers.iter().any(|l| l == layer)
+                        {
+                            return true;
+                        }
+                        let p_clr = pnet
+                            .and_then(|n| net_clr_map.get(n).copied())
+                            .unwrap_or(board.rules.min_clearance_mm);
+                        dist_segment_to_pad(seg[0], seg[1], pad)
+                            >= half_w + ext_clr.max(p_clr) - 1e-4
+                    })
                 });
                 if !fixed_ok {
                     continue;
                 }
                 let mut trial_segs = Vec::new();
-                let mut trial_cnt = *cnt;
+                let mut trial_cnt = cnt;
                 emit_segments_into(
                     net_name,
                     layer,
@@ -1095,54 +1169,101 @@ pub(super) fn attach_extra_dp_sibling_pads(
                     board,
                     &trial_segs,
                     own_vias,
-                    req_internal
-                        .min(board.rules.min_clearance_mm)
-                        .max(board.rules.min_clearance_mm),
+                    eff_internal_clr,
                     sib_tracks,
                     sib_vias,
-                    req_internal
-                        .min(board.rules.min_clearance_mm)
-                        .max(board.rules.min_clearance_mm),
+                    eff_internal_clr,
                 ) {
                     continue;
                 }
-                *cnt = trial_cnt;
-                own_tracks.extend(trial_segs);
-                return true;
+                return Some((trial_segs, trial_cnt));
             }
         }
-        false
+        None
     };
 
-    for ep in extra_pos {
-        if !route_one_extra(
-            &dp.pos_net,
-            ep,
-            [pos_a, pos_b],
-            pos_tracks,
-            pos_vias,
-            neg_tracks,
-            neg_vias,
-            &mut p_cnt,
-        ) {
-            return false;
+    // Try both side-preference assignments (0=perp_l first, 1=perp_r first) and both net orders
+    // so the first sibling bridge does not greedily block the opposite polarity's only corridor (#35).
+    for (pos_first, pref_p, pref_n) in [
+        (true, Some(0), Some(1)),
+        (true, Some(1), Some(0)),
+        (false, Some(0), Some(1)),
+        (false, Some(1), Some(0)),
+        (true, Some(0), Some(0)),
+        (true, Some(1), Some(1)),
+    ] {
+        let mut trial_pos = pos_tracks.clone();
+        let mut trial_neg = neg_tracks.clone();
+        let mut tp_cnt = p_cnt;
+        let mut tn_cnt = n_cnt;
+        let mut ok = true;
+
+        let route_pos =
+            |tp: &mut Vec<TrackSegment>, tn: &[TrackSegment], cnt: &mut usize| -> bool {
+                for ep in extra_pos {
+                    if let Some((segs, next_cnt)) = route_one_extra(
+                        &dp.pos_net,
+                        &dp.neg_net,
+                        ep,
+                        [pos_a, pos_b],
+                        tp,
+                        pos_vias,
+                        tn,
+                        neg_vias,
+                        pref_p,
+                        *cnt,
+                    ) {
+                        tp.extend(segs);
+                        *cnt = next_cnt;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            };
+        let route_neg =
+            |tn: &mut Vec<TrackSegment>, tp: &[TrackSegment], cnt: &mut usize| -> bool {
+                for ep in extra_neg {
+                    if let Some((segs, next_cnt)) = route_one_extra(
+                        &dp.neg_net,
+                        &dp.pos_net,
+                        ep,
+                        [neg_a, neg_b],
+                        tn,
+                        neg_vias,
+                        tp,
+                        pos_vias,
+                        pref_n,
+                        *cnt,
+                    ) {
+                        tn.extend(segs);
+                        *cnt = next_cnt;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            };
+
+        if pos_first {
+            if !route_pos(&mut trial_pos, &trial_neg, &mut tp_cnt)
+                || !route_neg(&mut trial_neg, &trial_pos, &mut tn_cnt)
+            {
+                ok = false;
+            }
+        } else if !route_neg(&mut trial_neg, &trial_pos, &mut tn_cnt)
+            || !route_pos(&mut trial_pos, &trial_neg, &mut tp_cnt)
+        {
+            ok = false;
+        }
+
+        if ok {
+            *pos_tracks = trial_pos;
+            *neg_tracks = trial_neg;
+            return true;
         }
     }
-    for ep in extra_neg {
-        if !route_one_extra(
-            &dp.neg_net,
-            ep,
-            [neg_a, neg_b],
-            neg_tracks,
-            neg_vias,
-            pos_tracks,
-            pos_vias,
-            &mut n_cnt,
-        ) {
-            return false;
-        }
-    }
-    true
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

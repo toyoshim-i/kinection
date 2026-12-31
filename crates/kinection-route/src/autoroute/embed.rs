@@ -525,6 +525,31 @@ pub(super) fn embed_job_branches(
     let mut via_counter = 0usize;
 
     for (br_idx, br) in branches.iter().enumerate() {
+        // Skip a secondary T-tap branch when earlier branches of this net already overlap the
+        // target terminal pad on the destination layer, preventing redundant stubs (#39).
+        if br_idx > 0 && br.runs.first().is_some_and(|r| r.start_is_tap) && !tracks.is_empty() {
+            if let Some(last_run) = br.runs.last() {
+                let end_layer = &env.pgraph.layers[last_run.layer].layer_name;
+                let end_pt = last_run.end_anchor;
+                if let Some(target_pad) = job.pads.iter().find(|p| {
+                    p.copper_layers.iter().any(|l| l == end_layer)
+                        && dist_point_to_pad(end_pt, p) <= 0.05
+                }) {
+                    let already_touched = tracks.iter().any(|t| {
+                        &t.layer == end_layer
+                            && dist_segment_to_pad(t.start, t.end, target_pad)
+                                <= t.width_mm * 0.5 + 1e-4
+                    }) || vias.iter().any(|v| {
+                        env.board.via_spans_layer(v, end_layer)
+                            && dist_point_to_pad(v.at, target_pad) <= v.diameter_mm * 0.5 + 1e-4
+                    });
+                    if already_touched {
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Resolve continuous via coordinates first (nudging around peer vias/tracks when needed!)
         let mut resolved_vias: Vec<Point2D> = Vec::with_capacity(br.vias.len());
         for (vi_idx, &(_, raw_vpt)) in br.vias.iter().enumerate() {
@@ -772,6 +797,18 @@ pub(super) fn embed_job_branches(
         }
     }
 
+    // Prune any dangling dead-end segments that no longer terminate at a pad, via, fixed same-net
+    // copper, or another segment after T-tap snapping (#39).
+    prune_dangling_net_branches(
+        &mut tracks,
+        &vias,
+        &job.net,
+        &job.pads,
+        env.fixed_tracks,
+        env.fixed_vias,
+        env.board,
+    );
+
     let bbox = compute_copper_bbox(&tracks, &vias);
     Some(RoutedSolution {
         branches: branches.to_vec(),
@@ -780,6 +817,78 @@ pub(super) fn embed_job_branches(
         tap_points,
         bbox,
     })
+}
+
+/// Iteratively removes degree-1 dead-end segments whose free endpoint is not anchored on any
+/// same-net pad, via, fixed track/via, or another routed segment on the same layer (#39).
+fn prune_dangling_net_branches(
+    tracks: &mut Vec<TrackSegment>,
+    vias: &[Via],
+    net: &str,
+    net_pads: &[WorldPad],
+    fixed_tracks: &[TrackSegment],
+    fixed_vias: &[Via],
+    board: &BoardState,
+) {
+    let endpoint_anchored = |pt: Point2D,
+                             layer: &str,
+                             width_mm: f64,
+                             skip_idx: usize,
+                             cur_tracks: &[TrackSegment]|
+     -> bool {
+        let half_w = width_mm * 0.5;
+        if net_pads.iter().any(|p| {
+            p.copper_layers.iter().any(|l| l == layer) && dist_point_to_pad(pt, p) <= half_w + 0.02
+        }) {
+            return true;
+        }
+        if vias.iter().any(|v| {
+            board.via_spans_layer(v, layer) && pt.dist(v.at) <= v.diameter_mm * 0.5 + half_w + 0.02
+        }) {
+            return true;
+        }
+        if fixed_vias.iter().any(|v| {
+            v.net == net
+                && board.via_spans_layer(v, layer)
+                && pt.dist(v.at) <= v.diameter_mm * 0.5 + half_w + 0.02
+        }) {
+            return true;
+        }
+        if fixed_tracks.iter().any(|ft| {
+            ft.net == net
+                && ft.layer == layer
+                && point_to_segment_distance(pt, ft.start, ft.end)
+                    <= ft.width_mm * 0.5 + half_w + 0.02
+        }) {
+            return true;
+        }
+        for (oi, other) in cur_tracks.iter().enumerate() {
+            if oi == skip_idx || other.layer != layer {
+                continue;
+            }
+            if point_to_segment_distance(pt, other.start, other.end) <= 0.02 {
+                return true;
+            }
+        }
+        false
+    };
+
+    loop {
+        let mut remove_idx: Option<usize> = None;
+        for (i, seg) in tracks.iter().enumerate() {
+            let start_ok = endpoint_anchored(seg.start, &seg.layer, seg.width_mm, i, tracks);
+            let end_ok = endpoint_anchored(seg.end, &seg.layer, seg.width_mm, i, tracks);
+            if !start_ok || !end_ok {
+                remove_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = remove_idx {
+            tracks.remove(idx);
+        } else {
+            break;
+        }
+    }
 }
 
 pub(super) fn compute_copper_bbox(tracks: &[TrackSegment], vias: &[Via]) -> Rect2D {

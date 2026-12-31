@@ -1080,3 +1080,189 @@ fn test_issue_31_stagnation_early_stop_reports_crossing_pairs() {
         "Bottleneck must include ordering/crossing hint: {bn:#?}"
     );
 }
+
+#[test]
+fn test_issue_35_real_usbc_receptacle_diffpair_strict_zero_uncoupled() {
+    // Reproduces Issue #35 verbatim: HRO TYPE-C-31-M-12 at (74.45, 50, 90) with 1.45 x 0.30 mm
+    // interleaved pads B6(D+ 50.75), A7(D- 50.25), A6(D+ 49.75), B7(D- 49.25) at u = 71.805,
+    // routed from stacked 0603 resistors R8(D+) at (27.2, 51.3) and R9(D-) at (27.2, 49.8),
+    // under strict max_uncoupled_mm = 0.0.
+    let mut board = BoardState::new(
+        "issue35_usbc_dp",
+        LayerStackup::two_layer(1.6),
+        DesignRules::jlcpcb_2layer(),
+    );
+    board.outline = BoardOutline {
+        outer: Contour::rect(0.0, 0.0, 86.0, 62.0),
+        cutouts: Vec::new(),
+    };
+
+    board.footprints.insert(
+        "Test:R0603".into(),
+        FootprintDef {
+            footprint_id: "Test:R0603".into(),
+            pads: vec![
+                PadDef {
+                    number: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: -0.80,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.85,
+                    size_h: 0.90,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect,
+                    local_x: 0.80,
+                    local_y: 0.0,
+                    local_angle_deg: 0.0,
+                    size_w: 0.85,
+                    size_h: 0.90,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            ..Default::default()
+        },
+    );
+
+    // At placement (74.45, 50.0, rot=90), Board Frame world transform for local (lx, ly):
+    // u = 74.45 + ly, v = 50.0 + lx  (verify: ly = -2.645 -> u = 71.805)
+    board.footprints.insert(
+        "Test:TYPE_C_31_M_12".into(),
+        FootprintDef {
+            footprint_id: "Test:TYPE_C_31_M_12".into(),
+            pads: vec![
+                PadDef {
+                    number: "B6".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::RoundRect,
+                    local_x: 0.75,
+                    local_y: -2.645,
+                    local_angle_deg: 0.0,
+                    size_w: 0.30,
+                    size_h: 1.45,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "A7".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::RoundRect,
+                    local_x: 0.25,
+                    local_y: -2.645,
+                    local_angle_deg: 0.0,
+                    size_w: 0.30,
+                    size_h: 1.45,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "A6".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::RoundRect,
+                    local_x: -0.25,
+                    local_y: -2.645,
+                    local_angle_deg: 0.0,
+                    size_w: 0.30,
+                    size_h: 1.45,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+                PadDef {
+                    number: "B7".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::RoundRect,
+                    local_x: -0.75,
+                    local_y: -2.645,
+                    local_angle_deg: 0.0,
+                    size_w: 0.30,
+                    size_h: 1.45,
+                    drill_mm: None,
+                    layers: vec!["F.Cu".into()],
+                },
+            ],
+            ..Default::default()
+        },
+    );
+
+    add_comp(
+        &mut board,
+        "R8",
+        "R8",
+        "Test:R0603",
+        27.2,
+        51.3,
+        0.0,
+        &[("2", "USB_DP")],
+    );
+    add_comp(
+        &mut board,
+        "R9",
+        "R9",
+        "Test:R0603",
+        27.2,
+        49.8,
+        0.0,
+        &[("2", "USB_DM")],
+    );
+    add_comp(
+        &mut board,
+        "J2",
+        "J2",
+        "Test:TYPE_C_31_M_12",
+        74.45,
+        50.0,
+        90.0,
+        &[
+            ("B6", "USB_DP"),
+            ("A7", "USB_DM"),
+            ("A6", "USB_DP"),
+            ("B7", "USB_DM"),
+        ],
+    );
+
+    add_net(
+        &mut board,
+        "USB_DP",
+        NetRole::Signal,
+        Some(0.20),
+        &[("R8", "R8", "2"), ("J2", "J2", "B6"), ("J2", "J2", "A6")],
+    );
+    add_net(
+        &mut board,
+        "USB_DM",
+        NetRole::Signal,
+        Some(0.20),
+        &[("R9", "R9", "2"), ("J2", "J2", "A7"), ("J2", "J2", "B7")],
+    );
+
+    board.rules.diffpairs.push(DiffPairConstraint {
+        name: "USB_D".into(),
+        pos_net: "USB_DP".into(),
+        neg_net: "USB_DM".into(),
+        width_mm: 0.20,
+        gap_mm: 0.20,
+        max_skew_mm: 1.5,
+        min_width_mm: Some(0.18),
+        max_width_mm: Some(0.25),
+        min_gap_mm: Some(0.15),
+        max_gap_mm: Some(0.55),
+        pad_escape_mm: Some(2.0),
+        max_uncoupled_mm: Some(0.0),
+    });
+
+    let rep = auto_route(&mut board, &AutoRouteConfig::default()).expect("route issue35");
+    assert_eq!(
+        rep.status,
+        RouteStatus::Complete,
+        "Issue #35 USB-C diffpair must route coupled with zero uncoupled fallback: {rep:#?}"
+    );
+    assert!(board.net_connectivity("USB_DP").is_fully_routed());
+    assert!(board.net_connectivity("USB_DM").is_fully_routed());
+}

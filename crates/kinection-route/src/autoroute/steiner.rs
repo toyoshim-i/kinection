@@ -486,9 +486,10 @@ fn add_continuous_pad_axis_seeds(
     };
     let max_per_dir = if is_fine_pitch_pad { 4 } else { 2 };
 
-    for &w_esc in &try_widths {
-        let mut added = 0usize;
-        for &(du, dv) in &dirs {
+    // Evaluate escape widths independently per departure direction so an easy front-side launch
+    // at wide width never suppresses a narrower back-side escape needed to clear fixed tracks (#38).
+    for &(du, dv) in &dirs {
+        for &w_esc in &try_widths {
             let mut added_dir = 0usize;
             for &step in steps {
                 let dist = half_len + step;
@@ -532,7 +533,6 @@ fn add_continuous_pad_axis_seeds(
                                 escape_width: Some(w_esc),
                                 is_steiner_tap: false,
                             });
-                            added += 1;
                             added_dir += 1;
                             if added_dir >= max_per_dir {
                                 break;
@@ -541,9 +541,9 @@ fn add_continuous_pad_axis_seeds(
                     }
                 }
             }
-        }
-        if added > 0 {
-            break;
+            if added_dir > 0 {
+                break;
+            }
         }
     }
 }
