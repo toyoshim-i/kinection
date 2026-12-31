@@ -113,8 +113,8 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
         }
     }
 
-    let mut placed_front_boxes: Vec<Vec<Point2D>> = Vec::new();
-    let mut placed_back_boxes: Vec<Vec<Point2D>> = Vec::new();
+    let mut placed_front_boxes: Vec<(Rect2D, Vec<Point2D>)> = Vec::new();
+    let mut placed_back_boxes: Vec<(Rect2D, Vec<Point2D>)> = Vec::new();
 
     // Register pre-existing silkscreen labels when `overwrite_existing` is false.
     if !overwrite_existing {
@@ -128,16 +128,16 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
             let (w, h) = estimate_refdes_box_size(&comp.refdes);
             let center = Point2D::new(pl.u + silk.du, pl.v + silk.dv);
             let poly = oriented_rect_polygon(center, w, h, silk.rot_deg);
-            match pl.side {
-                ComponentSide::Front => placed_front_boxes.push(poly),
-                ComponentSide::Back => placed_back_boxes.push(poly),
+            if let Some(bbox) = Rect2D::from_points(&poly) {
+                match pl.side {
+                    ComponentSide::Front => placed_front_boxes.push((bbox, poly)),
+                    ComponentSide::Back => placed_back_boxes.push((bbox, poly)),
+                }
             }
         }
     }
 
-    // Deterministic ordering: smaller courtyards first so tightly packed passives claim close spots
-    // cleanly, tie-broken by component path.
-    let mut work_indices: Vec<usize> = (0..board.components.len())
+    let work_indices: Vec<usize> = (0..board.components.len())
         .filter(|&idx| {
             let comp = &board.components[idx];
             comp.placement.is_some()
@@ -145,40 +145,36 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
                 && (overwrite_existing || comp.silk.is_none())
         })
         .collect();
-    work_indices.sort_by(|&a, &b| {
-        let area_a = courtyards_by_idx[a]
-            .as_ref()
-            .map_or(0.0, |(_, r, _)| r.area());
-        let area_b = courtyards_by_idx[b]
-            .as_ref()
-            .map_or(0.0, |(_, r, _)| r.area());
-        area_a
-            .partial_cmp(&area_b)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| board.components[a].path.cmp(&board.components[b].path))
-    });
 
-    #[derive(Clone, Copy)]
-    enum Cardinal {
-        North,
-        South,
-        West,
-        East,
+    // Precompute all statically conflict-free candidates per component using both courtyard-aligned
+    // offsets and a 0.2 mm grid search up to 3.0 mm from the courtyard (#42). Then place components
+    // in most-constrained-first order (fewest clean non-courtyard-overlapping candidates first) so
+    // tightly packed regions claim scarce gaps before less-constrained neighbors.
+    type SilkRank = (u8, u8, i64, u8, i64);
+    struct StaticCandidate {
+        silk: SilkOverride,
+        bbox: Rect2D,
+        poly: Vec<Point2D>,
+        rank: SilkRank,
+        overlaps_other_cy: bool,
+    }
+    struct CompSearchPlan {
+        comp_idx: usize,
+        clean_candidates: Vec<StaticCandidate>,
+        strict_count: usize,
+        fallback: Option<(SilkOverride, Rect2D, Vec<Point2D>, f64)>,
     }
 
-    let distance_steps = [0.35_f64, 0.75_f64, 1.25_f64, 1.85_f64, 2.55_f64];
-    let cardinals = [
-        Cardinal::North,
-        Cardinal::South,
-        Cardinal::West,
-        Cardinal::East,
-    ];
+    const GRID_STEP_MM: f64 = 0.20;
+    const MAX_SEARCH_DIST_MM: f64 = 3.0;
     let rotations = [0.0_f64, 90.0_f64];
 
-    for comp_idx in work_indices {
+    let mut plans: Vec<CompSearchPlan> = Vec::with_capacity(work_indices.len());
+
+    for &comp_idx in &work_indices {
         let pl = board.components[comp_idx].placement.unwrap();
-        let refdes = board.components[comp_idx].refdes.clone();
-        let (label_w, label_h) = estimate_refdes_box_size(&refdes);
+        let refdes = &board.components[comp_idx].refdes;
+        let (label_w, label_h) = estimate_refdes_box_size(refdes);
         let (_, cy_bbox, _) = courtyards_by_idx[comp_idx].as_ref().unwrap();
         let cy_center = cy_bbox.center();
 
@@ -187,166 +183,235 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
             ComponentSide::Back => &back_pad_polys,
         };
         let side_cu = pl.side.primary_copper_layer();
+        let fixed_boxes = match pl.side {
+            ComponentSide::Front => &placed_front_boxes,
+            ComponentSide::Back => &placed_back_boxes,
+        };
 
-        // Build candidate list: 2 distance steps x 4 directions x 2 rotations (plus lateral offsets on wide footprints).
-        type SilkRank = (u8, usize, u8, i64);
-        let mut best_clean: Option<(SilkOverride, Vec<Point2D>, SilkRank)> = None;
-        let mut best_fallback: Option<(SilkOverride, Vec<Point2D>, f64)> = None;
+        let max_half = label_w.max(label_h) * 0.5;
+        let search_u0 = cy_bbox.u0 - MAX_SEARCH_DIST_MM - max_half;
+        let search_u1 = cy_bbox.u1 + MAX_SEARCH_DIST_MM + max_half;
+        let search_v0 = cy_bbox.v0 - MAX_SEARCH_DIST_MM - max_half;
+        let search_v1 = cy_bbox.v1 + MAX_SEARCH_DIST_MM + max_half;
+        let search_bbox = Rect2D::new(search_u0, search_v0, search_u1, search_v1)
+            .expand(SILK_COPPER_CLEARANCE_MM.max(SILK_LABEL_CLEARANCE_MM) + 0.5);
 
-        for (step_idx, &step_mm) in distance_steps.iter().enumerate() {
-            for &dir in &cardinals {
+        // Pre-filter static obstacles to this component's search window for fast evaluation.
+        let local_pads: Vec<&(Rect2D, Vec<Point2D>)> = side_pads
+            .iter()
+            .filter(|(pb, _)| pb.intersects(search_bbox))
+            .collect();
+        let local_vias: Vec<(Point2D, f64)> = board
+            .vias
+            .iter()
+            .filter(|v| board.via_spans_layer(v, side_cu))
+            .filter_map(|v| {
+                let excl_r = v.diameter_mm * 0.5 + SILK_VIA_CLEARANCE_MM;
+                (search_bbox.dist_to_point(v.at) <= excl_r).then_some((v.at, excl_r))
+            })
+            .collect();
+        let local_fixed: Vec<&(Rect2D, Vec<Point2D>)> = fixed_boxes
+            .iter()
+            .filter(|(fb, _)| fb.expand(SILK_LABEL_CLEARANCE_MM).intersects(search_bbox))
+            .collect();
+        let local_other_cys: Vec<(Rect2D, &Vec<Point2D>, Point2D)> = courtyards_by_idx
+            .iter()
+            .enumerate()
+            .filter_map(|(other_idx, entry)| {
+                if other_idx == comp_idx {
+                    return None;
+                }
+                let (other_side, other_rect, other_poly) = entry.as_ref()?;
+                if *other_side == pl.side
+                    && other_rect
+                        .expand(MAX_SEARCH_DIST_MM)
+                        .intersects(search_bbox)
+                {
+                    Some((*other_rect, other_poly, other_rect.center()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Build candidate centers on a 0.2 mm grid within MAX_SEARCH_DIST_MM of the courtyard.
+        let gx0 = ((cy_bbox.u0 - MAX_SEARCH_DIST_MM) / GRID_STEP_MM).floor() as i32;
+        let gx1 = ((cy_bbox.u1 + MAX_SEARCH_DIST_MM) / GRID_STEP_MM).ceil() as i32;
+        let gy0 = ((cy_bbox.v0 - MAX_SEARCH_DIST_MM) / GRID_STEP_MM).floor() as i32;
+        let gy1 = ((cy_bbox.v1 + MAX_SEARCH_DIST_MM) / GRID_STEP_MM).ceil() as i32;
+
+        let mut clean_candidates: Vec<StaticCandidate> = Vec::new();
+        let mut best_fallback: Option<(SilkOverride, Rect2D, Vec<Point2D>, f64)> = None;
+
+        for gx in gx0..=gx1 {
+            let cu = (gx as f64) * GRID_STEP_MM;
+            for gy in gy0..=gy1 {
+                let cv = (gy as f64) * GRID_STEP_MM;
+                let world_center = Point2D::new(cu, cv);
+                let edge_dist = cy_bbox.dist_to_point(world_center);
+                if edge_dist > MAX_SEARCH_DIST_MM + 1e-6 {
+                    continue;
+                }
+
+                let du = round4(cu - pl.u);
+                let dv = round4(cv - pl.v);
+                let snapped_center = Point2D::new(pl.u + du, pl.v + dv);
+
+                // Natural orientation preference: horizontal above/below courtyard, vertical left/right.
+                let dx_cy = (snapped_center.u - cy_center.u).abs();
+                let dy_cy = (snapped_center.v - cy_center.v).abs();
+                let prefer_vertical = dx_cy > dy_cy + 1e-3;
+
+                let own_dist = snapped_center.dist(cy_center);
+                let closer_to_neighbor = local_other_cys
+                    .iter()
+                    .any(|(_, _, other_c)| snapped_center.dist(*other_c) + 0.05 < own_dist);
+
                 for &rot_deg in &rotations {
-                    // Effective axis-aligned half-extents of the label at 0° or 90°.
-                    let (half_u, half_v) = if (rot_deg - 90.0).abs() < 1e-3 {
-                        (label_h * 0.5, label_w * 0.5)
+                    let orient_pref: u8 = if prefer_vertical {
+                        u8::from((rot_deg - 90.0).abs() >= 1e-3)
                     } else {
-                        (label_w * 0.5, label_h * 0.5)
+                        u8::from(rot_deg.abs() >= 1e-3)
                     };
 
-                    // Natural orientation preference: horizontal on N/S, vertical on W/E.
-                    let orient_pref: u8 = match dir {
-                        Cardinal::North | Cardinal::South => {
-                            if rot_deg.abs() < 1e-3 {
-                                0
-                            } else {
-                                1
-                            }
-                        }
-                        Cardinal::West | Cardinal::East => {
-                            if (rot_deg - 90.0).abs() < 1e-3 {
-                                0
-                            } else {
-                                1
-                            }
-                        }
+                    let box_poly = oriented_rect_polygon(snapped_center, label_w, label_h, rot_deg);
+                    let Some(box_bbox) = Rect2D::from_points(&box_poly) else {
+                        continue;
                     };
 
-                    // Primary centered position along the courtyard edge, plus quarter-span shifts
-                    // for large multi-pin footprints so nearby crowded centers can slide along the edge.
-                    let span_along = match dir {
-                        Cardinal::North | Cardinal::South => cy_bbox.width(),
-                        Cardinal::West | Cardinal::East => cy_bbox.height(),
+                    let penalty = evaluate_silk_static_penalty(
+                        &box_poly,
+                        box_bbox,
+                        snapped_center,
+                        &outer_poly,
+                        &cutout_polys,
+                        &local_pads,
+                        &local_vias,
+                        &local_fixed,
+                    );
+
+                    let silk = SilkOverride {
+                        du,
+                        dv,
+                        rot_deg,
+                        hidden: false,
                     };
-                    let shifts: &[f64] = if span_along >= 3.5 {
-                        &[0.0, -0.3 * span_along, 0.3 * span_along]
-                    } else if span_along >= 1.8 {
-                        &[0.0, -0.35 * span_along, 0.35 * span_along]
-                    } else {
-                        &[0.0]
-                    };
 
-                    for &shift in shifts {
-                        let cand_center = match dir {
-                            Cardinal::North => {
-                                Point2D::new(cy_center.u + shift, cy_bbox.v1 + step_mm + half_v)
-                            }
-                            Cardinal::South => {
-                                Point2D::new(cy_center.u + shift, cy_bbox.v0 - step_mm - half_v)
-                            }
-                            Cardinal::West => {
-                                Point2D::new(cy_bbox.u0 - step_mm - half_u, cy_center.v + shift)
-                            }
-                            Cardinal::East => {
-                                Point2D::new(cy_bbox.u1 + step_mm + half_u, cy_center.v + shift)
-                            }
-                        };
+                    if penalty == 0.0 {
+                        let overlaps_other_cy =
+                            local_other_cys.iter().any(|(other_rect, other_poly, _)| {
+                                box_bbox.intersects(*other_rect)
+                                    && polygons_overlap(&box_poly, other_poly, 1e-4)
+                            });
 
-                        let du = round4(cand_center.u - pl.u);
-                        let dv = round4(cand_center.v - pl.v);
-                        let world_center = Point2D::new(pl.u + du, pl.v + dv);
-                        let box_poly =
-                            oriented_rect_polygon(world_center, label_w, label_h, rot_deg);
-
-                        let existing_boxes = match pl.side {
-                            ComponentSide::Front => &placed_front_boxes,
-                            ComponentSide::Back => &placed_back_boxes,
-                        };
-
-                        let penalty = evaluate_silk_candidate(
-                            &box_poly,
-                            world_center,
-                            &outer_poly,
-                            &cutout_polys,
-                            side_pads,
-                            &board.vias,
-                            board,
-                            side_cu,
-                            existing_boxes,
+                        // Prefer candidates outside the component's own courtyard slightly over inside,
+                        // while prioritizing zero overlap with neighboring courtyards and proximity.
+                        let dist_rank = (edge_dist * 1000.0).round() as i64;
+                        let center_rank = (own_dist * 10_000.0).round() as i64;
+                        let rank: SilkRank = (
+                            u8::from(overlaps_other_cy),
+                            u8::from(closer_to_neighbor),
+                            dist_rank,
+                            orient_pref,
+                            center_rank,
                         );
-
-                        let silk = SilkOverride {
-                            du,
-                            dv,
-                            rot_deg,
-                            hidden: false,
+                        clean_candidates.push(StaticCandidate {
+                            silk,
+                            bbox: box_bbox,
+                            poly: box_poly,
+                            rank,
+                            overlaps_other_cy,
+                        });
+                    } else {
+                        let total_pen = penalty + own_dist * 0.05;
+                        let is_better = match &best_fallback {
+                            None => true,
+                            Some((_, _, _, best_pen)) => total_pen < *best_pen,
                         };
-
-                        if penalty == 0.0 {
-                            // Soft check: does this candidate overlap another component's courtyard on the same side?
-                            let box_bbox = Rect2D::from_points(&box_poly).unwrap();
-                            let overlaps_other_cy =
-                                courtyards_by_idx
-                                    .iter()
-                                    .enumerate()
-                                    .any(|(other_idx, entry)| {
-                                        if other_idx == comp_idx {
-                                            return false;
-                                        }
-                                        let Some((other_side, other_rect, other_poly)) = entry
-                                        else {
-                                            return false;
-                                        };
-                                        *other_side == pl.side
-                                            && box_bbox.intersects(*other_rect)
-                                            && polygons_overlap(&box_poly, other_poly, 1e-4)
-                                    });
-
-                            let dist_rank =
-                                (world_center.dist(pl.position()) * 10_000.0).round() as i64;
-                            let rank = (
-                                u8::from(overlaps_other_cy),
-                                step_idx,
-                                orient_pref,
-                                dist_rank,
-                            );
-
-                            let is_better = match &best_clean {
-                                None => true,
-                                Some((_, _, best_rank)) => rank < *best_rank,
-                            };
-                            if is_better {
-                                best_clean = Some((silk, box_poly, rank));
-                            }
-                        } else {
-                            let total_pen = penalty + world_center.dist(pl.position()) * 0.05;
-                            let is_better = match &best_fallback {
-                                None => true,
-                                Some((_, _, best_pen)) => total_pen < *best_pen,
-                            };
-                            if is_better {
-                                best_fallback = Some((silk, box_poly, total_pen));
-                            }
+                        if is_better {
+                            best_fallback = Some((silk, box_bbox, box_poly, total_pen));
                         }
                     }
                 }
             }
         }
 
+        clean_candidates.sort_by_key(|c| c.rank);
+        let strict_count = clean_candidates
+            .iter()
+            .filter(|c| !c.overlaps_other_cy)
+            .count();
+
+        plans.push(CompSearchPlan {
+            comp_idx,
+            clean_candidates,
+            strict_count,
+            fallback: best_fallback,
+        });
+    }
+
+    // Most-constrained-first ordering: fewest strict (non-courtyard-overlapping) candidates first,
+    // then fewest total clean candidates, then smaller courtyard area, then component path.
+    plans.sort_by(|a, b| {
+        let a_key = if a.strict_count > 0 {
+            (0u8, a.strict_count)
+        } else {
+            (1u8, a.clean_candidates.len())
+        };
+        let b_key = if b.strict_count > 0 {
+            (0u8, b.strict_count)
+        } else {
+            (1u8, b.clean_candidates.len())
+        };
+        let area_a = courtyards_by_idx[a.comp_idx]
+            .as_ref()
+            .map_or(0.0, |(_, r, _)| r.area());
+        let area_b = courtyards_by_idx[b.comp_idx]
+            .as_ref()
+            .map_or(0.0, |(_, r, _)| r.area());
+        a_key
+            .cmp(&b_key)
+            .then_with(|| {
+                area_a
+                    .partial_cmp(&area_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                board.components[a.comp_idx]
+                    .path
+                    .cmp(&board.components[b.comp_idx].path)
+            })
+    });
+
+    for plan in plans {
+        let comp_idx = plan.comp_idx;
+        let pl = board.components[comp_idx].placement.unwrap();
+
+        let existing_boxes = match pl.side {
+            ComponentSide::Front => &placed_front_boxes,
+            ComponentSide::Back => &placed_back_boxes,
+        };
+
+        let chosen = plan
+            .clean_candidates
+            .into_iter()
+            .find(|cand| !overlaps_existing_labels(&cand.poly, cand.bbox, existing_boxes));
+
         report.placed_count += 1;
-        if let Some((silk, poly, _)) = best_clean {
-            board.components[comp_idx].silk = Some(silk);
+        if let Some(cand) = chosen {
+            board.components[comp_idx].silk = Some(cand.silk);
             match pl.side {
-                ComponentSide::Front => placed_front_boxes.push(poly),
-                ComponentSide::Back => placed_back_boxes.push(poly),
+                ComponentSide::Front => placed_front_boxes.push((cand.bbox, cand.poly)),
+                ComponentSide::Back => placed_back_boxes.push((cand.bbox, cand.poly)),
             }
             report.collision_free_count += 1;
-        } else if let Some((mut silk, poly, _)) = best_fallback {
+        } else if let Some((mut silk, bbox, poly, _)) = plan.fallback {
             if opts.hide_unresolved {
                 silk.hidden = true;
             } else {
                 match pl.side {
-                    ComponentSide::Front => placed_front_boxes.push(poly),
-                    ComponentSide::Back => placed_back_boxes.push(poly),
+                    ComponentSide::Front => placed_front_boxes.push((bbox, poly)),
+                    ComponentSide::Back => placed_back_boxes.push((bbox, poly)),
                 }
             }
             board.components[comp_idx].silk = Some(silk);
@@ -365,22 +430,35 @@ pub fn auto_place_silkscreen_with_options(board: &mut BoardState, opts: SilkOpti
     report
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_silk_candidate(
+fn overlaps_existing_labels(
     box_poly: &[Point2D],
+    box_bbox: Rect2D,
+    existing_boxes: &[(Rect2D, Vec<Point2D>)],
+) -> bool {
+    let expanded = box_bbox.expand(SILK_LABEL_CLEARANCE_MM);
+    for (ex_bbox, existing) in existing_boxes {
+        if expanded.intersects(*ex_bbox)
+            && (polygons_overlap(box_poly, existing, 1e-4)
+                || polygon_to_polygon_distance(box_poly, existing) < SILK_LABEL_CLEARANCE_MM)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_silk_static_penalty(
+    box_poly: &[Point2D],
+    box_bbox: Rect2D,
     center: Point2D,
     outer_poly: &[Point2D],
     cutout_polys: &[Vec<Point2D>],
-    side_pads: &[(Rect2D, Vec<Point2D>)],
-    vias: &[kinection_model::Via],
-    board: &BoardState,
-    side_cu: &str,
-    existing_boxes: &[Vec<Point2D>],
+    local_pads: &[&(Rect2D, Vec<Point2D>)],
+    local_vias: &[(Point2D, f64)],
+    local_fixed: &[&(Rect2D, Vec<Point2D>)],
 ) -> f64 {
     let mut penalty = 0.0;
-    let Some(box_bbox) = Rect2D::from_points(box_poly) else {
-        return 1_000_000.0;
-    };
 
     // 1. Inside board outer outline and clear of cutouts.
     if outer_poly.len() >= 3
@@ -398,35 +476,30 @@ fn evaluate_silk_candidate(
     }
 
     // 2. Bare copper pads on component's side (expanded by SILK_COPPER_CLEARANCE_MM).
-    for (pad_bbox, pad_poly) in side_pads {
+    for (pad_bbox, pad_poly) in local_pads {
         if box_bbox.intersects(*pad_bbox) && polygons_overlap(box_poly, pad_poly, 1e-4) {
             penalty += 400.0;
         }
     }
 
     // 3. Vias touching component's side.
-    for via in vias {
-        if !board.via_spans_layer(via, side_cu) {
-            continue;
-        }
-        let excl_r = via.diameter_mm * 0.5 + SILK_VIA_CLEARANCE_MM;
-        if box_bbox.dist_to_point(via.at) <= excl_r
-            && (point_in_polygon(via.at, box_poly)
-                || point_to_polygon_boundary_distance(via.at, box_poly) < excl_r)
+    for &(via_at, excl_r) in local_vias {
+        if box_bbox.dist_to_point(via_at) <= excl_r
+            && (point_in_polygon(via_at, box_poly)
+                || point_to_polygon_boundary_distance(via_at, box_poly) < excl_r)
         {
             penalty += 250.0;
         }
     }
 
-    // 4. Already-placed RefDes boxes on the same side.
-    for existing in existing_boxes {
-        if let Some(ex_bbox) = Rect2D::from_points(existing) {
-            if box_bbox.expand(SILK_LABEL_CLEARANCE_MM).intersects(ex_bbox)
-                && (polygons_overlap(box_poly, existing, 1e-4)
-                    || polygon_to_polygon_distance(box_poly, existing) < SILK_LABEL_CLEARANCE_MM)
-            {
-                penalty += 300.0;
-            }
+    // 4. Pre-existing fixed RefDes boxes on the same side.
+    let expanded = box_bbox.expand(SILK_LABEL_CLEARANCE_MM);
+    for (ex_bbox, existing) in local_fixed {
+        if expanded.intersects(*ex_bbox)
+            && (polygons_overlap(box_poly, existing, 1e-4)
+                || polygon_to_polygon_distance(box_poly, existing) < SILK_LABEL_CLEARANCE_MM)
+        {
+            penalty += 300.0;
         }
     }
 
