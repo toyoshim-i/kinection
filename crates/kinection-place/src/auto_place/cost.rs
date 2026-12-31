@@ -48,6 +48,7 @@ pub(super) struct CompStatic {
     pub(super) local_pads: Vec<(f64, f64)>,
     pub(super) local_pad_thru_hole: Vec<bool>,
     pub(super) local_pad_radii: Vec<f64>,
+    pub(super) local_pad_nets: Vec<Option<String>>,
     pub(super) pad_num_to_idx: BTreeMap<String, usize>,
 }
 
@@ -131,6 +132,39 @@ pub(super) struct KeepoutObstacle {
     pub(super) bbox: Rect2D,
     pub(super) front: bool,
     pub(super) back: bool,
+}
+
+/// Locked copper track treated as a hard obstacle for foreign-net pads during re-placement (#37).
+pub(super) struct LockedTrackObstacle {
+    pub(super) net: String,
+    pub(super) is_front: bool,
+    pub(super) is_back: bool,
+    pub(super) start: Point2D,
+    pub(super) end: Point2D,
+    pub(super) half_width_mm: f64,
+    pub(super) clearance_mm: f64,
+    pub(super) bbox: Rect2D,
+}
+
+/// Locked via treated as a hard obstacle for foreign-net pads during re-placement (#37).
+pub(super) struct LockedViaObstacle {
+    pub(super) net: String,
+    pub(super) spans_front: bool,
+    pub(super) spans_back: bool,
+    pub(super) at: Point2D,
+    pub(super) radius_mm: f64,
+    pub(super) clearance_mm: f64,
+    pub(super) bbox: Rect2D,
+}
+
+/// Straight routing corridor between two fixed endpoints of a differential pair (#37).
+pub(super) struct FixedDiffPairCorridor {
+    pub(super) pos_net: String,
+    pub(super) neg_net: String,
+    pub(super) start: Point2D,
+    pub(super) end: Point2D,
+    pub(super) half_width_mm: f64,
+    pub(super) bbox: Rect2D,
 }
 
 #[derive(Clone)]
@@ -304,6 +338,9 @@ pub(super) struct SolverCtx {
     pub(super) outer_bbox: Rect2D,
     pub(super) cutouts: Vec<(Vec<Point2D>, Rect2D)>,
     pub(super) keepouts: Vec<KeepoutObstacle>,
+    pub(super) locked_tracks: Vec<LockedTrackObstacle>,
+    pub(super) locked_vias: Vec<LockedViaObstacle>,
+    pub(super) fixed_dp_corridors: Vec<FixedDiffPairCorridor>,
     pub(super) channel_margin_mm: f64,
     pub(super) crtyd_clearance_mm: f64,
     pub(super) edge_clearance_mm: f64,
@@ -704,6 +741,88 @@ impl SolverCtx {
             {
                 let area = ko.bbox.overlap_area(geom.true_bbox).max(0.05);
                 penalty += 12_000.0 + 6_000.0 * area;
+            }
+        }
+
+        // Keep Region-constrained component courtyards inside their allowed region so pads do not
+        // protrude over adjacent locked copper or stack hard against the region boundary (#37).
+        if let PlacementConstraint::RegionBox { rect, .. } = self.comps[idx].constraint {
+            let over_u =
+                (rect.u0 - geom.true_bbox.u0).max(0.0) + (geom.true_bbox.u1 - rect.u1).max(0.0);
+            let over_v =
+                (rect.v0 - geom.true_bbox.v0).max(0.0) + (geom.true_bbox.v1 - rect.v1).max(0.0);
+            if over_u > 1e-4 || over_v > 1e-4 {
+                penalty += 3_000.0 + 2_000.0 * (over_u + over_v);
+            }
+        }
+
+        // Treat locked tracks and vias as hard obstacles for pads of other nets (#37).
+        if (!self.locked_tracks.is_empty() || !self.locked_vias.is_empty())
+            && self.comps[idx].movable
+        {
+            let comp = &self.comps[idx];
+            let on_front = pose.side == ComponentSide::Front;
+            for (pi, &pc) in geom.pad_centers.iter().enumerate() {
+                let pad_r = comp.local_pad_radii.get(pi).copied().unwrap_or(0.25);
+                let is_th = comp.local_pad_thru_hole.get(pi).copied().unwrap_or(false);
+                let pad_net = comp.local_pad_nets.get(pi).and_then(|o| o.as_deref());
+                for tr in &self.locked_tracks {
+                    if pad_net == Some(tr.net.as_str()) {
+                        continue;
+                    }
+                    let same_layer =
+                        is_th || (on_front && tr.is_front) || (!on_front && tr.is_back);
+                    if !same_layer {
+                        continue;
+                    }
+                    let req = pad_r + tr.half_width_mm + tr.clearance_mm.max(self.min_clearance_mm);
+                    if !tr.bbox.expand(req).contains(pc) {
+                        continue;
+                    }
+                    let d = point_to_segment_distance(pc, tr.start, tr.end);
+                    if d < req {
+                        penalty += 12_000.0 + 6_000.0 * (req - d);
+                    }
+                }
+                for via in &self.locked_vias {
+                    if pad_net == Some(via.net.as_str()) {
+                        continue;
+                    }
+                    let same_layer =
+                        is_th || (on_front && via.spans_front) || (!on_front && via.spans_back);
+                    if !same_layer {
+                        continue;
+                    }
+                    let req = pad_r + via.radius_mm + via.clearance_mm.max(self.min_clearance_mm);
+                    if !via.bbox.expand(req).contains(pc) {
+                        continue;
+                    }
+                    let d = pc.dist(via.at);
+                    if d < req {
+                        penalty += 12_000.0 + 6_000.0 * (req - d);
+                    }
+                }
+            }
+        }
+
+        // Reserve the straight corridor of differential pairs whose both endpoints are fixed (#37).
+        if !self.fixed_dp_corridors.is_empty() && self.comps[idx].movable {
+            let comp = &self.comps[idx];
+            let ctr = geom.true_bbox.center();
+            let comp_r = 0.5 * geom.true_bbox.width().max(geom.true_bbox.height());
+            for corr in &self.fixed_dp_corridors {
+                let belongs_to_dp = comp.local_pad_nets.iter().any(|n| {
+                    n.as_deref() == Some(corr.pos_net.as_str())
+                        || n.as_deref() == Some(corr.neg_net.as_str())
+                });
+                if belongs_to_dp || !corr.bbox.intersects(geom.true_bbox) {
+                    continue;
+                }
+                let d = point_to_segment_distance(ctr, corr.start, corr.end);
+                let req = corr.half_width_mm + comp_r;
+                if d < req {
+                    penalty += 220.0 + 120.0 * (req - d);
+                }
             }
         }
 
@@ -1599,6 +1718,7 @@ pub(super) fn build_solver_ctx(
             local_pads,
             local_pad_thru_hole,
             local_pad_radii,
+            local_pad_nets,
             pad_num_to_idx,
             has_thru_hole,
         ) = if let Some(fp) = board.footprints.get(&comp.footprint_id) {
@@ -1637,28 +1757,32 @@ pub(super) fn build_solver_ctx(
             let mut lp = Vec::with_capacity(fp.pads.len());
             let mut lp_th = Vec::with_capacity(fp.pads.len());
             let mut lp_r = Vec::with_capacity(fp.pads.len());
+            let mut lp_nets = Vec::with_capacity(fp.pads.len());
             let mut pmap = BTreeMap::new();
             for (pi, p) in fp.pads.iter().enumerate() {
                 lp.push((p.local_x, p.local_y));
                 lp_th.push(p.kind != PadKind::Smd || p.drill_mm.is_some());
                 let d_mm = p.drill_mm.unwrap_or(0.0);
                 lp_r.push(0.5 * p.size_w.max(p.size_h).max(d_mm));
+                lp_nets.push(comp.net_for_pad(&p.number).map(str::to_string));
                 pmap.insert(p.number.clone(), pi);
             }
-            (lc, opp, lp, lp_th, lp_r, pmap, has_th)
+            (lc, opp, lp, lp_th, lp_r, lp_nets, pmap, has_th)
         } else {
             let lc = vec![(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
             let mut lp = Vec::new();
             let mut lp_th = Vec::new();
             let mut lp_r = Vec::new();
+            let mut lp_nets = Vec::new();
             let mut pmap = BTreeMap::new();
             for (pi, p) in comp.pads.iter().enumerate() {
                 lp.push((0.0, 0.0));
                 lp_th.push(false);
                 lp_r.push(0.25);
+                lp_nets.push(p.net.clone());
                 pmap.insert(p.pad_number.clone(), pi);
             }
-            (lc, Vec::new(), lp, lp_th, lp_r, pmap, false)
+            (lc, Vec::new(), lp, lp_th, lp_r, lp_nets, pmap, false)
         };
 
         let courtyard_area = polygon_abs_area(&local_courtyard);
@@ -1752,6 +1876,7 @@ pub(super) fn build_solver_ctx(
             local_pads,
             local_pad_thru_hole,
             local_pad_radii,
+            local_pad_nets,
             pad_num_to_idx,
         });
         poses.push(pose);
@@ -2124,6 +2249,120 @@ pub(super) fn build_solver_ctx(
         })
         .collect();
 
+    let locked_tracks: Vec<LockedTrackObstacle> = board
+        .tracks
+        .iter()
+        .filter(|t| t.locked && (t.layer == "F.Cu" || t.layer == "B.Cu"))
+        .map(|t| {
+            let clr = board
+                .find_net(&t.net)
+                .map(|nd| board.rules.effective_clearance(nd))
+                .unwrap_or(board.rules.min_clearance_mm);
+            let hw = t.width_mm * 0.5;
+            LockedTrackObstacle {
+                net: t.net.clone(),
+                is_front: t.layer == "F.Cu",
+                is_back: t.layer == "B.Cu",
+                start: t.start,
+                end: t.end,
+                half_width_mm: hw,
+                clearance_mm: clr,
+                bbox: Rect2D::new(t.start.u, t.start.v, t.end.u, t.end.v).expand(hw),
+            }
+        })
+        .collect();
+
+    let locked_vias: Vec<LockedViaObstacle> = board
+        .vias
+        .iter()
+        .filter(|v| v.locked)
+        .map(|v| {
+            let clr = board
+                .find_net(&v.net)
+                .map(|nd| board.rules.effective_clearance(nd))
+                .unwrap_or(board.rules.min_clearance_mm);
+            let r = v.diameter_mm * 0.5;
+            LockedViaObstacle {
+                net: v.net.clone(),
+                spans_front: board.via_spans_layer(v, "F.Cu"),
+                spans_back: board.via_spans_layer(v, "B.Cu"),
+                at: v.at,
+                radius_mm: r,
+                clearance_mm: clr,
+                bbox: Rect2D::new(v.at.u - r, v.at.v - r, v.at.u + r, v.at.v + r),
+            }
+        })
+        .collect();
+
+    // Build straight corridors for differential pairs whose endpoints are all fixed & placed (#37).
+    let mut fixed_dp_corridors: Vec<FixedDiffPairCorridor> = Vec::new();
+    for dp in &board.rules.diffpairs {
+        let mut comp_pts: BTreeMap<usize, Vec<Point2D>> = BTreeMap::new();
+        let mut all_fixed = true;
+        for (ci, comp) in comps.iter().enumerate() {
+            let hits_dp = comp.local_pad_nets.iter().any(|n| {
+                n.as_deref() == Some(dp.pos_net.as_str())
+                    || n.as_deref() == Some(dp.neg_net.as_str())
+            });
+            if !hits_dp {
+                continue;
+            }
+            if comp.movable || !poses[ci].placed {
+                all_fixed = false;
+                break;
+            }
+            let pl = board.components[ci].placement.unwrap();
+            let mut pts = Vec::new();
+            for (pi, net_opt) in comp.local_pad_nets.iter().enumerate() {
+                if net_opt.as_deref() == Some(dp.pos_net.as_str())
+                    || net_opt.as_deref() == Some(dp.neg_net.as_str())
+                {
+                    let (lx, ly) = comp.local_pads[pi];
+                    pts.push(pl.local_to_board(lx, ly));
+                }
+            }
+            if !pts.is_empty() {
+                comp_pts.insert(ci, pts);
+            }
+        }
+        if !all_fixed || comp_pts.len() < 2 {
+            continue;
+        }
+        let centroids: Vec<Point2D> = comp_pts
+            .values()
+            .map(|pts| {
+                let n = pts.len() as f64;
+                Point2D::new(
+                    pts.iter().map(|p| p.u).sum::<f64>() / n,
+                    pts.iter().map(|p| p.v).sum::<f64>() / n,
+                )
+            })
+            .collect();
+        // Pick the farthest pair of fixed endpoint centroids as the main corridor axis.
+        let mut best_pair = (centroids[0], centroids[1], 0.0_f64);
+        for i in 0..centroids.len() {
+            for j in (i + 1)..centroids.len() {
+                let d = centroids[i].dist(centroids[j]);
+                if d > best_pair.2 {
+                    best_pair = (centroids[i], centroids[j], d);
+                }
+            }
+        }
+        if best_pair.2 > 1.0 {
+            let hw = dp.width_mm + 0.5 * dp.gap_mm + board.rules.min_clearance_mm + 0.35;
+            let bb = Rect2D::new(best_pair.0.u, best_pair.0.v, best_pair.1.u, best_pair.1.v)
+                .expand(hw + 1.0);
+            fixed_dp_corridors.push(FixedDiffPairCorridor {
+                pos_net: dp.pos_net.clone(),
+                neg_net: dp.neg_net.clone(),
+                start: best_pair.0,
+                end: best_pair.1,
+                half_width_mm: hw,
+                bbox: bb,
+            });
+        }
+    }
+
     let default_pitch_mm = (board
         .rules
         .default_netclass
@@ -2156,6 +2395,9 @@ pub(super) fn build_solver_ctx(
             outer_bbox,
             cutouts,
             keepouts,
+            locked_tracks,
+            locked_vias,
+            fixed_dp_corridors,
             channel_margin_mm: cfg.channel_margin_mm.max(0.0),
             crtyd_clearance_mm: board.rules.courtyard_clearance_mm.max(0.0),
             edge_clearance_mm: board.rules.edge_clearance_mm.max(0.0),
