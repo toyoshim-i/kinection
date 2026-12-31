@@ -7,7 +7,7 @@ mod shove;
 mod sketch;
 mod steiner;
 
-use self::bus_channel::pre_route_permuted_bus_channels;
+use self::bus_channel::{pre_route_permuted_bus_channels, pre_route_river_bundles};
 use self::diagnostics::{
     build_portal_timeout_bottleneck, describe_narrowest_passage, describe_unreachable_net,
     greedy_conflict_free_subset, identify_nearby_blockers, identify_pad_blockers,
@@ -666,35 +666,38 @@ fn execute_gridless_pass(
     let mut jobs: Vec<RouteJob> = Vec::new();
     let mut pre_infeasible: Vec<(String, Vec<String>)> = Vec::new();
     let mut partial_jobs: HashMap<String, (usize, usize, Vec<WorldPad>)> = HashMap::new();
-
     let mut pre_timeout: Vec<String> = Vec::new();
 
-    for net_name in target_nets {
+    enum NetPrepOutcome {
+        Skip,
+        AlreadyRouted(String),
+        Timeout(String),
+        Infeasible(String, Vec<String>),
+        Ready(Box<RouteJob>, Option<(String, usize, usize, Vec<WorldPad>)>),
+    }
+
+    let prep_one_net = |net_name: &String| -> NetPrepOutcome {
         if strict_failed_dp_nets.contains(net_name) {
-            pre_infeasible.push((
+            return NetPrepOutcome::Infeasible(
                 net_name.clone(),
                 vec!["coupled diffpair routing failed under max_uncoupled_mm = 0".to_string()],
-            ));
-            continue;
+            );
         }
         let Some(net_def) = board.find_net(net_name) else {
-            continue;
+            return NetPrepOutcome::Skip;
         };
         let conn = board.net_connectivity(net_name);
         if conn.is_fully_routed() {
-            already_routed.push(net_name.clone());
-            continue;
+            return NetPrepOutcome::AlreadyRouted(net_name.clone());
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            pre_timeout.push(net_name.clone());
-            continue;
+            return NetPrepOutcome::Timeout(net_name.clone());
         }
         if conn.placed_pads < 2 || conn.pad_clusters.len() < 2 {
-            pre_infeasible.push((
+            return NetPrepOutcome::Infeasible(
                 net_name.clone(),
                 vec!["unplaced component pads".to_string()],
-            ));
-            continue;
+            );
         }
 
         let nominal_width_mm = board.rules.effective_width(net_def);
@@ -725,7 +728,7 @@ fn execute_gridless_pass(
         };
         let mut candidate_widths = vec![nominal_width_mm];
         if nominal_width_mm > floor_w + 1e-4 {
-            for frac in [0.75, 0.50] {
+            for frac in [0.75, 0.50, 0.30] {
                 let mid_w = kinection_model::round4(floor_w + (nominal_width_mm - floor_w) * frac);
                 if mid_w < nominal_width_mm - 0.02
                     && mid_w > floor_w + 0.02
@@ -739,8 +742,12 @@ fn execute_gridless_pass(
 
         let mut built: Option<(f64, Vec<TerminalCluster>, JobTopoMask)> = None;
         let mut best_partial: Option<(Vec<usize>, f64, Vec<TerminalCluster>, JobTopoMask)> = None;
+        let mut last_failed_mask: Option<(f64, JobTopoMask)> = None;
 
         for &cand_w in &candidate_widths {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return NetPrepOutcome::Timeout(net_name.clone());
+            }
             let neck_w = if has_explicit_min_w {
                 min_width_mm.min(cand_w).min(nominal_width_mm)
             } else {
@@ -813,9 +820,12 @@ fn execute_gridless_pass(
                     .is_none_or(|(g, _, _, _)| largest.len() > g.len())
             {
                 best_partial = Some((largest, cand_w, clusters, mask));
+            } else {
+                last_failed_mask = Some((cand_w, mask));
             }
         }
 
+        let mut partial_entry: Option<(String, usize, usize, Vec<WorldPad>)> = None;
         if built.is_none() {
             if let Some((group, cand_w, clusters, mask)) = best_partial.take() {
                 let in_group: BTreeSet<usize> = group.iter().copied().collect();
@@ -832,15 +842,41 @@ fn execute_gridless_pass(
                     .filter(|(ci, c)| c.is_trunk_only || in_group.contains(ci))
                     .map(|(_, c)| c)
                     .collect();
-                partial_jobs.insert(net_name.clone(), (group.len(), total_req, unreachable));
+                partial_entry = Some((net_name.clone(), group.len(), total_req, unreachable));
                 built = Some((cand_w, kept, mask));
             }
         }
 
         let Some((width_mm, clusters, mask)) = built else {
-            let blockers = describe_unreachable_net(board, &all_pads, net_name);
-            pre_infeasible.push((net_name.clone(), blockers));
-            continue;
+            let mut blockers = describe_unreachable_net(board, &all_pads, net_name);
+            if let Some((tried_w, failed_mask)) = last_failed_mask {
+                let dummy_job = RouteJob {
+                    net: net_name.clone(),
+                    net_id,
+                    priority_tier: 0,
+                    nominal_width_mm,
+                    min_width_mm: floor_w,
+                    width_mm: tried_w,
+                    clearance_mm,
+                    via_diam_mm,
+                    via_drill_mm,
+                    portal_pitch_mm: (tried_w + clearance_mm) as f32,
+                    skew_slack_mm: 0.0,
+                    mask: failed_mask,
+                    clusters: Vec::new(),
+                    pad_clusters: Vec::new(),
+                    pads: net_pads,
+                };
+                if let Some((layer, pt, avail, req)) =
+                    describe_narrowest_passage(&pgraph, &dummy_job)
+                {
+                    blockers.push(format!(
+                        "narrowest gap {avail:.2} mm on {layer} at ({:.2}, {:.2}) < required {req:.2} mm (min width {tried_w:.2} mm + 2*clr {clearance_mm:.2} mm)",
+                        pt.u, pt.v
+                    ));
+                }
+            }
+            return NetPrepOutcome::Infeasible(net_name.clone(), blockers);
         };
 
         let skew_slack_mm = short_skew_nets.get(net_name).copied().unwrap_or(0.0);
@@ -852,23 +888,71 @@ fn execute_gridless_pass(
             2
         };
 
-        jobs.push(RouteJob {
-            net: net_name.clone(),
-            net_id,
-            priority_tier,
-            nominal_width_mm,
-            min_width_mm: floor_w,
-            width_mm,
-            clearance_mm,
-            via_diam_mm,
-            via_drill_mm,
-            portal_pitch_mm: (width_mm + clearance_mm + skew_slack_mm) as f32,
-            skew_slack_mm,
-            mask,
-            clusters,
-            pad_clusters: conn.pad_clusters,
-            pads: net_pads,
-        });
+        NetPrepOutcome::Ready(
+            Box::new(RouteJob {
+                net: net_name.clone(),
+                net_id,
+                priority_tier,
+                nominal_width_mm,
+                min_width_mm: floor_w,
+                width_mm,
+                clearance_mm,
+                via_diam_mm,
+                via_drill_mm,
+                portal_pitch_mm: (width_mm + clearance_mm + skew_slack_mm) as f32,
+                skew_slack_mm,
+                mask,
+                clusters,
+                pad_clusters: conn.pad_clusters,
+                pads: net_pads,
+            }),
+            partial_entry,
+        )
+    };
+
+    // Build per-net topological masks in parallel across CPU cores while preserving exact
+    // deterministic input ordering (#34).
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(target_nets.len().max(1));
+    let prep_outcomes: Vec<NetPrepOutcome> = if n_threads >= 2 && target_nets.len() >= 4 {
+        let chunk_size = target_nets.len().div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = target_nets
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(|| {
+                        chunk
+                            .iter()
+                            .map(&prep_one_net)
+                            .collect::<Vec<NetPrepOutcome>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(target_nets.len());
+            for h in handles {
+                merged.extend(h.join().expect("route-auto net prep worker panicked"));
+            }
+            merged
+        })
+    } else {
+        target_nets.iter().map(&prep_one_net).collect()
+    };
+
+    for outcome in prep_outcomes {
+        match outcome {
+            NetPrepOutcome::Skip => {}
+            NetPrepOutcome::AlreadyRouted(n) => already_routed.push(n),
+            NetPrepOutcome::Timeout(n) => pre_timeout.push(n),
+            NetPrepOutcome::Infeasible(n, blockers) => pre_infeasible.push((n, blockers)),
+            NetPrepOutcome::Ready(job, partial_entry) => {
+                if let Some((n, ok_c, tot_c, unr)) = partial_entry {
+                    partial_jobs.insert(n, (ok_c, tot_c, unr));
+                }
+                jobs.push(*job);
+            }
+        }
     }
 
     // Critical nets first, then wide power nets, then signals/buses (preserving caller bus order within each tier, #33)!
@@ -890,16 +974,33 @@ fn execute_gridless_pass(
     let mut solutions: Vec<Option<RoutedSolution>> = vec![None; jobs.len()];
     let mut fixed_infeasible: Vec<bool> = vec![false; jobs.len()];
 
-    // Global 2-layer orthogonal channel stage (#31): solve fine-pitch permuted buses via
-    // 45-degree F.Cu fanout + VCG/Left-Edge B.Cu row packing BEFORE iterative PathFinder!
-    let bus_seeded = pre_route_permuted_bus_channels(
+    // Fast single-layer River Routing pre-stage for crossing-free parallel buses (#34),
+    // followed by the 2-layer orthogonal channel stage for permuted fine-pitch buses (#31).
+    let river_seeded = pre_route_river_bundles(
         &env,
         &jobs,
         &mut solutions,
         &fixed_infeasible,
         cfg,
         &provenance,
+        deadline,
     );
+    if cfg.progress && river_seeded > 0 {
+        eprintln!("route-auto: river-routing stage pre-routed {river_seeded} net(s)");
+    }
+
+    let bus_seeded = if deadline.is_some_and(|d| Instant::now() >= d) {
+        0
+    } else {
+        pre_route_permuted_bus_channels(
+            &env,
+            &jobs,
+            &mut solutions,
+            &fixed_infeasible,
+            cfg,
+            &provenance,
+        )
+    };
     if cfg.progress && bus_seeded > 0 {
         eprintln!("route-auto: global bus channel stage pre-routed {bus_seeded} net(s)");
     }
@@ -1008,12 +1109,27 @@ fn execute_gridless_pass(
         }
 
         let mut any_changed = false;
+        let total_reroute = need_reroute.iter().filter(|&&b| b).count();
+        let mut done_reroute = 0usize;
+        let mut last_progress = Instant::now();
         for ji in 0..jobs.len() {
             if !need_reroute[ji] || fixed_infeasible[ji] {
                 continue;
             }
             if (iter > 0 || ji > 0) && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
+            }
+            done_reroute += 1;
+            if cfg.progress && last_progress.elapsed() >= std::time::Duration::from_secs(2) {
+                eprintln!(
+                    "route-auto: iter {}/{} net {}/{} ({})",
+                    iter + 1,
+                    max_iters,
+                    done_reroute,
+                    total_reroute,
+                    jobs[ji].net
+                );
+                last_progress = Instant::now();
             }
 
             if let Some(pre) = pre_sketched[ji].take() {
@@ -1147,6 +1263,9 @@ fn execute_gridless_pass(
                 let corr = board.corridor_for_net(&orig_job.net);
                 let mut narrowed_ok = false;
                 for cand_w in fallback_widths {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
                     let neck_w = orig_job.min_width_mm.min(cand_w);
                     let clusters = build_gridless_terminal_clusters(
                         board,
@@ -1267,6 +1386,9 @@ fn execute_gridless_pass(
                         let orig_clusters = jobs[ji].clusters.clone();
                         let total_req = req_indices.len();
                         for &drop_ci in &req_indices {
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                break;
+                            }
                             jobs[ji].clusters = orig_clusters
                                 .iter()
                                 .enumerate()

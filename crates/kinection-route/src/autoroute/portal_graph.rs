@@ -6,6 +6,7 @@ use kinection_model::cdt::{CdtBuilder, CdtMesh};
 use kinection_model::geom::{
     point_in_polygon, point_to_segment_distance, segment_to_segment_distance, segments_intersect,
 };
+use kinection_model::spatial::FlatBvh;
 use kinection_model::{
     BoardState, NetRole, PadKind, Point2D, Rect2D, RoutingCorridor, TrackSegment, Via,
     WorldFootprintCopper, WorldMaskOpening, WorldPad,
@@ -379,6 +380,14 @@ pub(super) struct BoardPortalGraph {
     pub(super) return_plane_zones: Vec<ReturnPlaneZone>,
     pub(super) protected_gap_zones: Vec<ProtectedGapZone>,
     pub(super) bounds: Rect2D,
+    /// Spatial indices built once per pass for O(log N) obstacle queries in `build_job_topo_mask` (#34).
+    pub(super) pad_bvh: FlatBvh,
+    pub(super) layer_pad_bvhs: Vec<FlatBvh>,
+    pub(super) fixed_track_bvhs: Vec<FlatBvh>,
+    pub(super) fixed_track_all_bvh: FlatBvh,
+    pub(super) fixed_via_bvh: FlatBvh,
+    pub(super) keepout_bvh: FlatBvh,
+    pub(super) max_net_clearance_mm: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1193,6 +1202,85 @@ pub(super) fn build_board_portal_graph(
         }
     }
 
+    // Build spatial indices once per pass for O(log N) obstacle lookups in `build_job_topo_mask` (#34).
+    let max_net_clearance_mm = net_clr_map
+        .values()
+        .copied()
+        .fold(board.rules.min_clearance_mm, f64::max);
+    let pad_bvh = FlatBvh::build(
+        all_pads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.bbox(), i))
+            .collect(),
+    );
+    let layer_pad_bvhs: Vec<FlatBvh> = layer_graphs
+        .iter()
+        .map(|lg| {
+            let entries = all_pads
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.copper_layers.iter().any(|l| l == &lg.layer_name))
+                .map(|(i, p)| (p.bbox(), i))
+                .collect();
+            FlatBvh::build(entries)
+        })
+        .collect();
+    let fixed_track_bvhs: Vec<FlatBvh> = layer_graphs
+        .iter()
+        .map(|lg| {
+            let entries = board
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.layer == lg.layer_name)
+                .map(|(i, s)| {
+                    (
+                        Rect2D::new(s.start.u, s.start.v, s.end.u, s.end.v)
+                            .expand(s.width_mm * 0.5),
+                        i,
+                    )
+                })
+                .collect();
+            FlatBvh::build(entries)
+        })
+        .collect();
+    let fixed_track_all_bvh = FlatBvh::build(
+        board
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    Rect2D::new(s.start.u, s.start.v, s.end.u, s.end.v).expand(s.width_mm * 0.5),
+                    i,
+                )
+            })
+            .collect(),
+    );
+    let fixed_via_bvh = FlatBvh::build(
+        board
+            .vias
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let r = v.diameter_mm * 0.5;
+                (
+                    Rect2D::new(v.at.u - r, v.at.v - r, v.at.u + r, v.at.v + r),
+                    i,
+                )
+            })
+            .collect(),
+    );
+    let keepout_bvh = FlatBvh::build(
+        board
+            .keepouts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, kz)| Rect2D::from_points(&kz.polygon).map(|bb| (bb, i)))
+            .collect(),
+    );
+
     BoardPortalGraph {
         layers: layer_graphs,
         via_sites,
@@ -1203,6 +1291,13 @@ pub(super) fn build_board_portal_graph(
         return_plane_zones,
         protected_gap_zones,
         bounds,
+        pad_bvh,
+        layer_pad_bvhs,
+        fixed_track_bvhs,
+        fixed_track_all_bvh,
+        fixed_via_bvh,
+        keepout_bvh,
+        max_net_clearance_mm,
     }
 }
 
@@ -1357,6 +1452,150 @@ pub(super) fn is_via_site_allowed_for_job(
     true
 }
 
+/// Fast BVH-indexed variant of [`is_via_site_allowed_for_job`] reusing cached `pgraph`
+/// footprint copper, mask openings, and spatial indices (#34).
+#[allow(clippy::too_many_arguments)]
+fn is_via_site_allowed_for_job_indexed(
+    board: &BoardState,
+    pgraph: &BoardPortalGraph,
+    outline: &CachedOutline,
+    all_pads: &[WorldPad],
+    net_clr_map: &HashMap<String, f64>,
+    fixed_tracks: &[TrackSegment],
+    fixed_vias: &[Via],
+    net_name: &str,
+    net_id: i32,
+    clr_mm: f64,
+    via_diam_mm: f64,
+    via_drill_mm: f64,
+    corridor: Option<&RoutingCorridor>,
+    pt: Point2D,
+    expand_neighbor_collar: bool,
+    scratch: &mut Vec<usize>,
+) -> bool {
+    let via_r = via_diam_mm * 0.5;
+    let drill_r = via_drill_mm * 0.5;
+    if !outline.circle_inside(pt, via_r, board.rules.edge_clearance_mm) {
+        return false;
+    }
+    if corridor.is_some_and(|c| !c.allows_via_at(pt)) {
+        return false;
+    }
+    for lane in &pgraph.mouth_lanes {
+        if lane.blocks_via_at(pt, net_id, expand_neighbor_collar) {
+            return false;
+        }
+    }
+    let ko_query = Rect2D::new(pt.u, pt.v, pt.u, pt.v).expand(via_r + 0.06);
+    pgraph.keepout_bvh.query_rect(ko_query, scratch);
+    for &ki in scratch.iter() {
+        let kz = &board.keepouts[ki];
+        if keepout_forbids_via(kz, &board.stackup.copper_layers, net_name)
+            && circle_hits_keepout(pt, via_r, &kz.polygon)
+        {
+            return false;
+        }
+    }
+    for gfx in &pgraph.fp_copper {
+        if !gfx.allows_net(net_name) && gfx.dist_to_point(pt) < via_r + clr_mm - 1e-4 {
+            return false;
+        }
+    }
+    for op in &pgraph.mask_openings {
+        if op.via_intrudes(pt, via_r) {
+            return false;
+        }
+    }
+    if !scratch.is_empty() {
+        let track_legal_layers = board
+            .stackup
+            .copper_layers
+            .iter()
+            .filter(|lname| {
+                !scratch.iter().any(|&ki| {
+                    let kz = &board.keepouts[ki];
+                    keepout_forbids_track(kz, lname, net_name)
+                        && circle_hits_keepout(pt, via_r + 0.05, &kz.polygon)
+                })
+            })
+            .count();
+        if track_legal_layers < 2 {
+            return false;
+        }
+    }
+
+    let max_clr = clr_mm.max(pgraph.max_net_clearance_mm);
+    let pad_q = Rect2D::new(pt.u, pt.v, pt.u, pt.v)
+        .expand(via_r + max_clr + board.rules.min_hole_to_hole_mm + 0.1);
+    pgraph.pad_bvh.query_rect(pad_q, scratch);
+    for &pi in scratch.iter() {
+        let pad = &all_pads[pi];
+        let same_net = pad.net.as_deref() == Some(net_name);
+        if same_net {
+            if pad.drill_mm.is_none() && dist_point_to_pad(pt, pad) < via_r + 0.05 {
+                return false;
+            }
+            continue;
+        }
+        let other_clr = pad
+            .net
+            .as_deref()
+            .and_then(|n| net_clr_map.get(n).copied())
+            .unwrap_or(board.rules.min_clearance_mm);
+        let req = via_r + clr_mm.max(other_clr);
+        if dist_point_to_pad(pt, pad) < req - 1e-4 {
+            return false;
+        }
+        if let Some(dr) = pad.drill_mm {
+            let hole_req = dr * 0.5 + drill_r + board.rules.min_hole_to_hole_mm;
+            if pt.dist(pad.center) < hole_req - 1e-4 {
+                return false;
+            }
+        }
+    }
+
+    let tr_q = Rect2D::new(pt.u, pt.v, pt.u, pt.v).expand(via_r + max_clr + 0.1);
+    pgraph.fixed_track_all_bvh.query_rect(tr_q, scratch);
+    for &ti in scratch.iter() {
+        let Some(seg) = fixed_tracks.get(ti) else {
+            continue;
+        };
+        if seg.net == net_name {
+            continue;
+        }
+        let other_clr = net_clr_map
+            .get(&seg.net)
+            .copied()
+            .unwrap_or(board.rules.min_clearance_mm);
+        let req = via_r + seg.width_mm * 0.5 + clr_mm.max(other_clr);
+        if point_to_segment_distance(pt, seg.start, seg.end) < req - 1e-4 {
+            return false;
+        }
+    }
+
+    let via_q = Rect2D::new(pt.u, pt.v, pt.u, pt.v)
+        .expand(via_r + max_clr + board.rules.min_hole_to_hole_mm + 0.1);
+    pgraph.fixed_via_bvh.query_rect(via_q, scratch);
+    for &vi in scratch.iter() {
+        let Some(fv) = fixed_vias.get(vi) else {
+            continue;
+        };
+        if fv.net == net_name {
+            continue;
+        }
+        let other_clr = net_clr_map
+            .get(&fv.net)
+            .copied()
+            .unwrap_or(board.rules.min_clearance_mm);
+        let req_cu = via_r + fv.diameter_mm * 0.5 + clr_mm.max(other_clr);
+        let req_hole = drill_r + fv.drill_mm * 0.5 + board.rules.min_hole_to_hole_mm;
+        if pt.dist(fv.at) < req_cu.max(req_hole) - 1e-4 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Precomputed per-job traversability and step multipliers over `BoardPortalGraph`.
 #[derive(Debug, Clone)]
 pub(super) struct JobTopoMask {
@@ -1395,6 +1634,8 @@ pub(super) fn build_job_topo_mask(
     let mut tri_cost = Vec::with_capacity(l_count);
     let mut portal_passable = Vec::with_capacity(l_count);
     let mut h_min = 1.0_f32;
+    let mut query_scratch: Vec<usize> = Vec::with_capacity(64);
+    let max_clr = clr_mm.max(pgraph.max_net_clearance_mm);
 
     for (li, lg) in pgraph.layers.iter().enumerate() {
         let lname = &lg.layer_name;
@@ -1544,44 +1785,60 @@ pub(super) fn build_job_topo_mask(
             }
 
             // Also verify the chord between adjacent triangle centroids doesn't cross a forbidden keepout wall
-            // or foreign fixed track segment!
+            // or foreign fixed track segment (using FlatBvh spatial indices, #34)!
             let ca = lg.mesh.triangles[portal.tri_a].centroid;
             let cb = lg.mesh.triangles[tb].centroid;
-            let ko_hit = board.keepouts.iter().any(|kz| {
-                keepout_forbids_track(kz, lname, net_name)
-                    && segment_hits_keepout(ca, cb, 0.02, &kz.polygon)
-            });
-            if ko_hit {
-                continue;
+            let chord_bb = Rect2D::new(ca.u, ca.v, cb.u, cb.v).expand(0.03);
+            if !pgraph.keepout_bvh.is_empty() {
+                pgraph.keepout_bvh.query_rect(chord_bb, &mut query_scratch);
+                let ko_hit = query_scratch.iter().any(|&ki| {
+                    let kz = &board.keepouts[ki];
+                    keepout_forbids_track(kz, lname, net_name)
+                        && segment_hits_keepout(ca, cb, 0.02, &kz.polygon)
+                });
+                if ko_hit {
+                    continue;
+                }
             }
-            let fixed_cross = fixed_tracks.iter().any(|seg| {
-                seg.net != net_name
-                    && &seg.layer == lname
-                    && segments_intersect(ca, cb, seg.start, seg.end)
-            });
-            if fixed_cross {
-                continue;
+            if !pgraph.fixed_track_bvhs[li].is_empty() {
+                pgraph.fixed_track_bvhs[li].query_rect(chord_bb, &mut query_scratch);
+                let fixed_cross = query_scratch.iter().any(|&ti| {
+                    fixed_tracks.get(ti).is_some_and(|seg| {
+                        seg.net != net_name
+                            && &seg.layer == lname
+                            && segments_intersect(ca, cb, seg.start, seg.end)
+                    })
+                });
+                if fixed_cross {
+                    continue;
+                }
             }
-            // Also check foreign pads blocking the entire portal interior!
+            // Also check foreign pads blocking the entire portal interior (via layer pad BVH, #34)!
             let p_v0 = lg.mesh.vertices[portal.v0].pt;
             let p_v1 = lg.mesh.vertices[portal.v1].pt;
-            let pad_sealed = all_pads.iter().any(|pad| {
-                if pad.net.as_deref() == Some(net_name) || !pad.copper_layers.contains(lname) {
-                    return false;
+            if !pgraph.layer_pad_bvhs[li].is_empty() {
+                let p_mid_a = p_v0.lerp(p_v1, 0.3);
+                let p_mid_b = p_v0.lerp(p_v1, 0.7);
+                let pad_q = Rect2D::new(p_mid_a.u, p_mid_a.v, p_mid_b.u, p_mid_b.v)
+                    .expand(half_w + max_clr);
+                pgraph.layer_pad_bvhs[li].query_rect(pad_q, &mut query_scratch);
+                let pad_sealed = query_scratch.iter().any(|&pad_idx| {
+                    let pad = &all_pads[pad_idx];
+                    if pad.net.as_deref() == Some(net_name) {
+                        return false;
+                    }
+                    let p_clr = pad
+                        .net
+                        .as_deref()
+                        .and_then(|n| net_clr_map.get(n).copied())
+                        .unwrap_or(board.rules.min_clearance_mm);
+                    let req = half_w + clr_mm.max(p_clr);
+                    dist_point_to_pad(portal.midpoint, pad) < req - 1e-3
+                        && dist_segment_to_pad(p_mid_a, p_mid_b, pad) < req - 1e-3
+                });
+                if pad_sealed {
+                    continue;
                 }
-                let p_clr = pad
-                    .net
-                    .as_deref()
-                    .and_then(|n| net_clr_map.get(n).copied())
-                    .unwrap_or(board.rules.min_clearance_mm);
-                let req = half_w + clr_mm.max(p_clr);
-                // If EVERY point on the middle of the portal is inside the pad's clearance halo, the portal is sealed!
-                dist_point_to_pad(portal.midpoint, pad) < req - 1e-3
-                    && dist_segment_to_pad(p_v0.lerp(p_v1, 0.3), p_v0.lerp(p_v1, 0.7), pad)
-                        < req - 1e-3
-            });
-            if pad_sealed {
-                continue;
             }
 
             pp[pi] = true;
@@ -1595,23 +1852,23 @@ pub(super) fn build_job_topo_mask(
         .via_sites
         .iter()
         .map(|vs| {
-            is_via_site_allowed_for_job(
+            is_via_site_allowed_for_job_indexed(
                 board,
+                pgraph,
                 outline,
                 all_pads,
                 net_clr_map,
-                &pgraph.mouth_lanes,
                 fixed_tracks,
                 fixed_vias,
                 net_name,
                 net_id,
-                width_mm,
                 clr_mm,
                 via_diam_mm,
                 via_drill_mm,
                 corridor,
                 vs.pt,
                 expand_neighbor_collar,
+                &mut query_scratch,
             )
         })
         .collect();

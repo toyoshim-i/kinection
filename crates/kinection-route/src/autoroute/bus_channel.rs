@@ -111,10 +111,8 @@ pub(super) fn pre_route_permuted_bus_channels(
             continue;
         }
         // Skip nets with an explicit layer-forbidding corridor (let PathFinder respect the user corridor).
-        if let Some(corr) = env.board.corridor_for_net(&job.net) {
-            if corr.layer_costs.values().any(|&c| c < 0.0) || !corr.via_regions.is_empty() {
-                continue;
-            }
+        if env.board.corridor_for_net(&job.net).is_some() {
+            continue;
         }
         let p0 = &job.pads[0];
         let p1 = &job.pads[1];
@@ -770,6 +768,334 @@ pub(super) fn pre_route_permuted_bus_channels(
         if candidate_sols.len() >= 2 {
             total_seeded += candidate_sols.len();
             for (ji, sol) in candidate_sols {
+                solutions[ji] = Some(sol);
+            }
+        }
+    }
+
+    total_seeded
+}
+
+/// Fast single-layer River Routing pre-stage for crossing-free parallel buses (#34).
+///
+/// Detects groups of `>= 3` two-terminal signal nets connecting the same pair of component pin
+/// rows in matching (non-crossing) order on a shared copper layer, routes each net with parallel
+/// 45-degree chamfered offsets, and seeds every conflict-free member before iterative PathFinder.
+pub(super) fn pre_route_river_bundles(
+    env: &ContinuousRouteEnv<'_>,
+    jobs: &[RouteJob],
+    solutions: &mut [Option<RoutedSolution>],
+    fixed_infeasible: &[bool],
+    cfg: &AutoRouteConfig,
+    provenance: &Provenance,
+    deadline: Option<std::time::Instant>,
+) -> usize {
+    if jobs.len() < 3 {
+        return 0;
+    }
+
+    type RiverKey = (String, String, String);
+    struct RiverItem {
+        job_idx: usize,
+        src: WorldPad,
+        tgt: WorldPad,
+    }
+
+    let mut groups: BTreeMap<RiverKey, Vec<RiverItem>> = BTreeMap::new();
+    for (ji, job) in jobs.iter().enumerate() {
+        if solutions[ji].is_some()
+            || fixed_infeasible[ji]
+            || job.pad_clusters.len() != 2
+            || job.pads.len() != 2
+            || job.skew_slack_mm > 0.0
+        {
+            continue;
+        }
+        if env.board.corridor_for_net(&job.net).is_some() {
+            continue;
+        }
+        let p0 = &job.pads[0];
+        let p1 = &job.pads[1];
+        if p0.component_path == p1.component_path {
+            continue;
+        }
+        let Some(shared_layer) = env
+            .pgraph
+            .layers
+            .iter()
+            .map(|lg| &lg.layer_name)
+            .find(|l| p0.copper_layers.contains(l) && p1.copper_layers.contains(l))
+        else {
+            continue;
+        };
+        let (src, tgt) = if p0.component_path <= p1.component_path {
+            (p0.clone(), p1.clone())
+        } else {
+            (p1.clone(), p0.clone())
+        };
+        groups
+            .entry((
+                src.component_path.clone(),
+                tgt.component_path.clone(),
+                shared_layer.clone(),
+            ))
+            .or_default()
+            .push(RiverItem {
+                job_idx: ji,
+                src,
+                tgt,
+            });
+    }
+
+    let mut total_seeded = 0usize;
+    for ((_, _, layer), mut items) in groups {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
+        if items.len() < 3 {
+            continue;
+        }
+
+        // Determine dominant pin-row axis for source and target banks.
+        let src_u_span = items
+            .iter()
+            .map(|it| it.src.center.u)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - items
+                .iter()
+                .map(|it| it.src.center.u)
+                .fold(f64::INFINITY, f64::min);
+        let src_v_span = items
+            .iter()
+            .map(|it| it.src.center.v)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - items
+                .iter()
+                .map(|it| it.src.center.v)
+                .fold(f64::INFINITY, f64::min);
+        let src_is_horiz = src_u_span >= src_v_span;
+
+        // Sort along the source pin row.
+        items.sort_by(|a, b| {
+            let ka = if src_is_horiz {
+                a.src.center.u
+            } else {
+                a.src.center.v
+            };
+            let kb = if src_is_horiz {
+                b.src.center.u
+            } else {
+                b.src.center.v
+            };
+            ka.total_cmp(&kb).then_with(|| a.job_idx.cmp(&b.job_idx))
+        });
+
+        // Verify strictly non-crossing chords (river-routable order).
+        let mut has_crossing = false;
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                if kinection_model::geom::segments_properly_cross(
+                    items[i].src.center,
+                    items[i].tgt.center,
+                    items[j].src.center,
+                    items[j].tgt.center,
+                    1e-3,
+                ) {
+                    has_crossing = true;
+                    break;
+                }
+            }
+            if has_crossing {
+                break;
+            }
+        }
+        if has_crossing {
+            continue;
+        }
+
+        let avg_du: f64 = items
+            .iter()
+            .map(|it| it.tgt.center.u - it.src.center.u)
+            .sum::<f64>()
+            / (items.len() as f64);
+        let avg_dv: f64 = items
+            .iter()
+            .map(|it| it.tgt.center.v - it.src.center.v)
+            .sum::<f64>()
+            / (items.len() as f64);
+        let travel_horiz = avg_du.abs() >= avg_dv.abs();
+
+        let pitch = items
+            .iter()
+            .map(|it| jobs[it.job_idx].width_mm + jobs[it.job_idx].clearance_mm)
+            .fold(0.0_f64, f64::max)
+            + 0.03;
+
+        let n = items.len();
+        let mut bundle_sols: Vec<(usize, RoutedSolution)> = Vec::new();
+
+        for (rank, it) in items.iter().enumerate() {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
+            let ji = it.job_idx;
+            let job = &jobs[ji];
+            let s = it.src.center.round4();
+            let t = it.tgt.center.round4();
+            let w = job.width_mm;
+            let clr = job.clearance_mm;
+
+            // Build candidate single-layer 45-degree river paths staggered by rank so parallel
+            // bends nest cleanly without crossing each other.
+            let mut candidates: Vec<Vec<Point2D>> = Vec::with_capacity(4);
+            let frac_a = (0.30 + 0.40 * ((rank as f64) / ((n.saturating_sub(1)).max(1) as f64)))
+                .clamp(0.15, 0.85);
+            let frac_b = (1.0 - frac_a).clamp(0.15, 0.85);
+
+            for frac in [frac_a, frac_b, 0.50] {
+                if travel_horiz {
+                    let du = t.u - s.u;
+                    let dv = t.v - s.v;
+                    let diag = dv.abs();
+                    if du.abs() >= diag + 0.15 {
+                        let sign_u = du.signum();
+                        let lead = (du.abs() - diag) * frac;
+                        let p1 = Point2D::new(s.u + sign_u * lead, s.v).round4();
+                        let p2 = Point2D::new(p1.u + sign_u * diag, t.v).round4();
+                        candidates.push(coalesce_collinear_octilinear(&[s, p1, p2, t]));
+                    }
+                } else {
+                    let du = t.u - s.u;
+                    let dv = t.v - s.v;
+                    let diag = du.abs();
+                    if dv.abs() >= diag + 0.15 {
+                        let sign_v = dv.signum();
+                        let lead = (dv.abs() - diag) * frac;
+                        let p1 = Point2D::new(s.u, s.v + sign_v * lead).round4();
+                        let p2 = Point2D::new(t.u, p1.v + sign_v * diag).round4();
+                        candidates.push(coalesce_collinear_octilinear(&[s, p1, p2, t]));
+                    }
+                }
+            }
+            // Also try a staggered L-bend with 45-degree corner using rank-based pitch offset.
+            let offset = ((rank as f64) - 0.5 * ((n - 1) as f64)) * pitch;
+            if travel_horiz {
+                let mid_u = round4(0.5 * (s.u + t.u) + offset);
+                let raw = vec![s, Point2D::new(mid_u, s.v), Point2D::new(mid_u, t.v), t];
+                candidates.push(coalesce_collinear_octilinear(&raw));
+            } else {
+                let mid_v = round4(0.5 * (s.v + t.v) + offset);
+                let raw = vec![s, Point2D::new(s.u, mid_v), Point2D::new(t.u, mid_v), t];
+                candidates.push(coalesce_collinear_octilinear(&raw));
+            }
+
+            for pts in candidates {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let fixed_ok = pts.windows(2).all(|seg| {
+                    seg[0].dist(seg[1]) <= 1e-5
+                        || crate::geom_util::is_track_segment_clean(
+                            env.board,
+                            env.outline,
+                            env.all_pads,
+                            env.net_clr_map,
+                            &job.net,
+                            clr,
+                            &layer,
+                            seg[0],
+                            seg[1],
+                            w,
+                        )
+                });
+                if !fixed_ok {
+                    continue;
+                }
+                let mut tracks = Vec::with_capacity(pts.len() - 1);
+                for (si, seg) in pts.windows(2).enumerate() {
+                    if seg[0].dist(seg[1]) <= 1e-5 {
+                        continue;
+                    }
+                    tracks.push(TrackSegment {
+                        id: deterministic_uuid(&[
+                            "river_seg",
+                            &job.net,
+                            &layer,
+                            &si.to_string(),
+                            &format!("{:.4},{:.4}", seg[0].u, seg[0].v),
+                        ]),
+                        net: job.net.clone(),
+                        layer: layer.clone(),
+                        width_mm: round4(w),
+                        start: seg[0],
+                        end: seg[1],
+                        provenance: provenance.clone(),
+                        locked: cfg.lock_routed,
+                    });
+                }
+                if tracks.is_empty() {
+                    continue;
+                }
+                let conflicts_bundle = bundle_sols.iter().any(|(other_ji, other_sol)| {
+                    copper_sets_conflict(
+                        env.board,
+                        &tracks,
+                        &[],
+                        clr,
+                        &other_sol.tracks,
+                        &other_sol.vias,
+                        jobs[*other_ji].clearance_mm,
+                    )
+                });
+                if conflicts_bundle {
+                    continue;
+                }
+                let conflicts_existing = solutions.iter().enumerate().any(|(other_ji, opt)| {
+                    let Some(other_sol) = opt else {
+                        return false;
+                    };
+                    copper_sets_conflict(
+                        env.board,
+                        &tracks,
+                        &[],
+                        clr,
+                        &other_sol.tracks,
+                        &other_sol.vias,
+                        jobs[other_ji].clearance_mm,
+                    )
+                });
+                if conflicts_existing {
+                    continue;
+                }
+                let mut bbox = Rect2D::new(
+                    tracks[0].start.u,
+                    tracks[0].start.v,
+                    tracks[0].end.u,
+                    tracks[0].end.v,
+                );
+                for tr in &tracks {
+                    bbox = bbox.union(
+                        Rect2D::new(tr.start.u, tr.start.v, tr.end.u, tr.end.v)
+                            .expand(tr.width_mm * 0.5),
+                    );
+                }
+                bundle_sols.push((
+                    ji,
+                    RoutedSolution {
+                        branches: Vec::new(),
+                        tracks,
+                        vias: Vec::new(),
+                        tap_points: Vec::new(),
+                        bbox,
+                    },
+                ));
+                break;
+            }
+        }
+
+        if bundle_sols.len() >= 2 {
+            total_seeded += bundle_sols.len();
+            for (ji, sol) in bundle_sols {
                 solutions[ji] = Some(sol);
             }
         }
