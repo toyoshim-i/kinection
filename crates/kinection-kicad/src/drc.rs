@@ -61,6 +61,7 @@ struct UuidProvenance {
     instance: Option<String>,
     net: Option<String>,
     layer: Option<String>,
+    is_zone: bool,
 }
 
 /// Build a sanitized `kicad-cli` command that strips AppImage environment overrides
@@ -289,6 +290,7 @@ fn build_uuid_lookup(board: &BoardState) -> HashMap<String, UuidProvenance> {
             layer: comp
                 .placement
                 .map(|p| p.side.primary_copper_layer().to_string()),
+            is_zone: false,
         };
         map.insert(comp.uuid.clone(), prov.clone());
         map.insert(kicad_uuid_for("comp", &comp.uuid), prov);
@@ -303,6 +305,7 @@ fn build_uuid_lookup(board: &BoardState) -> HashMap<String, UuidProvenance> {
                         instance: Some(comp.path.clone()),
                         net: pad_net,
                         layer: None,
+                        is_zone: false,
                     },
                 );
             }
@@ -314,6 +317,7 @@ fn build_uuid_lookup(board: &BoardState) -> HashMap<String, UuidProvenance> {
             instance: None,
             net: Some(seg.net.clone()),
             layer: Some(seg.layer.clone()),
+            is_zone: false,
         };
         map.insert(seg.id.clone(), prov.clone());
         map.insert(kicad_uuid_for("track", &seg.id), prov);
@@ -324,6 +328,7 @@ fn build_uuid_lookup(board: &BoardState) -> HashMap<String, UuidProvenance> {
             instance: None,
             net: Some(via.net.clone()),
             layer: None,
+            is_zone: false,
         };
         map.insert(via.id.clone(), prov.clone());
         map.insert(kicad_uuid_for("via", &via.id), prov);
@@ -334,12 +339,29 @@ fn build_uuid_lookup(board: &BoardState) -> HashMap<String, UuidProvenance> {
             instance: None,
             net: Some(zone.net.clone()),
             layer: Some(zone.layer.clone()),
+            is_zone: true,
         };
         map.insert(zone.id.clone(), prov.clone());
         map.insert(kicad_uuid_for("zone", &zone.id), prov);
     }
 
     map
+}
+
+fn is_zone_drc_item(item: &KicadDrcItem, uuid_lookup: &HashMap<String, UuidProvenance>) -> bool {
+    if let Some(uid) = &item.uuid {
+        if let Some(prov) = uuid_lookup.get(uid) {
+            if prov.is_zone {
+                return true;
+            }
+        }
+    }
+    let desc = item.description.trim_start();
+    let lower = desc.to_ascii_lowercase();
+    lower.starts_with("zone ")
+        || lower.starts_with("zone[")
+        || lower.starts_with("filled zone")
+        || lower.starts_with("rule area")
 }
 
 fn convert_drc_violation(
@@ -349,6 +371,7 @@ fn convert_drc_violation(
     is_unconnected: bool,
 ) -> Diagnostic {
     let mut uv_points: Vec<Point2D> = Vec::new();
+    let mut non_zone_uv_points: Vec<Point2D> = Vec::new();
     let mut instances_set: BTreeSet<String> = BTreeSet::new();
     let mut nets_set: BTreeSet<String> = BTreeSet::new();
     let mut detected_layer: Option<String> = None;
@@ -358,6 +381,9 @@ fn convert_drc_violation(
         let uv = item.pos.map(|p| board.frame.from_kicad(p.x, p.y));
         if let Some(pt) = uv {
             uv_points.push(pt);
+            if !is_zone_drc_item(item, uuid_lookup) {
+                non_zone_uv_points.push(pt);
+            }
         }
 
         if let Some(uid) = &item.uuid {
@@ -418,14 +444,21 @@ fn convert_drc_violation(
     };
 
     let mut diag = Diagnostic::error(codes::KICAD_DRC_VIOLATION, message);
-    if !uv_points.is_empty() {
+    // Exclude zone corner positions from the midpoint when another concrete item (pad, track, via)
+    // is present, since KiCad reports a zone's anchor corner rather than the violation site (#40).
+    let loc_points = if !non_zone_uv_points.is_empty() {
+        &non_zone_uv_points
+    } else {
+        &uv_points
+    };
+    if !loc_points.is_empty() {
         // Use first item's exact `(u, v)` if single item, or midpoint across involved items
-        let sum_u: f64 = uv_points.iter().map(|p| p.u).sum();
-        let sum_v: f64 = uv_points.iter().map(|p| p.v).sum();
-        let n = uv_points.len() as f64;
+        let sum_u: f64 = loc_points.iter().map(|p| p.u).sum();
+        let sum_v: f64 = loc_points.iter().map(|p| p.v).sum();
+        let n = loc_points.len() as f64;
         diag = diag.with_location(Point2D::new(sum_u / n, sum_v / n));
-        if uv_points.len() >= 2 {
-            if let Some(rect) = Rect2D::from_points(&uv_points) {
+        if loc_points.len() >= 2 {
+            if let Some(rect) = Rect2D::from_points(loc_points) {
                 if rect.width() > 1e-4 || rect.height() > 1e-4 {
                     diag = diag.with_region(rect);
                 }
@@ -595,4 +628,77 @@ fn run_checked_cli(cmd: &mut Command, label: &str) -> Result<(), KicadError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinection_model::{BoardState, CopperZone, DesignRules, LayerStackup};
+
+    #[test]
+    fn test_convert_drc_violation_excludes_zone_corner_from_midpoint() {
+        let mut board = BoardState::new(
+            "drc-zone-loc-test",
+            LayerStackup::default(),
+            DesignRules::default(),
+        );
+        let zone = CopperZone {
+            id: "zone-gnd-1".to_string(),
+            name: "GND_F".to_string(),
+            net: "GND".to_string(),
+            layer: "F.Cu".to_string(),
+            priority: 0,
+            clearance_mm: 0.25,
+            min_thickness_mm: 0.2,
+            thermal_gap_mm: 0.3,
+            thermal_bridge_width_mm: 0.3,
+            polygon: vec![
+                Point2D::new(0.0, 0.0),
+                Point2D::new(100.0, 0.0),
+                Point2D::new(100.0, 80.0),
+                Point2D::new(0.0, 80.0),
+            ],
+        };
+        board.zones.push(zone);
+        let lookup = build_uuid_lookup(&board);
+
+        let pad_uv = Point2D::new(75.85, 49.62);
+        let zone_corner_uv = Point2D::new(0.35, 11.04);
+        let (pad_x, pad_y) = board.frame.to_kicad(pad_uv);
+        let (zone_x, zone_y) = board.frame.to_kicad(zone_corner_uv);
+
+        let violation = KicadDrcViolation {
+            violation_type: "starved_thermal".to_string(),
+            severity: "error".to_string(),
+            description: "Thermal relief connection to zone incomplete".to_string(),
+            items: vec![
+                KicadDrcItem {
+                    description: "SMD pad A1 [GND] of J1".to_string(),
+                    pos: Some(KicadDrcPos { x: pad_x, y: pad_y }),
+                    uuid: Some("pad-uuid-a1".to_string()),
+                },
+                KicadDrcItem {
+                    description: "Zone [GND] on F.Cu".to_string(),
+                    pos: Some(KicadDrcPos {
+                        x: zone_x,
+                        y: zone_y,
+                    }),
+                    uuid: Some(kicad_uuid_for("zone", "zone-gnd-1")),
+                },
+            ],
+        };
+
+        let diag = convert_drc_violation(&board, &violation, &lookup, false);
+        let loc = diag.location.expect("location should be populated");
+        assert!(
+            (loc.u - pad_uv.u).abs() < 1e-4 && (loc.v - pad_uv.v).abs() < 1e-4,
+            "expected pad location {:?}, got {:?}",
+            pad_uv,
+            loc
+        );
+        assert!(
+            diag.region.is_none(),
+            "single concrete pad item should not emit a zone-corner bounding region"
+        );
+    }
 }

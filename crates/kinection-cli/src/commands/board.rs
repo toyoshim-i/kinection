@@ -178,11 +178,9 @@ pub fn cmd_outline(
         )
         .map_err(|e| CommandResult::err(e.to_string())));
         board.outline.outer = imported.outer;
-        if clear_cutouts {
-            board.outline.cutouts = imported.cutouts;
-        } else {
-            board.outline.cutouts.extend(imported.cutouts);
-        }
+        // Replace existing cutouts with those from the imported KiCad PCB so repeated
+        // `--from-kicad` updates after mechanical changes do not duplicate cutouts (#36).
+        board.outline.cutouts = imported.cutouts;
     } else if clear_cutouts {
         board.outline.cutouts.clear();
     }
